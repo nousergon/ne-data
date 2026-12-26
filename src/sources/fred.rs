@@ -41,6 +41,7 @@ pub fn level(ask: &dyn Ask, key: &str, series: &str, from: Date, to: Date) -> Re
             close,
             volume: None,
             vwap: None,
+            dividend: None,
             source: Source::Fred,
         };
         Some((row.date, bar))

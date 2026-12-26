@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, env, fs, path::Path};
 
+use jiff::civil::Date;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -13,6 +14,8 @@ pub struct Config {
     pub symbols: String,
     #[serde(default)]
     pub levels: BTreeMap<String, Level>,
+    /// How far back a new symbol's history goes.
+    pub history_start: Date,
     pub polygon_key_env: Option<String>,
     pub fred_key_env: Option<String>,
 }

@@ -8,10 +8,15 @@ use uuid::Uuid;
 
 mod bar;
 mod config;
+#[cfg(test)]
+mod fake;
+mod history;
 mod http;
 mod merge;
+mod panel;
 mod prices;
 mod sources;
+mod splits;
 mod store;
 
 /// Collect daily market data into plain files.
@@ -31,32 +36,54 @@ enum Job {
         #[arg(long, default_value_t = 5)]
         days: usize,
     },
+    /// Compute what readers use from all daily prices, after completing the histories and the splits.
+    Panel {
+        /// How far back it goes, in calendar days.
+        #[arg(long, default_value_t = 600)]
+        days: i64,
+    },
 }
 
 fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     let config = config::Config::read(&command.config)?;
     let store = store::Store::open(&config.store)?;
+    let list = store.read(&config.symbols)?.ok_or("the list of symbols isn't there")?;
+    let list = std::str::from_utf8(&list)?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let symbols: BTreeSet<String> = list.map(str::to_owned).collect();
+    let polygon_key = config::key(config.polygon_key_env.as_ref())?;
+    let now = Timestamp::now().in_tz("America/New_York")?;
+    info!(symbols = symbols.len(), "start");
     match command.job {
         Job::Prices { days } => {
-            let list = store.read(&config.symbols)?.ok_or("the list of symbols isn't there")?;
-            let symbols: BTreeSet<String> = std::str::from_utf8(&list)?
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            info!(days, symbols = symbols.len(), "prices");
             let prices = prices::Prices {
                 ask: &http::Http::new(),
                 store: &store,
-                symbols,
+                symbols: &symbols,
                 levels: &config.levels,
-                polygon_key: config::key(config.polygon_key_env.as_ref())?,
+                polygon_key,
                 fred_key: config::key(config.fred_key_env.as_ref())?,
-                now: Timestamp::now().in_tz("America/New_York")?,
-                run: id.to_owned(),
+                now,
+                run: id,
             };
             Ok(prices.collect(days)?)
+        }
+        Job::Panel { days } => {
+            let panel = panel::Panel {
+                ask: &http::Http::new(),
+                store: &store,
+                symbols: &symbols,
+                levels: config.levels.keys().collect(),
+                polygon_key,
+                history_start: config.history_start,
+                days,
+                now: now.timestamp(),
+                today: now.date(),
+                run: id,
+            };
+            Ok(panel.build()?)
         }
     }
 }

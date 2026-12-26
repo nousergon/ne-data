@@ -1,4 +1,4 @@
-//! One symbol's prices on one day, and the file that holds a day of them.
+//! One symbol's prices on one day, and the file that holds many of them.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -8,7 +8,7 @@ use arrow::{
     error::ArrowError,
 };
 use bytes::Bytes;
-use jiff::{Timestamp, civil::Date};
+use jiff::{Timestamp, ToSpan, civil::Date};
 use parquet::{
     arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
     basic::{Compression, ZstdLevel},
@@ -17,7 +17,7 @@ use parquet::{
 use serde::{Deserialize, Serialize};
 
 const ABOUT: &str = "collector";
-const NUMBERS: [&str; 6] = ["open", "high", "low", "close", "volume", "vwap"];
+const NUMBERS: [&str; 7] = ["open", "high", "low", "close", "volume", "vwap", "dividend"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -47,7 +47,6 @@ impl Source {
     }
 }
 
-/// Prices as they were traded that day. A later split changes nothing here.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bar {
     pub open: Option<f64>,
@@ -56,7 +55,25 @@ pub struct Bar {
     pub close: f64,
     pub volume: Option<f64>,
     pub vwap: Option<f64>,
+    /// Paid on each share, and no longer to those who buy from this day on.
+    pub dividend: Option<f64>,
     pub source: Source,
+}
+
+impl Bar {
+    /// `price` and `shares` are how many times as much one share was worth, and how many times fewer there were.
+    pub fn in_other_shares(&self, price: f64, shares: f64) -> Self {
+        Self {
+            open: self.open.map(|n| n * price),
+            high: self.high.map(|n| n * price),
+            low: self.low.map(|n| n * price),
+            close: self.close * price,
+            volume: self.volume.map(|n| n / shares),
+            vwap: self.vwap.map(|n| n * price),
+            dividend: self.dividend.map(|n| n * price),
+            source: self.source,
+        }
+    }
 }
 
 pub type Bars = BTreeMap<String, Bar>;
@@ -70,12 +87,16 @@ pub struct About {
     pub missing: Vec<String>,
     /// A source named a price too far from the one we hold, so ours was kept.
     pub disputed: Vec<String>,
+    /// The day whose shares all prices are counted in. Without it, each is as it was traded on its own day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares_of: Option<Date>,
 }
 
+pub type Rows = BTreeMap<(Date, String), Bar>;
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct DayFile {
-    pub day: Date,
-    pub bars: Bars,
+pub struct PriceFile {
+    pub rows: Rows,
     pub about: About,
 }
 
@@ -91,24 +112,36 @@ pub enum FileError {
     Column(&'static str),
 }
 
-fn days_since_1970(day: Date) -> i32 {
-    day.duration_since(jiff::civil::date(1970, 1, 1))
-        .as_hours()
-        .div_euclid(24) as i32
+const FIRST: Date = jiff::civil::date(1970, 1, 1);
+
+pub fn day_number(day: Date) -> i32 {
+    (day.duration_since(FIRST).as_hours() / 24) as i32
 }
 
-impl DayFile {
+/// A file that says what it is in the metadata entry `collector`.
+pub fn parquet(rows: &RecordBatch, about: &str) -> Result<Bytes, FileError> {
+    let properties = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .set_key_value_metadata(Some(vec![KeyValue::new(ABOUT.into(), about.to_owned())]))
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), rows.schema(), Some(properties))?;
+    writer.write(rows)?;
+    Ok(writer.into_inner()?.into())
+}
+
+impl PriceFile {
     pub fn to_parquet(&self) -> Result<Bytes, FileError> {
         let number = |pick: fn(&Bar) -> Option<f64>| -> Arc<dyn Array> {
-            Arc::new(self.bars.values().map(pick).collect::<Float64Array>())
+            Arc::new(self.rows.values().map(pick).collect::<Float64Array>())
         };
-        let picks: [fn(&Bar) -> Option<f64>; 6] = [
+        let picks: [fn(&Bar) -> Option<f64>; 7] = [
             |b| b.open,
             |b| b.high,
             |b| b.low,
             |b| Some(b.close),
             |b| b.volume,
             |b| b.vwap,
+            |b| b.dividend,
         ];
         let mut fields = vec![
             Field::new("day", DataType::Date32, false),
@@ -117,28 +150,24 @@ impl DayFile {
         fields.extend(NUMBERS.map(|name| Field::new(name, DataType::Float64, name != "close")));
         fields.push(Field::new("source", DataType::Utf8, false));
         let mut columns: Vec<Arc<dyn Array>> = vec![
-            Arc::new(Date32Array::from(vec![days_since_1970(self.day); self.bars.len()])),
-            Arc::new(StringArray::from_iter_values(self.bars.keys())),
+            Arc::new(Date32Array::from_iter_values(
+                self.rows.keys().map(|key| day_number(key.0)),
+            )),
+            Arc::new(StringArray::from_iter_values(self.rows.keys().map(|key| &key.1))),
         ];
         columns.extend(picks.map(number));
         columns.push(Arc::new(StringArray::from_iter_values(
-            self.bars.values().map(|b| b.source.name()),
+            self.rows.values().map(|b| b.source.name()),
         )));
 
         let schema = Arc::new(Schema::new(fields));
-        let properties = WriterProperties::builder()
-            .set_compression(Compression::ZSTD(ZstdLevel::default()))
-            .set_key_value_metadata(Some(vec![KeyValue::new(
-                ABOUT.into(),
-                serde_json::to_string(&self.about)?,
-            )]))
-            .build();
-        let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(properties))?;
-        writer.write(&RecordBatch::try_new(schema, columns)?)?;
-        Ok(writer.into_inner()?.into())
+        parquet(
+            &RecordBatch::try_new(schema, columns)?,
+            &serde_json::to_string(&self.about)?,
+        )
     }
 
-    pub fn from_parquet(day: Date, file: Bytes) -> Result<Self, FileError> {
+    pub fn from_parquet(file: Bytes) -> Result<Self, FileError> {
         let reader = ParquetRecordBatchReaderBuilder::try_new(file)?;
         let about = reader
             .metadata()
@@ -147,16 +176,13 @@ impl DayFile {
             .and_then(|all| all.iter().find(|entry| entry.key == ABOUT)?.value.clone())
             .ok_or(FileError::Column("description"))?;
         let about = serde_json::from_str(&about)?;
-        let mut bars = Bars::new();
+        let mut rows = Rows::new();
         for batch in reader.build()? {
             let batch = batch?;
             let days = batch
                 .column_by_name("day")
                 .and_then(|c| c.as_primitive_opt::<Date32Type>());
             let days = days.ok_or(FileError::Column("day"))?;
-            if days.iter().any(|held| held != Some(days_since_1970(day))) {
-                return Err(FileError::Column("day"));
-            }
             let text = |name| {
                 let column = batch.column_by_name(name).and_then(|c| c.as_string_opt::<i32>());
                 column.ok_or(FileError::Column(name))
@@ -178,11 +204,15 @@ impl DayFile {
                     close: number(3).ok_or(FileError::Column("close"))?,
                     volume: number(4),
                     vwap: number(5),
+                    dividend: number(6),
                     source: Source::named(sources.value(row)).ok_or(FileError::Column("source"))?,
                 };
-                bars.insert(symbols.value(row).to_owned(), bar);
+                let day = FIRST
+                    .checked_add(days.value(row).days())
+                    .map_err(|_| FileError::Column("day"))?;
+                rows.insert((day, symbols.value(row).to_owned()), bar);
             }
         }
-        Ok(Self { day, bars, about })
+        Ok(Self { rows, about })
     }
 }

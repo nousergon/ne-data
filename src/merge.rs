@@ -14,8 +14,9 @@ pub fn merge(held: &mut Bars, new: Bars) -> Vec<String> {
         match held.get(&symbol) {
             Some(old) if old.source.settled() && !bar.source.settled() => {}
             Some(old) if far(old, &bar) => refused.push(symbol),
-            _ => {
-                held.insert(symbol, bar);
+            old => {
+                let dividend = bar.dividend.or(old.and_then(|old| old.dividend));
+                held.insert(symbol, Bar { dividend, ..bar });
             }
         }
     }
@@ -39,6 +40,7 @@ mod tests {
             close,
             volume: None,
             vwap: None,
+            dividend: None,
             source,
         };
         Bars::from([(symbol.to_owned(), bar)])

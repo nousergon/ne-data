@@ -40,6 +40,22 @@ impl Store {
         }
     }
 
+    /// The names of the files in a folder, in order.
+    pub fn list(&self, folder: &str) -> Result<Vec<String>, String> {
+        let found = self
+            .runtime
+            .block_on(self.files.list_with_delimiter(Some(&self.path(folder))));
+        let found = found.map_err(|e| format!("can't list {folder}: {e}"))?;
+        let mut names: Vec<_> = found
+            .objects
+            .iter()
+            .filter_map(|file| file.location.filename())
+            .map(str::to_owned)
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
     pub fn write(&self, name: &str, file: Bytes) -> Result<(), String> {
         let write = self.runtime.block_on(self.files.put(&self.path(name), file.into()));
         write.map(drop).map_err(|e| format!("can't write {name}: {e}"))

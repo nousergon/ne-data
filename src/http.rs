@@ -1,9 +1,10 @@
 //! Asks an outside service for JSON, tries again when that can help, and never repeats its address or its words in
 //! an error, because either can hold a key.
 
-use std::{thread, time::Duration};
+use std::{iter, sync::Mutex, thread, time::Duration};
 
 use serde_json::Value;
+use tracing::Span;
 use ureq::{Agent, http::StatusCode};
 
 const TRIES: u32 = 4;
@@ -21,6 +22,23 @@ pub enum Fault {
 /// What the sources need, so that a test can answer in place of the internet.
 pub trait Ask: Sync {
     fn json(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Value, Fault>;
+}
+
+const AT_ONCE: usize = 8;
+
+/// Does the same for many things, a few at a time. The order is lost.
+pub fn at_once<T: Sync, R: Send>(all: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let waiting = Mutex::new(all.iter());
+    let next = || waiting.lock().ok()?.next();
+    let run = Span::current();
+    let worker = || run.in_scope(|| iter::from_fn(next).map(&work).collect::<Vec<R>>());
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..AT_ONCE.min(all.len())).map(|_| scope.spawn(worker)).collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap_or_default())
+            .collect()
+    })
 }
 
 pub struct Http(Agent);

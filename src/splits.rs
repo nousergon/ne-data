@@ -1,0 +1,128 @@
+//! Every split on the market since we began, by the day it took effect. Nothing else in the store knows about splits.
+
+use std::collections::BTreeMap;
+
+use jiff::{ToSpan, civil::Date};
+use serde::{Deserialize, Serialize};
+use tracing::info;
+
+use crate::{
+    http::{Ask, Fault},
+    sources::polygon,
+    store::Store,
+};
+
+const FILE: &str = "splits.json";
+/// Vendors correct and complete the last days.
+const AGAIN: i64 = 30;
+/// Below this a split can't be told from an ordinary day.
+const VISIBLE: f64 = 0.15;
+
+/// So many old shares became so many new ones. Vendors also write a spin-off this way.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Split {
+    pub from: f64,
+    pub to: f64,
+}
+
+impl Split {
+    pub fn ratio(self) -> f64 {
+        self.to / self.from
+    }
+
+    /// What a price from before it is multiplied by, and a volume divided by.
+    pub fn factors(self) -> (f64, f64) {
+        let price = 1.0 / self.ratio();
+        (price, if self.changes_shares() { price } else { 1.0 })
+    }
+
+    /// Whether the number of shares changed, and with it the volume. In a spin-off, such as 1000 to 1226, only the
+    /// price does. A real split has small whole numbers or halves, and a stock dividend is 1% to 10%.
+    fn changes_shares(self) -> bool {
+        let whole = |n: f64| (n - n.round()).abs() < 1e-6;
+        let percent = (self.ratio() - 1.0) * 100.0;
+        let halves = whole(self.from * 2.0) && whole(self.to * 2.0);
+        let mut pair = ((self.from * 2.0).round() as u64, (self.to * 2.0).round() as u64);
+        let smaller = pair.0.min(pair.1);
+        while pair.1 != 0 {
+            pair = (pair.1, pair.0 % pair.1);
+        }
+        let reduced = smaller / pair.0.max(1);
+        (halves && reduced <= 25) || (whole(percent) && (1.0..=10.0).contains(&percent.round()))
+    }
+
+    /// A vendor can name a split that never happened. The prices on both sides tell, if the split is large enough.
+    pub fn seen_between(self, before: f64, after: f64) -> bool {
+        let (named, seen) = (self.ratio().ln(), (before / after).ln());
+        !self.visible() || (seen - named).abs() < seen.abs()
+    }
+
+    pub fn visible(self) -> bool {
+        self.ratio().ln().abs() >= VISIBLE
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct Splits {
+    /// We have asked for every split up to this day.
+    through: Option<Date>,
+    by_symbol: BTreeMap<String, BTreeMap<Date, Split>>,
+}
+
+impl Splits {
+    pub fn read(store: &Store) -> Result<Self, String> {
+        match store.read(FILE)? {
+            Some(file) => serde_json::from_slice(&file).map_err(|e| format!("can't read {FILE}: {e}")),
+            None => Ok(Self::default()),
+        }
+    }
+
+    /// Asks for what is new, and saves it.
+    pub fn update(&mut self, ask: &dyn Ask, key: &str, store: &Store, start: Date, today: Date) -> Result<(), String> {
+        let from = self.through.map_or(start, |day| day.saturating_sub(AGAIN.days()));
+        let found = polygon::splits(ask, key, from, today).map_err(|fault: Fault| fault.to_string())?;
+        info!(%from, found = found.len(), "splits");
+        // What the vendor took back is gone.
+        for days in self.by_symbol.values_mut() {
+            days.retain(|day, _| *day < from);
+        }
+        for (symbol, day, split) in found {
+            self.by_symbol.entry(symbol).or_default().insert(day, split);
+        }
+        self.by_symbol.retain(|_, days| !days.is_empty());
+        self.through = Some(today);
+        let file = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        store.write(FILE, file.into())
+    }
+
+    pub fn of(&self, symbol: &str) -> impl DoubleEndedIterator<Item = (Date, Split)> {
+        self.by_symbol
+            .get(symbol)
+            .into_iter()
+            .flatten()
+            .map(|(day, split)| (*day, *split))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spin_off_changes_the_volume() {
+        let changes = |from, to| Split { from, to }.changes_shares();
+        assert!(
+            changes(1.0, 8.0) && changes(3.0, 2.0) && changes(2.0, 3.0) && changes(1.0, 1.05) && changes(20.0, 1.0)
+        );
+        assert!(!changes(1000.0, 1226.0) && !changes(100.0, 239.0) && !changes(1.0, 1.2));
+    }
+
+    #[test]
+    fn a_split_that_never_happened_halves_the_past() {
+        let double = Split { from: 1.0, to: 2.0 };
+        assert!(double.seen_between(100.0, 47.0));
+        assert!(!double.seen_between(100.0, 97.0));
+        // Too small to tell, so the vendor's word counts.
+        assert!(Split { from: 1.0, to: 1.05 }.seen_between(100.0, 97.0));
+    }
+}

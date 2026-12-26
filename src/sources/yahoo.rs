@@ -1,6 +1,6 @@
 //! One symbol per call, the same evening. Yahoo offers no official service.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{Timestamp, ToSpan, civil::Date, tz::Offset};
 use serde::Deserialize;
@@ -43,11 +43,19 @@ struct Meta {
 struct Events {
     #[serde(default)]
     splits: BTreeMap<String, Split>,
+    #[serde(default)]
+    dividends: BTreeMap<String, Dividend>,
 }
 
 #[derive(Deserialize)]
 struct Split {
     date: i64,
+}
+
+#[derive(Deserialize)]
+struct Dividend {
+    date: i64,
+    amount: f64,
 }
 
 #[derive(Deserialize)]
@@ -69,7 +77,7 @@ pub struct Found {
     /// Each under its own date. Yahoo means to count all of them in the shares of its last split, but it can name a
     /// split that its prices don't show, and miss one that they need.
     pub bars: BTreeMap<Date, Bar>,
-    pub last_split: Option<Date>,
+    pub splits: BTreeSet<Date>,
 }
 
 /// Every day from `from` to today that Yahoo has. Empty if it doesn't know the symbol.
@@ -84,12 +92,14 @@ pub fn bars(ask: &dyn Ask, symbol: &str, from: Date, today: Date) -> Result<Foun
         .map_err(|()| unreadable())?
         .pop_if_empty()
         .push(symbol);
-    url.set_query(Some(&format!("period1={start}&period2={end}&interval=1d&events=split")));
+    url.set_query(Some(&format!(
+        "period1={start}&period2={end}&interval=1d&events=div%2Csplit"
+    )));
     let answer = match ask.json(NAME, url.as_str(), None) {
         Err(Fault::Unknown(_)) => {
             return Ok(Found {
                 bars: BTreeMap::new(),
-                last_split: None,
+                splits: BTreeSet::new(),
             });
         }
         other => Answer::deserialize(other?).map_err(|_| unreadable())?,
@@ -109,6 +119,11 @@ pub fn bars(ask: &dyn Ask, symbol: &str, from: Date, today: Date) -> Result<Foun
             .map(|time| offset.to_datetime(time).date())
     };
 
+    let dividends = series.events.dividends.values();
+    let dividends: BTreeMap<Date, f64> = dividends
+        .filter_map(|paid| Some((local(paid.date)?, paid.amount)))
+        .collect();
+
     let bar = |(at, second): (usize, &i64)| {
         let day = local(*second).filter(|day| *day >= from)?;
         let number = |column: &[Option<f64>]| column.get(at).copied().flatten().filter(|n| n.is_finite());
@@ -119,17 +134,18 @@ pub fn bars(ask: &dyn Ask, symbol: &str, from: Date, today: Date) -> Result<Foun
             close: number(&quote.close).map(price).filter(|close| *close > 0.0)?,
             volume: number(&quote.volume),
             vwap: None,
+            dividend: dividends.get(&day).copied(),
             source: Source::Yahoo,
         };
         Some((day, bar))
     };
     Ok(Found {
         bars: series.timestamp.iter().enumerate().filter_map(bar).collect(),
-        last_split: series
+        splits: series
             .events
             .splits
             .values()
             .filter_map(|split| local(split.date))
-            .max(),
+            .collect(),
     })
 }
