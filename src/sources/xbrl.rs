@@ -121,10 +121,9 @@ pub fn facts(file: &str, accession: &str, form: &str, filed: Date) -> Option<Vec
     numbers.sort_by_key(|number| Reverse(number.exact));
     let mut facts = BTreeMap::new();
     for number in numbers {
-        let Some(period) = periods.get(&number.context).filter(|period| !period.part) else {
-            continue;
-        };
-        let (Some(end), Some(unit)) = (period.end, units.get(&number.unit)) else {
+        // One that points to nothing is a sign that we can't read the file.
+        let (period, unit) = (periods.get(&number.context)?, units.get(&number.unit)?);
+        let Some(end) = period.end.filter(|_| !period.part) else {
             continue;
         };
         // A period of one day is a moment to the SEC.

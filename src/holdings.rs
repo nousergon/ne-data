@@ -165,7 +165,7 @@ impl Holdings<'_> {
                 }),
                 Err(Fault::Unknown(_))
                     if day < self.today.saturating_sub(TAKEN_BACK.days())
-                        && sec.took_back(&filing.accession, &holders, day) =>
+                        && sec.took_back(&filing.accession, &holders) =>
                 {
                     warn!(filing.accession, "the SEC took a report back");
                     state.taken_back.insert(filing.accession);

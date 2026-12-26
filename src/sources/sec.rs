@@ -131,11 +131,8 @@ struct Pages {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Page {
     name: String,
-    filing_from: Date,
-    filing_to: Date,
 }
 
 /// One list for each column.
@@ -231,10 +228,9 @@ impl<'a> Sec<'a> {
 
     /// Whether a filing that was on a list is no longer among those of any of its companies. It was taken back then.
     /// That asking for the filing finds nothing isn't enough: it can be there again tomorrow.
-    pub fn took_back(&self, accession: &str, companies: &BTreeSet<Company>, listed: Date) -> bool {
-        let filed = [(accession.to_owned(), listed)].into();
+    pub fn took_back(&self, accession: &str, companies: &BTreeSet<Company>) -> bool {
         companies.iter().all(|company| {
-            let receipts = self.receipts(*company, &filed);
+            let receipts = self.receipts(*company);
             receipts.is_ok_and(|receipts| !receipts.contains_key(accession))
         })
     }
@@ -314,25 +310,16 @@ impl<'a> Sec<'a> {
         Ok(facts)
     }
 
-    /// When each filing of a company was accepted: the newest thousand, and the pages with the `older` ones, which
-    /// are given with the day on which they were filed.
-    pub fn receipts(
-        &self,
-        company: Company,
-        older: &BTreeMap<String, Date>,
-    ) -> Result<BTreeMap<String, Receipt>, Fault> {
+    /// What the SEC says about each filing that a company ever made.
+    pub fn receipts(&self, company: Company) -> Result<BTreeMap<String, Receipt>, Fault> {
         let folder = "https://data.sec.gov/submissions";
         let all: Submissions = self.json(&format!("{folder}/CIK{company:010}.json"))?;
         let mut receipts = BTreeMap::new();
         all.filings.recent.add_to(&mut receipts);
+        // The newest thousand are there already.
         for page in all.filings.files {
-            let on_it = |(accession, filed): (&String, &Date)| {
-                (page.filing_from..=page.filing_to).contains(filed) && !receipts.contains_key(accession)
-            };
-            if older.iter().any(on_it) {
-                self.json::<Receipts>(&format!("{folder}/{}", page.name))?
-                    .add_to(&mut receipts);
-            }
+            self.json::<Receipts>(&format!("{folder}/{}", page.name))?
+                .add_to(&mut receipts);
         }
         Ok(receipts)
     }

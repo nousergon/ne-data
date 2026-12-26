@@ -49,7 +49,7 @@ pub struct State {
     /// By accession.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub waiting: BTreeMap<String, Waiting>,
-    /// We couldn't ask for it, since that day.
+    /// It is new and we didn't ask for it yet, or we couldn't, since that day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing: Option<Date>,
 }
@@ -72,7 +72,6 @@ pub struct Progress {
     pub read: BTreeSet<Date>,
     /// The days whose lists couldn't be had.
     pub unread: BTreeSet<Date>,
-    /// Those that we asked for at least once.
     pub companies: BTreeMap<Company, State>,
     /// The companies of the symbols on the person's own list. A fund has one too, but it has no reports.
     pub others: BTreeMap<String, Company>,
@@ -115,15 +114,26 @@ impl Filings<'_> {
         let companies = self.companies(&sec, &mut progress, &mut problems)?;
         // One that left the person's own list. Should it come back, it is asked for anew.
         progress.companies.retain(|company, _| companies.contains(company));
+        for company in &companies {
+            progress.companies.entry(*company).or_insert_with(|| State {
+                failing: Some(self.today),
+                ..State::default()
+            });
+        }
         self.read_lists(&sec, &mut progress, &mut problems);
 
-        let wanted: Vec<_> = companies
+        let wanted: Vec<_> = progress
+            .companies
             .iter()
-            .filter(|company| !progress.companies.get(*company).is_some_and(State::is_complete))
+            .filter(|(_, state)| !state.is_complete())
             .collect();
-        let done = at_once(&wanted, |company| {
-            let state = progress.companies.get(*company).cloned().unwrap_or_default();
-            (**company, self.complete(&sec, **company, &state.waiting), state)
+        let asked = wanted.len();
+        let done = at_once(&wanted, |(company, state)| {
+            (
+                **company,
+                self.complete(&sec, **company, &state.waiting),
+                State::clone(state),
+            )
         });
         for (company, result, before) in done {
             let state = result.unwrap_or_else(|problem| {
@@ -142,13 +152,7 @@ impl Filings<'_> {
             problems.push(format!("{failed} of {} companies couldn't be had", companies.len()));
         }
 
-        info!(
-            companies = companies.len(),
-            asked = wanted.len(),
-            failed,
-            waiting,
-            "filings"
-        );
+        info!(companies = companies.len(), asked, failed, waiting, "filings");
         progress.run = self.run.into();
         progress.written_at = (self.clock)();
         let file = serde_json::to_vec(&progress).map_err(|e| e.to_string())?;
@@ -199,7 +203,6 @@ impl Filings<'_> {
             Ok(lists) => lists,
             Err(fault) => return problems.push(format!("the lists of filings: {fault}")),
         };
-        progress.unread.clear();
         for (day, list) in &lists {
             if progress.read.contains(day) {
                 continue;
@@ -207,7 +210,6 @@ impl Filings<'_> {
             match sec.filings(list) {
                 Ok(filings) => {
                     for filing in filings {
-                        // A company that we never asked for comes with all its reports.
                         if let Some(state) = progress.companies.get_mut(&filing.company)
                             && is_report(&filing.form)
                         {
@@ -219,6 +221,7 @@ impl Filings<'_> {
                         }
                     }
                     progress.read.insert(*day);
+                    progress.unread.remove(day);
                 }
                 Err(fault) => {
                     progress.unread.insert(*day);
@@ -239,10 +242,7 @@ impl Filings<'_> {
         };
         let mut found = sec.facts(company).map_err(|fault| fault.to_string())?;
         let known = facts.accessions();
-        let older = found.iter().filter(|fact| !known.contains(fact.accession.as_str()));
-        let mut older: BTreeMap<String, Date> = older.map(|fact| (fact.accession.clone(), fact.filed)).collect();
-        older.extend(waiting.iter().map(|(accession, one)| (accession.clone(), one.listed)));
-        let receipts = sec.receipts(company, &older).map_err(|fault| fault.to_string())?;
+        let receipts = sec.receipts(company).map_err(|fault| fault.to_string())?;
 
         // The SEC's collection lacks some reports, the newest ones for months. Their numbers come from the report.
         let there: BTreeSet<&str> = found.iter().map(|fact| fact.accession.as_str()).collect();
@@ -350,8 +350,6 @@ mod tests {
         fn answer(&self, url: &str) -> Result<Value, Fault> {
             self.asked.lock().unwrap().push(url.to_owned());
             let fact = |(accession, day, _): &&(&str, Date, bool)| json!({"end": day, "val": 5, "accn": accession, "fy": 2026, "fp": "Q1", "form": "10-Q", "filed": day});
-            let column =
-                |pick: fn(&(&'static str, Date, bool)) -> Value| self.filed.iter().map(pick).collect::<Vec<_>>();
             Ok(match url {
                 _ if url.ends_with("tickers.json") => json!({"0": {"cik_str": 7, "ticker": "AAA"},
                     "1": {"cik_str": 8, "ticker": "OWN"}}),
@@ -386,12 +384,25 @@ mod tests {
                         .collect();
                     json!({"facts": {"us-gaap": {"Assets": {"units": {"USD": facts}}}}})
                 }
-                _ if url.contains("submissions") => json!({"filings": {"files": [], "recent": {
-                    "accessionNumber": column(|filing| json!(filing.0)), "form": column(|_| json!("10-Q")),
-                    "filingDate": column(|filing| json!(filing.1)),
-                    "acceptanceDateTime": column(|filing| json!(format!("{}T12:00:00.000Z", filing.1))),
-                    "isXBRL": column(|_| json!(1)), "isInlineXBRL": column(|_| json!(1)),
-                    "primaryDocument": column(|_| json!("report.htm"))}}}),
+                _ if url.contains("submissions") => {
+                    // The SEC keeps the older ones on a page of their own.
+                    let is_page = url.ends_with("old.json");
+                    let is_old = |day: Date| day < WEDNESDAY.saturating_sub(100.days());
+                    let filed: Vec<_> = self.filed.iter().filter(|filing| is_old(filing.1) == is_page).collect();
+                    let column = |pick: fn(&(&'static str, Date, bool)) -> Value| {
+                        filed.iter().map(|filing| pick(filing)).collect::<Vec<_>>()
+                    };
+                    let receipts = json!({
+                        "accessionNumber": column(|filing| json!(filing.0)), "form": column(|_| json!("10-Q")),
+                        "filingDate": column(|filing| json!(filing.1)),
+                        "acceptanceDateTime": column(|filing| json!(format!("{}T12:00:00.000Z", filing.1))),
+                        "isXBRL": column(|_| json!(1)), "isInlineXBRL": column(|_| json!(1)),
+                        "primaryDocument": column(|_| json!("report.htm"))});
+                    match is_page {
+                        true => receipts,
+                        false => json!({"filings": {"files": [{"name": "old.json"}], "recent": receipts}}),
+                    }
+                }
                 _ => return Err(Fault::Unknown("test")),
             })
         }
@@ -532,7 +543,8 @@ mod tests {
     #[test]
     fn a_run_that_broke_off_leaves_a_gap_that_nobody_knows() {
         let mut desk = Desk::new();
-        desk.filed = vec![("a", WEDNESDAY.saturating_sub(300.days()), false)];
+        let old = WEDNESDAY.saturating_sub(300.days());
+        desk.filed = vec![("a", old, false), ("b", old, true)];
         desk.run(THURSDAY).unwrap();
         // The file of the company was written, and what we lack wasn't.
         let mut before = progress(&desk.store).unwrap();
@@ -541,6 +553,22 @@ mod tests {
         desk.store.write(FILE, before.into()).unwrap();
         desk.run(FRIDAY).unwrap();
         assert_eq!(desk.waiting(), ["a"]);
+    }
+
+    #[test]
+    fn a_report_on_the_list_of_a_companys_first_day_is_forgotten() {
+        let mut desk = Desk::new();
+        desk.filed = vec![("a", THURSDAY, true)];
+        // It is on the list of the day, and nowhere else yet.
+        let empty = Desk::new();
+        let answers = |url: &str| match url {
+            _ if url.contains("companyfacts") || url.contains("submissions") => empty.answer(url),
+            _ => desk.answer(url),
+        };
+        desk.run_against(&Fake(&answers), THURSDAY).unwrap();
+        assert_eq!(desk.waiting(), ["a"]);
+        desk.run(FRIDAY).unwrap();
+        assert_eq!((desk.waiting().len(), desk.seen().len()), (0, 1));
     }
 
     #[test]
