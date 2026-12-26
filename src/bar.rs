@@ -238,3 +238,59 @@ impl PriceFile {
         Ok(Self { rows, about })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_split_changes_only_the_close() {
+        let bar = Bar {
+            open: Some(4.0),
+            high: Some(8.0),
+            low: Some(2.0),
+            close: 12.0,
+            volume: Some(16.0),
+            vwap: Some(6.0),
+            dividend: Some(0.8),
+            source: Source::Polygon,
+        };
+        assert_eq!(
+            bar.in_other_shares(0.25, 0.25),
+            Bar {
+                open: Some(1.0),
+                high: Some(2.0),
+                low: Some(0.5),
+                close: 3.0,
+                volume: Some(64.0),
+                vwap: Some(1.5),
+                dividend: Some(0.2),
+                source: Source::Polygon,
+            }
+        );
+
+        let empty = Bar {
+            open: None,
+            high: None,
+            low: None,
+            close: 12.0,
+            volume: None,
+            vwap: None,
+            dividend: None,
+            source: Source::Fred,
+        };
+        assert_eq!(
+            empty.in_other_shares(0.25, 0.25),
+            Bar {
+                open: None,
+                high: None,
+                low: None,
+                close: 3.0,
+                volume: None,
+                vwap: None,
+                dividend: None,
+                source: Source::Fred,
+            }
+        );
+    }
+}
