@@ -97,10 +97,10 @@ pub struct Found {
 /// What Yahoo knows about a symbol besides its prices.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Details {
-    #[serde(rename(deserialize = "longname"))]
+    #[serde(alias = "longname")]
     pub name: Option<String>,
     /// Such as `EQUITY`, `ETF` or `MUTUALFUND`.
-    #[serde(rename(deserialize = "quoteType"))]
+    #[serde(alias = "quoteType")]
     pub kind: Option<String>,
     pub sector: Option<String>,
     pub industry: Option<String>,

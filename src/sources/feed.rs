@@ -2,6 +2,7 @@
 
 use std::io::Cursor;
 
+use bytes::Bytes;
 use url::Url;
 
 use crate::{
@@ -13,7 +14,10 @@ const NAME: &str = "a news feed";
 
 /// What a feed has, without what it doesn't date.
 pub fn articles(ask: &dyn Ask, source: &str, address: &Url) -> Result<Vec<Article>, Fault> {
-    let file = ask.get(NAME, address.as_str(), Key::None)?;
+    read(ask.get(NAME, address.as_str(), Key::InAddress)?, source)
+}
+
+fn read(file: Bytes, source: &str) -> Result<Vec<Article>, Fault> {
     let feed = feed_rs::parser::parse(Cursor::new(file))
         .map_err(|_| Fault::Failed(NAME, format!("({source}) sent something we can't read")))?;
     let article = |entry: feed_rs::model::Entry| {
@@ -39,7 +43,7 @@ pub fn yahoo(ask: &dyn Ask, symbol: &str) -> Result<Vec<Article>, Fault> {
         [("s", symbol), ("region", "US"), ("lang", "en-US")],
     );
     let address = address.map_err(|_| Fault::Failed(NAME, "has no address".into()))?;
-    let mut articles = articles(ask, "Yahoo Finance", &address)?;
+    let mut articles = read(ask.get(NAME, address.as_str(), Key::None)?, "Yahoo Finance")?;
     for article in &mut articles {
         article.tickers.insert(symbol.to_owned());
     }

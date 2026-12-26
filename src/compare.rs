@@ -1,4 +1,5 @@
-//! What differs between the newest table and another one with the same columns, such as that of an older collector.
+//! In which prices and volumes the newest table differs from another one, such as that of an older collector. Our other
+//! columns say where a price came from, which another collector can't know.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

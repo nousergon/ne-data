@@ -10,6 +10,7 @@ use arrow::{
 use bytes::Bytes;
 use jiff::{Timestamp, civil::Date};
 use parquet::arrow::ArrowWriter;
+use url::Url;
 
 use crate::{
     bar::{FileError, compressed},
@@ -47,11 +48,14 @@ impl<A: Ask> Ask for Recorder<A> {
         if !url.starts_with(PERMANENT)
             && let Ok(mut kept) = self.kept.lock()
         {
-            // The key isn't part of the address, so it isn't in here.
+            let url = match key {
+                Key::InAddress => Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_owned)),
+                _ => Some(url.to_owned()),
+            };
             kept.waiting.push(Answer {
                 at: Timestamp::now(),
                 source,
-                url: url.to_owned(),
+                url: url.unwrap_or_default(),
                 body: body.clone(),
             });
             if kept.waiting.iter().map(|answer| answer.body.len()).sum::<usize>() > GROUP {
@@ -155,6 +159,9 @@ mod tests {
         recorder
             .get("fred", "https://example.com/a", Key::Parameter("api_key", "secret"))
             .unwrap();
+        recorder
+            .get("a feed", "https://feed.example/secret", Key::InAddress)
+            .unwrap();
         recorder.save(&store, FRIDAY, "run").unwrap();
         let file = store.read(&format!("raw/{FRIDAY}/run.parquet")).unwrap().unwrap();
         let rows = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -165,6 +172,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rows.column(2).as_string::<i32>().value(0), "https://example.com/a");
+        assert_eq!(rows.column(2).as_string::<i32>().value(1), "feed.example");
         assert_eq!(rows.column(3).as_binary::<i32>().value(0), br#"{"a":1}"#);
     }
 }

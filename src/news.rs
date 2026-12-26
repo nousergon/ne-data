@@ -30,6 +30,8 @@ const TOPIC: usize = 15;
 const FEW: usize = 3;
 /// An excerpt has at most so many letters.
 const EXCERPT: usize = 600;
+/// A source whose newest story is older than so many days has stopped, also if it still answers.
+const SILENT: i64 = 7;
 /// The run fails if a larger share of the symbols has no feed.
 const TOLERATED: f64 = 0.05;
 
@@ -91,6 +93,8 @@ pub fn collect(
     let first = |source: String| (source.clone(), failing.get(&source).copied().unwrap_or(date));
     let mut failing = BTreeMap::new();
     let since = now - HOURS.hours();
+    let silent = now - (SILENT * 24).hours();
+    let speaks = |found: &[Article]| found.iter().any(|article| article.published >= silent);
     let is_new = |article: &Article| (since..=now).contains(&article.published) && !article.title.is_empty();
     let mut problems = Vec::new();
     let mut sections = BTreeMap::new();
@@ -99,7 +103,12 @@ pub fn collect(
     let mut articles = Vec::new();
     if let Some(key) = polygon_key {
         match polygon::news(ask, key, since) {
-            Ok(found) => articles.extend(found),
+            Ok(found) => {
+                if !speaks(&found) {
+                    failing.extend([first("Polygon".into())]);
+                }
+                articles.extend(found);
+            }
             Err(fault) => {
                 failing.extend([first("Polygon".into())]);
                 problems.push(fault.to_string());
@@ -107,17 +116,22 @@ pub fn collect(
         }
     }
     let mut failed = 0;
+    let mut heard = Vec::new();
     for (symbol, answer) in at_once(&stocks, |symbol| (symbol.clone(), feed::yahoo(ask, symbol))) {
         match answer {
-            Ok(found) => articles.extend(found),
+            Ok(found) => heard.extend(found),
             Err(fault) => {
                 warn!(symbol, %fault, "no news");
                 failed += 1;
             }
         }
     }
-    if failed as f64 > stocks.len() as f64 * TOLERATED {
+    let much = failed as f64 > stocks.len() as f64 * TOLERATED;
+    if much || !stocks.is_empty() && !speaks(&heard) {
         failing.extend([first("Yahoo".into())]);
+    }
+    articles.extend(heard);
+    if much {
         problems.push(format!("{failed} of {} symbols have no feed", stocks.len()));
     }
     articles.retain(is_new);
@@ -131,11 +145,17 @@ pub fn collect(
             .collect();
         let mut articles = Vec::new();
         let mut failed = 0;
-        for ((source, address), answer) in at_once(&feeds, |one| (*one, feed::articles(ask, one.0, one.1))) {
+        for ((source, _), answer) in at_once(&feeds, |one| (*one, feed::articles(ask, one.0, one.1))) {
             match answer {
-                Ok(found) => articles.extend(found),
+                Ok(found) => {
+                    if !speaks(&found) {
+                        warn!(topic, source, "nothing new for days");
+                        failing.extend([first(format!("{source} about {topic}"))]);
+                    }
+                    articles.extend(found);
+                }
                 Err(fault) => {
-                    warn!(topic, source, %address, %fault, "no news");
+                    warn!(topic, source, %fault, "no news");
                     failing.extend([first(format!("{source} about {topic}"))]);
                     failed += 1;
                 }
@@ -319,17 +339,23 @@ mod tests {
         let answers = |url: &str| -> Result<Value, Fault> {
             match url {
                 _ if url.contains("yahoo") => Ok(feed("new", "Fri, 06 Mar 2026 11:00:00 GMT")),
+                _ if url.contains("dead") => Ok(feed("dead", "Mon, 02 Feb 2026 11:00:00 GMT")),
                 _ if url.contains("old") => Ok(feed("old", "Mon, 02 Mar 2026 11:00:00 GMT")),
                 _ => Err(Fault::Failed("test", "is down".into())),
             }
         };
-        let topics = json!({"tech": {"One": ["https://old.example"], "Two": ["https://down.example"]}});
+        let topics = json!({"tech": {"Dead": ["https://dead.example"], "One": ["https://old.example"], "Two": ["https://down.example"]}});
         let topics: Topics = serde_json::from_value(topics).unwrap();
         let now = NOW.parse().unwrap();
         collect(&Fake(&answers), &store, &portfolio, &topics, None, now, "test").unwrap();
         let news = newest(&store).unwrap().unwrap();
         assert_eq!((news.date, news.sections["tech"].len()), (FRIDAY, 0));
-        assert_eq!(news.failing, [("Two about tech".to_owned(), FRIDAY)].into());
+        assert_eq!(
+            news.failing,
+            ["Dead about tech", "Two about tech"]
+                .map(|source| (source.to_owned(), FRIDAY))
+                .into()
+        );
         let story = &news.sections[PORTFOLIO][0];
         assert_eq!(
             (story.title.as_str(), story.excerpt.as_str()),

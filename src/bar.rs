@@ -48,7 +48,7 @@ impl Source {
         }
     }
 
-    fn named(name: &str) -> Option<Self> {
+    pub fn named(name: &str) -> Option<Self> {
         [Self::Fred, Self::Polygon, Self::Yahoo]
             .into_iter()
             .find(|source| source.name() == name)

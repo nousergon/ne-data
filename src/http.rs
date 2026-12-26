@@ -20,12 +20,14 @@ pub enum Fault {
     Failed(&'static str, String),
 }
 
-/// Never part of the address, so whoever writes that down doesn't write down a key.
+/// What a service wants besides the address. But for `InAddress`, whoever writes that down doesn't write down a key.
 #[derive(Clone, Copy)]
 pub enum Key<'a> {
     None,
     Bearer(&'a str),
     Parameter(&'static str, &'a str),
+    /// The address itself may hold one, as that of a paid news feed does. Only its host is ever written down.
+    InAddress,
     /// Who asks, for a service that wants another answer than this program's name. It can be private too.
     Caller(&'a str),
 }
@@ -78,7 +80,7 @@ impl Ask for Http {
         for attempt in 0..TRIES {
             let request = self.0.get(url);
             let request = match key {
-                Key::None => request,
+                Key::None | Key::InAddress => request,
                 Key::Bearer(key) => request.header("Authorization", format!("Bearer {key}")),
                 Key::Parameter(name, key) => request.query(name, key),
                 Key::Caller(who) => request.header("User-Agent", who),

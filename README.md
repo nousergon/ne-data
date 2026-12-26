@@ -27,6 +27,8 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 
 ## Use
 
+This is new, and its first store isn't in use yet. Until version 1 a layout can still change, and then you collect into an empty store.
+
 Needs [rustup](https://rustup.rs) and `make`.
 
 1. Copy `collector.example.toml` to `collector.toml`, and set the folder.
@@ -50,7 +52,7 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `news`: there is none from today or yesterday.
 - `missing`: a symbol on your list has had no price for three days.
 
-If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol on which the two differ.
+If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol whose prices or volumes differ.
 
 Daily files, histories and levels:
 

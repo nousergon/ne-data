@@ -9,7 +9,7 @@ use crate::news;
 const PATIENCE: i64 = 2;
 
 pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
-    if stored.config.news.is_empty() {
+    if stored.config.news.is_empty() && stored.config.portfolio.is_none() {
         return Ok(Vec::new());
     }
     let Some(news) = news::newest(stored.store)? else {
