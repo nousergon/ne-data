@@ -1,7 +1,7 @@
 //! The register of securities. A ticker is only a name: it changes, and another company can get it later. So each
 //! security has an id of ours that never changes, with its tickers and its registrars' identifiers over time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,9 @@ struct Security {
     tickers: BTreeMap<Date, String>,
     /// Such as `CUSIP 037833100`, by the day since when we know it.
     identifiers: BTreeMap<String, Date>,
+    /// The SEC's number of the company, by the day since when we know it. Two share classes have the same one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    companies: BTreeMap<Date, u64>,
 }
 
 impl Security {
@@ -75,6 +78,7 @@ impl Securities {
                     id,
                     tickers: BTreeMap::new(),
                     identifiers: BTreeMap::new(),
+                    companies: BTreeMap::new(),
                 });
                 self.0.len() - 1
             }
@@ -116,6 +120,28 @@ impl Securities {
     /// The id behind a ticker. One that is not on the register, such as a fund of the person's own list, is its own id.
     pub fn id(&self, ticker: &str, day: Date) -> String {
         self.holder(ticker, day).map_or(ticker, |at| &self.0[at].id).to_owned()
+    }
+
+    /// Notes which company a ticker belongs to today. A merger can move it to another one.
+    pub fn belongs(&mut self, ticker: &str, company: u64, today: Date) {
+        if let Some(at) = self.holder(ticker, today) {
+            let companies = &mut self.0[at].companies;
+            if companies.values().next_back() != Some(&company) {
+                companies.insert(today, company);
+            }
+        }
+    }
+
+    /// Every company that a security belongs or belonged to.
+    pub fn companies(&self) -> BTreeSet<u64> {
+        let companies = self.0.iter().flat_map(|security| security.companies.values());
+        companies.copied().collect()
+    }
+
+    /// The company behind a ticker, as far as we know, and since when we know it.
+    pub fn company(&self, ticker: &str, today: Date) -> Option<(Date, u64)> {
+        let companies = &self.0[self.holder(ticker, today)?].companies;
+        companies.last_key_value().map(|(since, company)| (*since, *company))
     }
 
     /// Every ticker that a security had, oldest first.

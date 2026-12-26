@@ -5,7 +5,7 @@ use std::{iter, sync::Mutex, thread, time::Duration};
 
 use bytes::Bytes;
 use serde_json::Value;
-use tracing::Span;
+use tracing::{Span, dispatcher};
 use ureq::{Agent, http::StatusCode};
 
 const TRIES: u32 = 4;
@@ -26,6 +26,8 @@ pub enum Key<'a> {
     None,
     Bearer(&'a str),
     Parameter(&'static str, &'a str),
+    /// Who asks, for a service that wants to know. It is private too.
+    Contact(&'a str),
 }
 
 /// What the sources need, so that a test can answer in place of the internet.
@@ -44,8 +46,10 @@ const AT_ONCE: usize = 8;
 pub fn at_once<T: Sync, R: Send>(all: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let waiting = Mutex::new(all.iter());
     let next = || waiting.lock().ok()?.next();
-    let run = Span::current();
-    let worker = || run.in_scope(|| iter::from_fn(next).map(&work).collect::<Vec<R>>());
+    // A new thread has neither the log nor the run that its lines belong to.
+    let (log, run) = (dispatcher::get_default(Clone::clone), Span::current());
+    let work = || run.in_scope(|| iter::from_fn(next).map(&work).collect::<Vec<R>>());
+    let worker = || dispatcher::with_default(&log, work);
     thread::scope(|scope| {
         let workers: Vec<_> = (0..AT_ONCE.min(all.len())).map(|_| scope.spawn(worker)).collect();
         workers
@@ -78,6 +82,7 @@ impl Ask for Http {
                 Key::None => request,
                 Key::Bearer(key) => request.header("Authorization", format!("Bearer {key}")),
                 Key::Parameter(name, key) => request.query(name, key),
+                Key::Contact(who) => request.header("User-Agent", who),
             };
             let mut wait = Duration::from_secs(1 << attempt);
             match request.call() {
@@ -148,6 +153,34 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
         ]);
         assert_eq!(Http::new().json("test", &address, Key::None), Ok(serde_json::json!({})));
+    }
+
+    #[test]
+    fn a_warning_from_a_worker_is_lost() {
+        let heard = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = tracing_subscriber::fmt().with_writer({
+            let heard = heard.clone();
+            move || Ear(heard.clone())
+        });
+        tracing::subscriber::with_default(log.finish(), || {
+            let _run = tracing::info_span!("run", id = "r1").entered();
+            at_once(&[()], |()| tracing::warn!("trouble"));
+        });
+        let heard = String::from_utf8(heard.lock().unwrap().clone()).unwrap();
+        assert!(heard.contains("r1") && heard.contains("trouble"), "{heard}");
+    }
+
+    struct Ear(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Ear {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(line);
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

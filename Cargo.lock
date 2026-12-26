@@ -1509,6 +1509,7 @@ dependencies = [
  "jiff",
  "object_store",
  "parquet",
+ "quick-xml",
  "serde",
  "serde_json",
  "tempfile",

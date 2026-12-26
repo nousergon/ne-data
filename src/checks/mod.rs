@@ -5,7 +5,9 @@ use tracing::{info, warn};
 
 use crate::{config::Config, members::Symbols, store::Store};
 
+mod filings;
 mod freshness;
+mod holdings;
 mod members;
 mod missing;
 
@@ -20,7 +22,9 @@ pub struct Stored<'a> {
 type Check = fn(&Stored) -> Result<Vec<String>, String>;
 
 const CHECKS: &[(&str, Check)] = &[
+    ("filings", filings::check),
     ("freshness", freshness::check),
+    ("holdings", holdings::check),
     ("members", members::check),
     ("missing", missing::check),
 ];
@@ -79,6 +83,7 @@ mod tests {
                     history_start: crate::fake::WEDNESDAY,
                     polygon_key_env: None,
                     fred_key_env: None,
+                    sec_contact_env: None,
                 },
                 symbols: Symbols {
                     listed: listed.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>(),

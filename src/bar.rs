@@ -13,7 +13,10 @@ use arrow::{
 use bytes::Bytes;
 use jiff::{Timestamp, ToSpan, civil::Date};
 use parquet::{
-    arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+    arrow::{
+        ArrowWriter,
+        arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder},
+    },
     basic::{Compression, ZstdLevel},
     file::{
         metadata::KeyValue,
@@ -93,6 +96,9 @@ pub struct About {
     pub missing: Vec<String>,
     /// Two sources, or two answers of one, were more than 5% apart. The first settled price is in here.
     pub disputed: Vec<String>,
+    /// Every source answered. So what is missing isn't there, and wasn't only late.
+    #[serde(default)]
+    pub answered: bool,
     /// Only a history has this and the next one. The day on which its prices meet those that we collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<Date>,
@@ -141,6 +147,19 @@ pub fn parquet(rows: &RecordBatch, about: &str) -> Result<Bytes, FileError> {
     Ok(writer.into_inner()?.into())
 }
 
+/// What it says it is, and its rows.
+pub fn open(file: Bytes) -> Result<(String, ParquetRecordBatchReader), FileError> {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let entries = reader.metadata().file_metadata().key_value_metadata();
+    let about = entries.and_then(|all| all.iter().find(|entry| entry.key == ABOUT)?.value.clone());
+    Ok((about.ok_or(FileError::Column("description"))?, reader.build()?))
+}
+
+/// The number of a day since 1970, as a day.
+pub fn numbered_day(number: i32) -> Option<Date> {
+    FIRST.checked_add(number.days()).ok()
+}
+
 impl PriceFile {
     pub fn to_parquet(&self) -> Result<Bytes, FileError> {
         let number = |pick: fn(&Bar) -> Option<f64>| -> Arc<dyn Array> {
@@ -180,16 +199,10 @@ impl PriceFile {
     }
 
     pub fn from_parquet(file: Bytes) -> Result<Self, FileError> {
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?;
-        let about = reader
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .and_then(|all| all.iter().find(|entry| entry.key == ABOUT)?.value.clone())
-            .ok_or(FileError::Column("description"))?;
+        let (about, batches) = open(file)?;
         let about = serde_json::from_str(&about)?;
         let mut rows = Rows::new();
-        for batch in reader.build()? {
+        for batch in batches {
             let batch = batch?;
             let days = batch
                 .column_by_name("day")
@@ -219,9 +232,7 @@ impl PriceFile {
                     dividend: number(6),
                     source: Source::named(sources.value(row)).ok_or(FileError::Column("source"))?,
                 };
-                let day = FIRST
-                    .checked_add(days.value(row).days())
-                    .map_err(|_| FileError::Column("day"))?;
+                let day = numbered_day(days.value(row)).ok_or(FileError::Column("day"))?;
                 rows.insert((day, symbols.value(row).to_owned()), bar);
             }
         }

@@ -11,6 +11,9 @@ history_start = "2016-01-01"
 polygon_key_env = "POLYGON_API_KEY"
 fred_key_env = "FRED_API_KEY"
 
+# The variable with your name and email address. The SEC wants to know who asks, and refuses `filings` without it.
+sec_contact_env = "SEC_CONTACT"
+
 # Indexes and rates: Yahoo's name for the evening, FRED's for the settled number.
 [levels]
 VIX = { yahoo = "^VIX", fred = "VIXCLS" }

@@ -2,7 +2,7 @@
 
 Collects daily market data into plain [Parquet](https://parquet.apache.org) files, in a folder or an S3 bucket. Any tool can read them.
 
-**Status: being built.** It collects index members and daily prices, and computes one table from them. Company filings and news come next.
+**Status: being built.** It collects index members, daily prices, company filings and the reports of big holders, and computes one table from the prices. News comes next.
 
 ## How it works
 
@@ -18,6 +18,8 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 - **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when.
 - **Two runs at once are safe.** A file is saved only if nobody changed it since it was read.
 - **Index levels and rates**, such as the VIX: `levels.parquet`, each as one long series.
+- **Company filings**: `filings/{company}.parquet` has every number that a company filed with the SEC. Each has the time at which the SEC took it in, and the time at which we first saw it. A correction is a new row, so you can always ask what was known at some moment. If the SEC's own collection lacks a report, its numbers come from the report itself.
+- **Big holders** (form 13F): `holdings/{day}.parquet` has all reports of a day, with all holders and all papers.
 - **One command, at any time.** `prices` completes the last five weekdays, and for 30 days every day that still lacks something. In the evening it adds today from Yahoo. The next morning it replaces that with the settled prices from Polygon and FRED, which always win. If neither has a price, there is no row, and the file names the symbol. A run that failed is repaired by the next one.
 - **One symbol can't stop the others.** A stock can join or leave the list at any time. What was collected stays.
 
@@ -28,6 +30,7 @@ Needs [rustup](https://rustup.rs) and `make`.
 1. Copy `collector.example.toml` to `collector.toml`, and set the folder.
 2. Put symbols that are in no index in `symbols.txt` in that folder.
 3. `cargo run --release -- members`, then `cargo run --release -- prices`, then `cargo run --release -- panel` and `cargo run --release -- levels`
+4. For the SEC: `cargo run --release -- filings` and `cargo run --release -- holdings`. The first run of each takes some minutes. The SEC wants your name and address with each request, so set `sec_contact_env`.
 
 They log one JSON line per step, and exit with 1 if a source is down or more than 5% of the symbols have no price or no history. If the list of an index can't be had, its last one stays in use.
 
@@ -35,6 +38,8 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 
 `cargo run --release -- check` looks for what no single run can see, and exits with 1 if it finds something. It only reads:
 
+- `filings`: the SEC's lists don't come any more, the numbers of a report or a whole company are late, a symbol is of no company or fund that the SEC knows, or a company on your list hasn't reported for 130 days (400 if it reports from abroad).
+- `holdings`: the reports of big holders don't come any more, or some of a day are missing.
 - `freshness`: the newest table is older than the last weekday, or its last day is older than the last two.
 - `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.
 - `missing`: a symbol on your list has had no price for three days.
@@ -62,6 +67,34 @@ The table:
 | `dividends` | Divide a price by it to put the dividends back |
 | `source` | `yahoo` is an evening price or from the past, `polygon` is settled |
 | `listed` | Whether the symbol is on your list today |
+
+Company filings, one row for each number in each filing:
+
+| Column | |
+| --- | --- |
+| `concept`, `unit` | Such as `us-gaap:Assets` and `USD` |
+| `start`, `end` | What the number is about. A balance has no `start` |
+| `value` | |
+| `accession`, `form` | The filing |
+| `year`, `period` | What the filing is about. The number can be of an earlier year |
+| `filed` | The SEC's date. After half past five in the evening it is the next day |
+| `accepted` | The minute in which the SEC took it in |
+| `seen` | When we first had it |
+
+`securities.json` says which company a stock belongs to. Two share classes have the same one.
+
+Big holders, one row for each paper in each report:
+
+| Column | |
+| --- | --- |
+| `holders` | The SEC's number of the holder, or of several who report together |
+| `accession`, `form` | The report |
+| `amendment` | `RESTATEMENT` replaces the holder's report for the quarter, `NEW HOLDINGS` adds to it |
+| `period` | The last day of the quarter |
+| `filed`, `accepted` | As above. It can be 45 days after the quarter or later |
+| `cusip`, `kind` | The paper, and whether `amount` counts shares (`SH`) or a bond's dollars (`PRN`) |
+| `option` | `Put` or `Call`. Then nobody holds the shares |
+| `amount`, `value` | `value` is in dollars |
 
 Yahoo offers no official service, and an index's list belongs to its owner. Check each vendor's terms before you use or publish its data.
 

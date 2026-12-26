@@ -21,6 +21,8 @@ pub struct Config {
     pub history_start: Date,
     pub polygon_key_env: Option<String>,
     pub fred_key_env: Option<String>,
+    /// The variable with a name and an address, which the SEC wants from whoever asks.
+    pub sec_contact_env: Option<String>,
 }
 
 #[derive(Deserialize)]

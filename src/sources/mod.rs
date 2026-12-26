@@ -3,7 +3,10 @@
 pub mod fred;
 pub mod fund;
 pub mod polygon;
+pub mod sec;
+pub mod thirteen_f;
 pub mod wikipedia;
+pub mod xbrl;
 pub mod yahoo;
 
 /// Vendors send many prices as 32-bit numbers, so 1255.69 arrives as 1255.68994140625. This gives back what they meant.

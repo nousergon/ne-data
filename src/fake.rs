@@ -12,13 +12,17 @@ pub const THURSDAY: Date = jiff::civil::date(2026, 3, 5);
 pub const FRIDAY: Date = jiff::civil::date(2026, 3, 6);
 pub const MONDAY: Date = jiff::civil::date(2026, 3, 9);
 
-pub type Answers = dyn Fn(&str) -> Result<Value, Fault> + Sync;
+pub type Answers<'a> = dyn Fn(&str) -> Result<Value, Fault> + Sync + 'a;
 
-pub struct Fake<'a>(pub &'a Answers);
+pub struct Fake<'a>(pub &'a Answers<'a>);
 
 impl Ask for Fake<'_> {
     fn get(&self, _: &'static str, url: &str, _: Key) -> Result<Bytes, Fault> {
-        Ok((self.0)(url)?.to_string().into())
+        Ok(match (self.0)(url)? {
+            // A file that isn't JSON.
+            Value::String(text) => text.into(),
+            answer => answer.to_string().into(),
+        })
     }
 }
 
