@@ -50,6 +50,8 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `news`: there is none from today or yesterday.
 - `missing`: a symbol on your list has had no price for three days.
 
+If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol on which the two differ.
+
 Daily files, histories and levels:
 
 | Column | |

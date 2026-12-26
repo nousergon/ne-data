@@ -23,6 +23,7 @@ One row per module. A new module adds its row.
 | `src/filings.rs` | The job that keeps companies' filings complete: who filed something new, and what the SEC's collection lacks |
 | `src/facts.rs` | The file with every number that a company filed, and when it was known |
 | `src/holdings.rs` | The job and the files with the reports of big holders |
+| `src/compare.rs` | What differs between the newest table and another one |
 | `src/checks/` | What no single run can see, such as a job that stopped. One file per check |
 | `src/bar.rs` | One symbol's day, and the file that holds many of them |
 | `src/sources/` | One file per vendor: its address, and its answer as what we keep. `sec.rs` asks, and `xbrl.rs` and `thirteen_f.rs` read its two kinds of files |

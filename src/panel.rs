@@ -64,7 +64,7 @@ pub struct Published {
     pub day: Date,
     run: String,
     pub published_at: Timestamp,
-    prices: String,
+    pub prices: String,
     adjustments: String,
     contributions: String,
     /// The index members of that moment.

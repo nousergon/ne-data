@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 mod bar;
 mod checks;
+mod compare;
 mod config;
 mod contributions;
 mod dividends;
@@ -74,6 +75,11 @@ enum Job {
         #[arg(long, default_value_t = 30)]
         days: i64,
     },
+    /// Say what differs between the newest table and another one with the same columns. It only reads.
+    Compare {
+        /// A Parquet file on this machine.
+        table: PathBuf,
+    },
     /// Look for what no single run can see, such as a job that stopped. It only reads.
     Check,
 }
@@ -101,7 +107,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         today: now.date(),
         run: id,
     };
-    let done = match command.job {
+    let done = match &command.job {
         Job::Members => members::collect(&ask, &store, &config.indexes, now.timestamp(), id),
         Job::Prices { days } => {
             let prices = prices::Prices {
@@ -115,7 +121,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
                 now: now.clone(),
                 run: id,
             };
-            prices.collect(days)
+            prices.collect(*days)
         }
         Job::Levels => {
             let levels = levels::Levels {
@@ -131,7 +137,10 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             levels.build()
         }
         Job::Panel { days } => {
-            let panel = panel::Panel { past: pasts(), days };
+            let panel = panel::Panel {
+                past: pasts(),
+                days: *days,
+            };
             panel.build()
         }
         Job::Portfolio => {
@@ -175,8 +184,9 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
                 today: now.date(),
                 run: id,
             };
-            holdings.collect(days)
+            holdings.collect(*days)
         }
+        Job::Compare { table } => compare::run(&store, table),
         Job::Check => checks::run(&checks::Stored {
             store: &store,
             config: &config,
