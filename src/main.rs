@@ -67,10 +67,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     info!(symbols = symbols.listed.len(), "start");
     let ask = raw::Recorder::new(http::Http::new())?;
     let done = match command.job {
-        Job::Members => {
-            let ask = &http::Http::new();
-            members::collect(ask, &store, &config.indexes, now.timestamp(), now.date(), id)
-        }
+        Job::Members => members::collect(&ask, &store, &config.indexes, now.timestamp(), now.date(), id),
         Job::Prices { days } => {
             let prices = prices::Prices {
                 ask: &ask,
