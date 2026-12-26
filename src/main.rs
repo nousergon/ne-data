@@ -130,8 +130,9 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             let filings = filings::Filings {
                 ask: &ask,
                 store: &store,
+                symbols: &symbols.listed,
                 contact: contact()?,
-                now: now.timestamp(),
+                clock: &Timestamp::now,
                 today: now.date(),
                 run: id,
             };

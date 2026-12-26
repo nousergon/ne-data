@@ -96,6 +96,9 @@ pub struct About {
     pub missing: Vec<String>,
     /// Two sources, or two answers of one, were more than 5% apart. The first settled price is in here.
     pub disputed: Vec<String>,
+    /// Every source answered. So what is missing isn't there, and wasn't only late.
+    #[serde(default)]
+    pub answered: bool,
     /// Only a history has this and the next one. The day on which its prices meet those that we collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<Date>,

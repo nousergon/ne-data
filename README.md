@@ -87,7 +87,7 @@ Big holders, one row for each paper in each report:
 
 | Column | |
 | --- | --- |
-| `holder` | The SEC's number of the holder |
+| `holders` | The SEC's number of the holder, or of several who report together |
 | `accession`, `form` | The report |
 | `amendment` | `RESTATEMENT` replaces the holder's report for the quarter, `NEW HOLDINGS` adds to it |
 | `period` | The last day of the quarter |

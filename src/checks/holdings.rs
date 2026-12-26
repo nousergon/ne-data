@@ -1,7 +1,5 @@
 //! Do the reports of the big holders still come? There are some on every day that has filings.
 
-use jiff::ToSpan;
-
 use super::{Stored, weekdays_before};
 use crate::holdings;
 
@@ -11,7 +9,7 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     if stored.config.sec_contact_env.is_none() {
         return Ok(Vec::new());
     }
-    let days = holdings::abouts(stored.store, stored.today.saturating_sub(30.days()))?;
+    let days = holdings::progress(stored.store)?.days;
     let since = weekdays_before(stored.today, DAYS);
     let mut problems = Vec::new();
     match days.last_key_value() {
@@ -21,17 +19,17 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
         }
         Some(_) => {}
     }
-    for (day, about) in days.range(..since) {
-        let missing = about.as_ref().map_or(0, |about| about.missing.len());
-        if missing > 0 {
-            problems.push(format!("{missing} reports of big holders from {day} never came"));
-        }
+    for (day, state) in days.range(..since).filter(|(_, state)| !state.missing.is_empty()) {
+        let missing = state.missing.len();
+        problems.push(format!("{missing} reports of big holders from {day} never came"));
     }
     Ok(problems)
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::{super::tests::Desk, *};
     use crate::fake::*;
 
@@ -43,17 +41,15 @@ mod tests {
             desk.check(check, MONDAY),
             ["no reports of big holders were ever collected"]
         );
-        let about = holdings::About {
-            missing: ["a".to_owned()].into(),
-            ..Default::default()
-        };
-        let file = holdings::to_parquet(&Vec::new(), &about).unwrap();
-        desk.store.write("holdings/2026-02-27.parquet", file).unwrap();
+        let day = json!({"reports": 5, "missing": ["a"]});
+        let progress = json!({"run": "", "written_at": "2026-02-27T12:00:00Z", "days": {"2025-10-01": day,
+            "2026-02-27": {"reports": 5, "missing": []}}});
+        desk.store.write("holdings.json", progress.to_string().into()).unwrap();
         assert_eq!(
             desk.check(check, MONDAY),
             [
                 "the newest reports of big holders are from 2026-02-27",
-                "1 reports of big holders from 2026-02-27 never came"
+                "1 reports of big holders from 2025-10-01 never came"
             ]
         );
     }

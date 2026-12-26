@@ -2,7 +2,7 @@
 //! we first saw the number. So a reader can ask what was known at any moment, and nothing is ever corrected in place.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -56,18 +56,30 @@ fn key(fact: &Fact) -> Key {
 pub struct Facts(BTreeMap<Key, Row>);
 
 impl Facts {
-    /// Adds what we didn't have, and says how many that were. A number that the SEC no longer lists stays.
+    /// Adds what we didn't have, and says how many that were. A number that the SEC no longer lists stays, and so does
+    /// the time at which we saw it.
     pub fn add(&mut self, facts: Vec<Fact>, receipts: &BTreeMap<String, Receipt>, now: Timestamp) -> usize {
-        let before = self.0.len();
+        let mut new = 0;
         for fact in facts {
             let accepted = receipts.get(&fact.accession).map(|receipt| receipt.accepted);
-            self.0.entry(key(&fact)).or_insert(Row {
-                fact,
-                accepted,
-                seen: now,
-            });
+            match self.0.entry(key(&fact)) {
+                Entry::Vacant(place) => {
+                    place.insert(Row {
+                        fact,
+                        accepted,
+                        seen: now,
+                    });
+                    new += 1;
+                }
+                // The SEC hadn't said it yet.
+                Entry::Occupied(mut held) if held.get().accepted.is_none() && accepted.is_some() => {
+                    held.get_mut().accepted = accepted;
+                    new += 1;
+                }
+                Entry::Occupied(_) => {}
+            }
         }
-        self.0.len() - before
+        new
     }
 
     /// The filings that we have numbers of.

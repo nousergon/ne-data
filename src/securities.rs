@@ -138,13 +138,10 @@ impl Securities {
         companies.copied().collect()
     }
 
-    /// The company behind a ticker, as far as we know.
-    pub fn company(&self, ticker: &str, today: Date) -> Option<u64> {
-        self.0[self.holder(ticker, today)?]
-            .companies
-            .values()
-            .next_back()
-            .copied()
+    /// The company behind a ticker, as far as we know, and since when we know it.
+    pub fn company(&self, ticker: &str, today: Date) -> Option<(Date, u64)> {
+        let companies = &self.0[self.holder(ticker, today)?].companies;
+        companies.last_key_value().map(|(since, company)| (*since, *company))
     }
 
     /// Every ticker that a security had, oldest first.

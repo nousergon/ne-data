@@ -34,8 +34,17 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     let unknown = progress.without_company.iter();
     problems.extend(unknown.map(|symbol| format!("the SEC names no company for {symbol}")));
     for symbol in &stored.symbols.listed {
-        let company = stored.symbols.securities.company(symbol, stored.today);
-        if let Some(newest) = company.and_then(|company| progress.newest.get(&company)) {
+        let member = stored.symbols.securities.company(symbol, stored.today);
+        let company = member
+            .map(|(_, company)| company)
+            .or(progress.others.get(symbol).copied());
+        let newest = company.and_then(|company| progress.newest.get(&company));
+        // A stock on one's own list can be a fund, which has no reports.
+        let new = member.is_none_or(|(since, _)| since >= stored.today.saturating_sub(QUARTER.days()));
+        if newest.is_none() && !new {
+            problems.push(format!("there is no report of {symbol}"));
+        }
+        if let Some(newest) = newest {
             let abroad = ["20-F", "40-F", "6-K"].contains(&newest.form.trim_end_matches("/A"));
             let patience = if abroad { YEAR } else { QUARTER };
             if newest.filed < stored.today.saturating_sub(patience.days()) {

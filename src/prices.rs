@@ -99,17 +99,22 @@ impl Prices<'_> {
         }
     }
 
-    /// Polygon's prices don't change after a month. So a long run that broke off goes on where it was.
+    /// Prices don't change after a month, and a day for which every source answered then is done. So a long run that
+    /// broke off goes on where it was.
     fn is_final(&self, day: Date) -> Result<bool, String> {
         if day >= self.now.date().saturating_sub(PATIENCE.days()) {
             return Ok(false);
         }
         let held = self.held(day)?;
-        Ok(held.is_some_and(|file| file.rows.values().any(|bar| bar.source == Source::Polygon)))
+        let settled = |file: &PriceFile| {
+            self.polygon_key.is_none() || file.rows.values().any(|bar| bar.source == Source::Polygon)
+        };
+        Ok(held.is_some_and(|file| file.about.answered && settled(&file)))
     }
 
     /// Some days in a row, newest first. They are saved before the next ones begin.
     fn complete(&self, days: &[Date], problems: &mut Vec<String>) {
+        let before = problems.len();
         let mut drafts = Vec::new();
         for day in days {
             match self.settle(*day, problems) {
@@ -120,9 +125,10 @@ impl Prices<'_> {
         self.settle_levels(&mut drafts, problems);
         let unanswered = self.fill_gaps(&mut drafts);
         self.add_dividends(&mut drafts, problems);
+        let answered = unanswered.is_empty() && problems.len() == before;
         for draft in drafts {
             let day = draft.day;
-            if let Err(problem) = self.finish(draft, &unanswered) {
+            if let Err(problem) = self.finish(draft, &unanswered, answered) {
                 problems.push(format!("{day}: {problem}"));
             }
         }
@@ -294,7 +300,7 @@ impl Prices<'_> {
         }
     }
 
-    fn finish(&self, draft: Draft, unanswered: &[Fault]) -> Result<(), String> {
+    fn finish(&self, draft: Draft, unanswered: &[Fault], answered: bool) -> Result<(), String> {
         let Draft {
             day,
             held,
@@ -316,7 +322,12 @@ impl Prices<'_> {
         let share = 1.0 - missing.len() as f64 / wanted;
         let settled = bars.values().filter(|bar| bar.source.settled()).count();
         let rows: Rows = bars.into_iter().map(|(symbol, bar)| ((day, symbol), bar)).collect();
-        let same = held.is_some_and(|h| h.rows == rows && h.about.missing == missing && h.about.disputed == disputed);
+        let same = held.is_some_and(|h| {
+            let about = &h.about;
+            // That they all answered once is enough.
+            let answered = about.answered || !answered;
+            h.rows == rows && about.missing == missing && about.disputed == disputed && answered
+        });
         info!(%day, rows = rows.len(), settled, missing = missing.len(), disputed = disputed.len(), changed = !same, "day");
         if !missing.is_empty() || !disputed.is_empty() {
             warn!(%day, missing = missing.join(" "), disputed = disputed.join(" "), "not every symbol");
@@ -327,6 +338,7 @@ impl Prices<'_> {
                 written_at: self.now.timestamp(),
                 missing,
                 disputed,
+                answered,
                 joined: None,
                 yahoo_splits: BTreeSet::new(),
             };
@@ -484,18 +496,23 @@ mod tests {
         let desk = Desk::new();
         let later = FRIDAY.saturating_add(60.days());
         let asked = std::sync::Mutex::new(0);
-        let answers = |url: &str| {
-            if url.contains(&format!("/{FRIDAY}")) {
-                *asked.lock().unwrap() += 1;
-                return Ok(polygon_answer(&[("AAA", 5.0)]));
-            }
-            Ok(json!({"chart": {"result": []}}))
+        let run = |yahoo: bool| {
+            let answers = |url: &str| match url {
+                _ if url.contains(&format!("/{FRIDAY}")) => {
+                    *asked.lock().unwrap() += 1;
+                    Ok(polygon_answer(&[("AAA", 5.0)]))
+                }
+                _ if url.contains("polygon") => Ok(json!({})),
+                _ if yahoo => Ok(yahoo_answer(&[(FRIDAY, 7.0)], json!({}))),
+                _ => Err(Fault::Failed("test", "is down".into())),
+            };
+            let _ = desk.run_days(&["AAA", "BBB"], later.at(6, 0, 0, 0), true, &answers, 44);
+            (desk.day(FRIDAY).unwrap().rows.len(), *asked.lock().unwrap())
         };
-        for days in [44, 44] {
-            let _ = desk.run_days(&["AAA"], later.at(6, 0, 0, 0), true, &answers, days);
-        }
-        assert_eq!(desk.day(FRIDAY).unwrap().rows.len(), 1);
-        assert_eq!(*asked.lock().unwrap(), 1);
+        // As long as a source is down, the day isn't done.
+        assert_eq!(run(false), (1, 1));
+        assert_eq!(run(true), (2, 2));
+        assert_eq!(run(true), (2, 2));
     }
 
     #[test]
