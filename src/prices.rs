@@ -303,8 +303,8 @@ impl Prices<'_> {
                 written_at: self.now.timestamp(),
                 missing,
                 disputed,
-                shares_of: None,
-                splits: Vec::new(),
+                joined: None,
+                yahoo_splits: BTreeSet::new(),
             };
             let name = file_name(day);
             let file = PriceFile { rows, about }

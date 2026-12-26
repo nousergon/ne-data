@@ -49,7 +49,7 @@ Daily files, histories and levels:
 | `dividend` | By Polygon's list. Paid on each share. Who buys on this day or later doesn't get it |
 | `source` | `yahoo` is an evening price, `polygon` and `fred` are settled |
 
-A history counts all prices in the shares of one day, `shares_of` in its metadata.
+A history holds what Yahoo said. The table corrects it with the splits that are known by then.
 
 The table:
 

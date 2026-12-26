@@ -697,6 +697,10 @@ mod tests {
             desk.build(&["AAA"], "AAA", &answers).0,
             [(20.0, 630.0), (20.5, 600.0), (20.5, 600.0)]
         );
+        // The same if it left our list before the split became known.
+        let desk = Desk::new(&[(MONDAY, &[("AAA", 20.5)])]);
+        assert_eq!(desk.build(&["AAA"], "AAA", &unknown).0[0], (21.0, 600.0));
+        assert_eq!(desk.build(&[], "AAA", &answers).0[0], (20.0, 630.0));
     }
 
     #[test]
@@ -840,7 +844,7 @@ mod tests {
             }
         };
         let prices = desk.build(&["AAA"], "AAA", &answers).0;
-        assert_eq!(prices.iter().map(|row| row.0).collect::<Vec<_>>(), [3.5, 4.0, 4.5]);
+        assert_eq!(prices.iter().map(|row| row.0).collect::<Vec<_>>(), [3.5, 4.0, 4.5, 4.5]);
     }
 
     #[test]

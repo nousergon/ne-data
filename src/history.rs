@@ -1,4 +1,5 @@
-//! What a symbol was worth before we collected it every day: one file each, fetched once when it joins.
+//! What a symbol was worth before we collected it every day: one file each, fetched once when it joins. It keeps what
+//! Yahoo said. That is corrected anew for each table, with the splits known by then, also when the symbol has left.
 
 use std::collections::BTreeMap;
 
@@ -41,7 +42,7 @@ impl Histories<'_> {
         splits: &BTreeMap<Date, Split>,
     ) -> (Series, Option<String>) {
         let name = format!("history/{id}.parquet");
-        let (held, problem) = match self.held(&name) {
+        let (held, mut problem) = match self.held(&name) {
             Ok(held) => match ticker.map(|ticker| self.complete(ticker, &name, days, splits, held.as_ref())) {
                 Some(Ok(new)) => (new.or(held), None),
                 Some(Err(problem)) => (held, Some(problem)),
@@ -50,15 +51,11 @@ impl Histories<'_> {
             Err(problem) => (None, Some(problem)),
         };
         let mut series = Series::new();
-        if let Some(PriceFile {
-            rows,
-            about: About {
-                shares_of: Some(shares_of),
-                ..
-            },
-        }) = held
-        {
-            series.extend(rows.into_iter().map(|((day, _), bar)| (day, (bar, shares_of))));
+        if let Some(held) = held {
+            match corrected(id, held, days, splits) {
+                Some(before) => series = before,
+                None => problem = Some(format!("we lost the day on which {name} meets our prices")),
+            }
         }
         series.extend(days.iter().map(|(day, bar)| (*day, (bar.clone(), *day))));
         (series, problem)
@@ -69,7 +66,7 @@ impl Histories<'_> {
         self.store.read(name)?.map(read).transpose()
     }
 
-    /// Fetches the history of a symbol that is new, that came back after a gap, or that had a split we didn't know. `None` if ours is complete.
+    /// Fetches the history of a symbol that is new, or that came back after a gap. `None` if ours is complete.
     fn complete(
         &self,
         symbol: &str,
@@ -81,45 +78,27 @@ impl Histories<'_> {
         let Some(joined) = self.joined(days) else {
             return Ok(None);
         };
-        // A split that became known later, or was taken back, makes a history wrong.
-        let known = |until: Date| splits.range(..=until).map(|(on, _)| *on).collect::<Vec<_>>();
-        let good = |about: &About| {
-            about
-                .shares_of
-                .is_some_and(|day| day >= joined && about.splits == known(day))
-        };
-        if held.is_some_and(|file| good(&file.about)) {
+        if held.is_some_and(|file| file.about.joined >= Some(joined)) {
             return Ok(None);
         }
-        let mut found = yahoo::bars(self.ask, symbol, self.start, self.today).map_err(|fault| fault.to_string())?;
-        leave_only_cash(splits.range(..=joined), &mut found);
-        add_missed_splits(symbol, splits.range(..=joined), &mut found);
-        let found = found.bars;
-        let both = days
-            .range(joined..)
-            .find_map(|(day, bar)| Some((*day, bar.close / found.get(day)?.close)));
-        let (joined, times) = both.ok_or("no day that both we and Yahoo have")?;
-        let since = splits
-            .range(joined..)
-            .filter(|(on, _)| **on > joined)
-            .map(|(_, split)| split.ratio())
-            .product();
-        let times = shares(times, since);
-        let convert = |(day, bar): (&Date, &Bar)| (*day, bar.in_other_shares(times, times));
-        let mut bars: BTreeMap<Date, Bar> = found.range(..joined).map(convert).collect();
+        let found = yahoo::bars(self.ask, symbol, self.start, self.today).map_err(|fault| fault.to_string())?;
+        let mut bars = found.bars;
+        let both = days.range(joined..).find(|(day, _)| bars.contains_key(day));
+        let (joined, _) = both.ok_or("no day that both we and Yahoo have")?;
+        bars.retain(|day, _| day <= joined);
         if let Some(held) = held {
-            keep_missed_days(&held.rows, joined, &mut bars)?;
+            keep_missed_days(&held.rows, splits, &mut bars)?;
         }
         let rows: Rows = bars
             .into_iter()
             .map(|(day, bar)| ((day, symbol.to_owned()), bar))
             .collect();
-        info!(symbol, days = rows.len(), %joined, times, "new history");
+        info!(symbol, days = rows.len(), %joined, "new history");
         let about = About {
             run: self.run.into(),
             written_at: self.now,
-            shares_of: Some(joined),
-            splits: known(joined),
+            joined: Some(*joined),
+            yahoo_splits: found.splits,
             ..About::default()
         };
         let file = PriceFile { rows, about };
@@ -138,9 +117,30 @@ impl Histories<'_> {
     }
 }
 
-/// Yahoo can leave out a day that it had before. The nearest day that both have says how to count ours in the new
-/// shares.
-fn keep_missed_days(ours: &Rows, joined: Date, bars: &mut BTreeMap<Date, Bar>) -> Result<(), String> {
+/// The days before we collected it, in the shares of the day on which both meet.
+fn corrected(id: &str, held: PriceFile, days: &BTreeMap<Date, Bar>, splits: &BTreeMap<Date, Split>) -> Option<Series> {
+    let mut found = yahoo::Found {
+        bars: held.rows.into_iter().map(|((day, _), bar)| (day, bar)).collect(),
+        splits: held.about.yahoo_splits,
+    };
+    let joined = held.about.joined?;
+    let measured = days.get(&joined)?.close / found.bars.get(&joined)?.close;
+    leave_only_cash(splits.range(..=joined), &mut found);
+    add_missed_splits(id, splits.range(..=joined), &mut found);
+    let since = splits
+        .range(joined..)
+        .filter(|(on, _)| **on > joined)
+        .map(|(_, split)| split.ratio())
+        .product();
+    let times = shares(measured, since);
+    let before = found.bars.range(..joined);
+    let convert = |(day, bar): (&Date, &Bar)| (*day, (bar.in_other_shares(times, times), joined));
+    Some(before.map(convert).collect())
+}
+
+/// Yahoo can leave out a day that it had before. The nearest day that both answers have, with no split between, says
+/// how to count the old one in the new shares.
+fn keep_missed_days(ours: &Rows, splits: &BTreeMap<Date, Split>, bars: &mut BTreeMap<Date, Bar>) -> Result<(), String> {
     let both = |((day, _), old): (&(Date, String), &Bar)| {
         let new = bars.get(day)?;
         let volumes = old.volume.zip(new.volume).filter(|(old, new)| *old > 0.0 && *new > 0.0);
@@ -150,9 +150,14 @@ fn keep_missed_days(ours: &Rows, joined: Date, bars: &mut BTreeMap<Date, Bar>) -
         ))
     };
     let both: BTreeMap<Date, (f64, f64)> = ours.iter().filter_map(both).collect();
-    for ((day, _), bar) in ours.range(..(joined, String::new())) {
+    for ((day, _), bar) in ours {
         if !bars.contains_key(day) {
-            let nearest = both.range(day..).next().or_else(|| both.range(..day).next_back());
+            let next = both.range(day..).next();
+            let split_between = |on: Date| splits.range(day..=&on).any(|(split, _)| split > day);
+            let nearest = next
+                .filter(|(on, _)| !split_between(**on))
+                .or_else(|| both.range(..day).next_back())
+                .or(next);
             let (_, (price, shares)) = nearest.ok_or("the new answer has no day in common with our history")?;
             bars.insert(*day, bar.in_other_shares(*price, *shares));
         }

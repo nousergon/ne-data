@@ -1,6 +1,9 @@
 //! One symbol's prices on one day, and the file that holds many of them.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use arrow::{
     array::{Array, AsArray, Date32Array, Float64Array, RecordBatch, StringArray},
@@ -90,12 +93,12 @@ pub struct About {
     pub missing: Vec<String>,
     /// Two sources, or two answers of one, were more than 5% apart. The first settled price is in here.
     pub disputed: Vec<String>,
-    /// The day whose shares all prices are counted in. Without it, each is as it was traded on its own day.
+    /// Only a history has this and the next one. The day on which its prices meet those that we collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shares_of: Option<Date>,
-    /// The days of the splits that were known when this history was made.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub splits: Vec<Date>,
+    pub joined: Option<Date>,
+    /// The days of the splits that Yahoo named.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub yahoo_splits: BTreeSet<Date>,
 }
 
 pub type Rows = BTreeMap<(Date, String), Bar>;

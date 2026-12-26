@@ -10,7 +10,7 @@ One row per module. A new module adds its row.
 | `src/securities.rs` | Our own id for each security, and the tickers and identifiers it had, with dates |
 | `src/prices.rs` | The job that completes the last days of prices, and when a day is good enough |
 | `src/merge.rs` | Which of two prices for the same symbol and day we keep |
-| `src/history.rs` | A symbol's past from before we collected it: when to fetch it, and in whose shares it is |
+| `src/history.rs` | A symbol's past from before we collected it: when to fetch it, and how to correct it with the splits known now |
 | `src/splits.rs` | The list of splits, and whether one really happened |
 | `src/dividends.rs` | The dividends of share classes, which Polygon lacks |
 | `src/levels.rs` | The long series of index levels and rates |
