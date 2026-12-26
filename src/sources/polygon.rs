@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use jiff::civil::Date;
 use serde::{Deserialize, de::DeserializeOwned};
 
-use super::price;
+use super::{ours, price};
 use crate::{
     bar::{Bar, Bars, Source},
     http::{Ask, Fault},
@@ -51,14 +51,6 @@ pub fn day(ask: &dyn Ask, key: &str, day: Date) -> Result<Bars, Fault> {
         (ours(row.symbol), bar)
     };
     Ok(answer.results.into_iter().filter(|row| row.c > 0.0).map(bar).collect())
-}
-
-/// Polygon writes a share class as BRK.B. We and Yahoo write BRK-B.
-fn ours(symbol: String) -> String {
-    match symbol.split_once('.') {
-        Some((name, class)) if class.len() == 1 => format!("{name}-{class}"),
-        _ => symbol,
-    }
 }
 
 #[derive(Deserialize)]

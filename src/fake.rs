@@ -1,5 +1,6 @@
 //! Stands in for the internet in tests.
 
+use bytes::Bytes;
 use jiff::civil::Date;
 use serde_json::{Value, json};
 
@@ -15,8 +16,8 @@ pub type Answers = dyn Fn(&str) -> Result<Value, Fault> + Sync;
 pub struct Fake<'a>(pub &'a Answers);
 
 impl Ask for Fake<'_> {
-    fn json(&self, _: &'static str, url: &str, _: Option<&str>) -> Result<Value, Fault> {
-        (self.0)(url)
+    fn get(&self, _: &'static str, url: &str, _: Option<&str>) -> Result<Bytes, Fault> {
+        Ok((self.0)(url)?.to_string().into())
     }
 }
 

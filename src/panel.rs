@@ -15,9 +15,10 @@ use serde::Serialize;
 use tracing::{info, warn};
 
 use crate::{
-    bar::{Bar, PriceFile, day_number, parquet},
+    bar::{Bar, day_number, parquet},
     history::{Histories, Series},
     http::{Ask, at_once},
+    members::Symbols,
     prices,
     splits::Splits,
     store::Store,
@@ -32,7 +33,7 @@ const ENOUGH: f64 = 0.95;
 pub struct Panel<'a> {
     pub ask: &'a dyn Ask,
     pub store: &'a Store,
-    pub symbols: &'a BTreeSet<String>,
+    pub symbols: &'a Symbols,
     /// Not in the panel: they are not something one can buy.
     pub levels: BTreeSet<&'a String>,
     pub polygon_key: Option<String>,
@@ -94,7 +95,7 @@ impl Panel<'_> {
         };
         let symbols: Vec<_> = collected.iter().collect();
         let series = at_once(&symbols, |(symbol, days)| {
-            let listed = self.symbols.contains(*symbol);
+            let listed = self.symbols.listed.contains(*symbol);
             (*symbol, listed, histories.series(symbol, days, listed))
         });
 
@@ -136,7 +137,13 @@ impl Panel<'_> {
         }
         rows.sort_by(|a, b| (a.day, &a.symbol).cmp(&(b.day, &b.symbol)));
         let priced = |symbol: &&String| collected.get(*symbol).is_some_and(|days| days.contains_key(&last));
-        about.missing = self.symbols.iter().filter(|symbol| !priced(symbol)).cloned().collect();
+        about.missing = self
+            .symbols
+            .listed
+            .iter()
+            .filter(|symbol| !priced(symbol))
+            .cloned()
+            .collect();
         for list in [&mut about.incomplete, &mut about.jumps, &mut about.unseen_splits] {
             list.sort();
         }
@@ -153,7 +160,7 @@ impl Panel<'_> {
             &format!("panel/{last}.parquet"),
             file(&rows, &about).map_err(|e| e.to_string())?,
         )?;
-        let incomplete = about.incomplete.len() as f64 / self.symbols.len().max(1) as f64;
+        let incomplete = about.incomplete.len() as f64 / self.symbols.listed.len().max(1) as f64;
         match problem {
             Some(problem) => Err(format!("the splits are not up to date: {problem}")),
             None if incomplete > 1.0 - ENOUGH => Err(format!("{} histories are incomplete", about.incomplete.len())),
@@ -161,16 +168,25 @@ impl Panel<'_> {
         }
     }
 
+    fn newest_name(&self, symbol: String, day: Date) -> String {
+        let since = self.symbols.renames.iter().filter(|rename| rename.on > day);
+        since.fold(symbol, |symbol, rename| {
+            if rename.from == symbol {
+                rename.to.clone()
+            } else {
+                symbol
+            }
+        })
+    }
+
     /// Every day we have, and every price on them.
     fn collected(&self) -> Result<(Vec<Date>, Collected), String> {
         let mut sessions = Vec::new();
         let mut collected: Collected = BTreeMap::new();
-        for name in self.store.list(prices::FOLDER)? {
-            let name = format!("{}/{name}", prices::FOLDER);
-            let Some(file) = self.store.read(&name)? else { continue };
-            let file = PriceFile::from_parquet(file).map_err(|e| format!("can't read {name}: {e}"))?;
-            sessions.extend(file.rows.keys().next().map(|(day, _)| *day));
+        for (day, file) in prices::files(self.store)? {
+            sessions.push(day);
             for ((day, symbol), bar) in file.rows {
+                let symbol = self.newest_name(symbol, day);
                 if !self.levels.contains(&symbol) {
                     collected.entry(symbol).or_default().insert(day, bar);
                 }
@@ -278,9 +294,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        bar::{Rows, Source},
+        bar::{PriceFile, Rows, Source},
         fake::*,
         http::Fault,
+        members::Rename,
     };
 
     const WEDNESDAY: Date = jiff::civil::date(2026, 3, 4);
@@ -328,10 +345,19 @@ mod tests {
 
         /// The closing prices and volumes of one symbol in the newest panel, and what the panel says about itself.
         fn build(&self, listed: &[&str], symbol: &str, answers: &Answers) -> (Vec<(f64, f64)>, Value) {
+            let renames = vec![Rename {
+                from: "OLD".into(),
+                to: "NEW".into(),
+                on: MONDAY,
+            }];
             let panel = Panel {
                 ask: &Fake(answers),
                 store: &self.store,
-                symbols: &listed.iter().map(|s| (*s).to_owned()).collect(),
+                symbols: &Symbols {
+                    listed: listed.iter().map(|s| (*s).to_owned()).collect(),
+                    departed: BTreeSet::new(),
+                    renames,
+                },
                 levels: BTreeSet::new(),
                 polygon_key: Some(String::new()),
                 history_start: WEDNESDAY,
@@ -371,7 +397,7 @@ mod tests {
 
     #[test]
     fn a_new_member_has_no_past() {
-        let desk = Desk::new(&[(THURSDAY, &[("OLD", 1.0)]), (FRIDAY, &[("OLD", 1.0), ("NEW", 9.0)])]);
+        let desk = Desk::new(&[(THURSDAY, &[("AAA", 1.0)]), (FRIDAY, &[("AAA", 1.0), ("BBB", 9.0)])]);
         let answers = |url: &str| {
             if url.contains("polygon") {
                 return Ok(json!({}));
@@ -381,7 +407,7 @@ mod tests {
                 json!({}),
             ))
         };
-        let (new, about) = desk.build(&["OLD", "NEW"], "NEW", &answers);
+        let (new, about) = desk.build(&["AAA", "BBB"], "BBB", &answers);
         assert_eq!(new.iter().map(|row| row.0).collect::<Vec<_>>(), [7.0, 8.0, 9.0]);
         assert_eq!(about["incomplete"], json!([]));
     }
@@ -397,6 +423,29 @@ mod tests {
             }
         };
         assert_eq!(desk.build(&["AAA"], "LEFT", &answers).0, [(2.0, 600.0)]);
+    }
+
+    #[test]
+    fn a_new_name_starts_without_a_past() {
+        // It was renamed on Monday, and another company took the old name.
+        let desk = Desk::new(&[(FRIDAY, &[("OLD", 9.0)]), (MONDAY, &[("NEW", 9.5), ("OLD", 50.0)])]);
+        let answers = |url: &str| match url {
+            _ if url.contains("polygon") => Ok(json!({})),
+            _ if url.contains("/NEW") => Ok(yahoo_answer(
+                &[(THURSDAY, 8.0), (FRIDAY, 9.0), (MONDAY, 9.5)],
+                json!({}),
+            )),
+            _ => Ok(yahoo_answer(&[(MONDAY, 50.0)], json!({}))),
+        };
+        let closes = |symbol| {
+            desk.build(&["OLD", "NEW"], symbol, &answers)
+                .0
+                .iter()
+                .map(|row| row.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(closes("NEW"), [8.0, 9.0, 9.5]);
+        assert_eq!(closes("OLD"), [50.0]);
     }
 
     #[test]

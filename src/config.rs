@@ -4,14 +4,17 @@ use std::{collections::BTreeMap, env, fs, path::Path};
 
 use jiff::civil::Date;
 use serde::Deserialize;
+use url::Url;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// A folder as `file:///...`, or `s3://bucket/folder`.
     pub store: String,
-    /// The file in the store with one symbol per line.
+    /// The file in the store with one symbol per line, for those that are in no index.
     pub symbols: String,
+    #[serde(default)]
+    pub indexes: BTreeMap<String, Index>,
     #[serde(default)]
     pub levels: BTreeMap<String, Level>,
     /// How far back a new symbol's history goes.
@@ -20,7 +23,16 @@ pub struct Config {
     pub fred_key_env: Option<String>,
 }
 
-/// An index or a rate, by what each source calls it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Index {
+    /// The daily holdings of a fund that follows it, as State Street publishes them.
+    pub fund: Url,
+    /// The source text of Wikipedia's list of its companies.
+    pub sectors: Option<Url>,
+}
+
+/// The level of an index, or a rate, by what each source calls it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Level {

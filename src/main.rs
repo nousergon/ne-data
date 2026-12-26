@@ -12,6 +12,8 @@ mod config;
 mod fake;
 mod history;
 mod http;
+mod levels;
+mod members;
 mod merge;
 mod panel;
 mod prices;
@@ -31,11 +33,15 @@ struct Command {
 
 #[derive(Subcommand)]
 enum Job {
+    /// Read who is in each index today.
+    Members,
     /// Complete the last days of prices, one file a day. Safe to run at any time.
     Prices {
         #[arg(long, default_value_t = 5)]
         days: usize,
     },
+    /// Compute the long series of index levels and rates.
+    Levels,
     /// Compute what readers use from all daily prices, after completing the histories and the splits.
     Panel {
         /// How far back it goes, in calendar days.
@@ -52,11 +58,23 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty());
-    let symbols: BTreeSet<String> = list.map(str::to_owned).collect();
+    let others: BTreeSet<String> = list.map(str::to_owned).collect();
     let polygon_key = config::key(config.polygon_key_env.as_ref())?;
     let now = Timestamp::now().in_tz("America/New_York")?;
-    info!(symbols = symbols.len(), "start");
+    let symbols = members::Symbols::read(&store, others, now.date())?;
+    info!(symbols = symbols.listed.len(), "start");
     match command.job {
+        Job::Members => {
+            let ask = &http::Http::new();
+            Ok(members::collect(
+                ask,
+                &store,
+                &config.indexes,
+                now.timestamp(),
+                now.date(),
+                id,
+            )?)
+        }
         Job::Prices { days } => {
             let prices = prices::Prices {
                 ask: &http::Http::new(),
@@ -69,6 +87,19 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
                 run: id,
             };
             Ok(prices.collect(days)?)
+        }
+        Job::Levels => {
+            let levels = levels::Levels {
+                ask: &http::Http::new(),
+                store: &store,
+                levels: &config.levels,
+                fred_key: config::key(config.fred_key_env.as_ref())?,
+                start: config.history_start,
+                now: now.timestamp(),
+                today: now.date(),
+                run: id,
+            };
+            Ok(levels.build()?)
         }
         Job::Panel { days } => {
             let panel = panel::Panel {

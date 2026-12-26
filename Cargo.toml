@@ -9,6 +9,7 @@ description = "Collect daily market data into plain files"
 [dependencies]
 arrow = { version = "60", default-features = false }
 bytes = "1"
+calamine = "0.41"
 clap = { version = "4", features = ["derive"] }
 jiff = { version = "1", features = ["serde"] }
 object_store = { version = "0.14", features = ["aws"] }
@@ -21,7 +22,7 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "json", "platform-verifier", "gzip"] }
-url = "2"
+url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

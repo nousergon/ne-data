@@ -1,7 +1,7 @@
 //! The job that keeps the last days of prices complete. It can run at any time and as often as you like: the evening
 //! run adds today from Yahoo, the morning run settles the days before, and either repairs what an earlier one missed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use tracing::{info, warn};
@@ -10,6 +10,7 @@ use crate::{
     bar::{About, Bars, PriceFile, Rows},
     config::Level,
     http::{Ask, Fault, at_once},
+    members::Symbols,
     merge::merge,
     sources::{fred, polygon, yahoo},
     store::Store,
@@ -19,12 +20,12 @@ use crate::{
 const EVENING: jiff::civil::Time = jiff::civil::time(18, 15, 0, 0);
 /// Less than this share of the symbols fails the run. A few are always late, such as mutual funds.
 const ENOUGH: f64 = 0.95;
-pub const FOLDER: &str = "prices";
+const FOLDER: &str = "prices";
 
 pub struct Prices<'a> {
     pub ask: &'a dyn Ask,
     pub store: &'a Store,
-    pub symbols: &'a BTreeSet<String>,
+    pub symbols: &'a Symbols,
     pub levels: &'a BTreeMap<String, Level>,
     pub polygon_key: Option<String>,
     pub fred_key: Option<String>,
@@ -35,6 +36,19 @@ pub struct Prices<'a> {
 
 pub fn file_name(day: Date) -> String {
     format!("{FOLDER}/{day}.parquet")
+}
+
+/// Every daily file, oldest first.
+pub fn files(store: &Store) -> Result<Vec<(Date, PriceFile)>, String> {
+    let mut files = Vec::new();
+    for name in store.list(FOLDER)? {
+        let name = format!("{FOLDER}/{name}");
+        let Some(file) = store.read(&name)? else { continue };
+        let file = PriceFile::from_parquet(file).map_err(|e| format!("can't read {name}: {e}"))?;
+        let day = file.rows.keys().next().map(|(day, _)| *day);
+        files.extend(day.map(|day| (day, file)));
+    }
+    Ok(files)
 }
 
 /// Polygon has their prices and lists none of their dividends, so Yahoo is asked every time.
@@ -95,7 +109,7 @@ impl Prices<'_> {
     }
 
     fn wanted(&self) -> impl Iterator<Item = &String> {
-        self.symbols.iter().chain(self.levels.keys())
+        self.symbols.listed.iter().chain(self.levels.keys())
     }
 
     /// What we hold of that day, and what Polygon says once the day has ended. `None` if the exchange was closed.
@@ -117,7 +131,9 @@ impl Prices<'_> {
             match polygon::day(self.ask, key, day) {
                 Ok(all) if all.is_empty() => return Ok(None),
                 Ok(mut all) => {
-                    all.retain(|symbol, _| self.symbols.contains(symbol));
+                    all.retain(|symbol, _| {
+                        self.symbols.listed.contains(symbol) || self.symbols.departed.contains(symbol)
+                    });
                     draft.disputed.extend(merge(&mut draft.bars, all));
                 }
                 // What Yahoo has is better than nothing, but the run still fails.
@@ -161,7 +177,7 @@ impl Prices<'_> {
             let from = drafts.iter().rev().find(lacks)?.day;
             Some((symbol.clone(), name.clone(), from))
         };
-        let gaps: Vec<_> = self.wanted().filter_map(gap).collect();
+        let gaps: Vec<_> = self.wanted().chain(&self.symbols.departed).filter_map(gap).collect();
         let answers = at_once(&gaps, |(symbol, name, from)| {
             (symbol.clone(), yahoo::bars(self.ask, name, *from, self.now.date()))
         });
@@ -282,7 +298,10 @@ mod tests {
             let prices = Prices {
                 ask: &Fake(answers),
                 store: &self.store,
-                symbols: &symbols.iter().map(|s| (*s).to_owned()).collect(),
+                symbols: &Symbols {
+                    listed: symbols.iter().map(|s| (*s).to_owned()).collect(),
+                    ..Symbols::default()
+                },
                 levels: &BTreeMap::new(),
                 polygon_key: polygon.then(String::new),
                 fred_key: None,

@@ -1,7 +1,9 @@
-//! Where prices come from. Each source turns its own answer into bars as traded, and names only days it really has.
+//! Where the data comes from. Each source turns its own answer into what we keep, and names only days it really has.
 
 pub mod fred;
+pub mod fund;
 pub mod polygon;
+pub mod wikipedia;
 pub mod yahoo;
 
 /// Vendors send many prices as 32-bit numbers, so 1255.69 arrives as 1255.68994140625. This gives back what they meant.
@@ -13,6 +15,14 @@ fn price(sent: f64) -> f64 {
         sent
     };
     (meant * 1e4).round() / 1e4
+}
+
+/// Others write a share class as BRK.B. We and Yahoo write BRK-B.
+fn ours(symbol: String) -> String {
+    match symbol.split_once('.') {
+        Some((name, class)) if class.len() == 1 => format!("{name}-{class}"),
+        _ => symbol,
+    }
 }
 
 #[cfg(test)]

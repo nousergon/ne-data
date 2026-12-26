@@ -1,8 +1,9 @@
-//! Asks an outside service for JSON, tries again when that can help, and never repeats its address or its words in
+//! Asks an outside service, tries again when that can help, and never repeats its address or its words in
 //! an error, because either can hold a key.
 
 use std::{iter, sync::Mutex, thread, time::Duration};
 
+use bytes::Bytes;
 use serde_json::Value;
 use tracing::Span;
 use ureq::{Agent, http::StatusCode};
@@ -21,7 +22,12 @@ pub enum Fault {
 
 /// What the sources need, so that a test can answer in place of the internet.
 pub trait Ask: Sync {
-    fn json(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Value, Fault>;
+    fn get(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Bytes, Fault>;
+
+    fn json(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Value, Fault> {
+        let answer = self.get(service, url, bearer)?;
+        serde_json::from_slice(&answer).map_err(|_| Fault::Failed(service, "sent something that isn't JSON".into()))
+    }
 }
 
 const AT_ONCE: usize = 8;
@@ -56,7 +62,7 @@ impl Http {
 }
 
 impl Ask for Http {
-    fn json(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Value, Fault> {
+    fn get(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Bytes, Fault> {
         let mut problem = String::new();
         for attempt in 0..TRIES {
             let mut request = self.0.get(url);
@@ -71,9 +77,9 @@ impl Ask for Http {
                         return Err(Fault::Unknown(service));
                     }
                     if status.is_success() {
-                        match answer.body_mut().with_config().limit(64 << 20).read_json() {
-                            Ok(value) => return Ok(value),
-                            Err(_) => problem = "sent something that isn't JSON".into(),
+                        match answer.body_mut().with_config().limit(64 << 20).read_to_vec() {
+                            Ok(value) => return Ok(value.into()),
+                            Err(_) => problem = "sent only a part".into(),
                         }
                     } else {
                         problem = format!("answered {}", status.as_u16());

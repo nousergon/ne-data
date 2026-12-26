@@ -1,7 +1,7 @@
 # Where the files go: a folder, or s3://bucket/folder. S3 takes its credentials from the environment or the machine.
 store = "file:///tmp/ne-data"
 
-# A file in the store with one symbol per line, as Yahoo writes them.
+# A file in the store with one symbol per line, as Yahoo writes them, for symbols that are in no index below.
 symbols = "symbols.txt"
 
 # How far back the history of a new symbol goes.
@@ -15,3 +15,8 @@ fred_key_env = "FRED_API_KEY"
 [levels]
 VIX = { yahoo = "^VIX", fred = "VIXCLS" }
 TNX = { yahoo = "^TNX", fred = "DGS10" }
+
+# Who is in an index: the daily holdings of a fund that follows it. The second address fills in the sectors.
+[indexes.sp500]
+fund = "https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-spy.xlsx"
+sectors = "https://en.wikipedia.org/w/index.php?title=List_of_S%26P_500_companies&action=raw"
