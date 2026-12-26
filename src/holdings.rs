@@ -164,7 +164,8 @@ impl Holdings<'_> {
                     report,
                 }),
                 Err(Fault::Unknown(_))
-                    if day < self.today.saturating_sub(TAKEN_BACK.days()) && sec.took_back(&filing, day) =>
+                    if day < self.today.saturating_sub(TAKEN_BACK.days())
+                        && sec.took_back(&filing.accession, &holders, day) =>
                 {
                     warn!(filing.accession, "the SEC took a report back");
                     state.taken_back.insert(filing.accession);
@@ -293,7 +294,7 @@ mod tests {
             self.run_with(today, second, "two")
         }
 
-        /// `named` is the report that its holder's own list has.
+        /// `named` is the report on the own list of holder 8. That of 9 has none.
         fn run_with(&self, today: Date, second: Result<(), Fault>, named: &str) -> (bool, Day) {
             let report = "<ACCEPTANCE-DATETIME>20260305120000\nFILED AS OF DATE: 20260305\n<XML><edgarSubmission><formData>\
                 <coverPage><reportCalendarOrQuarter>12-31-2025</reportCalendarOrQuarter></coverPage></formData>\
@@ -306,6 +307,10 @@ mod tests {
                 _ if url.ends_with(".idx") => Ok(json!(
                     "\n7|A|13F-HR|x|a/one.txt\n9|C|13F-HR|x|a/two.txt\n8|B|13F-HR|x|a/two.txt\n9|C|4|x|a/no.txt\n"
                 )),
+                _ if url.contains("submissions/CIK0000000009") => Ok(
+                    json!({"filings": {"files": [], "recent": {"accessionNumber": [], "form": [], "filingDate": [],
+                        "acceptanceDateTime": [], "isXBRL": [], "isInlineXBRL": [], "primaryDocument": []}}}),
+                ),
                 _ if url.contains("submissions") => Ok(json!({"filings": {"files": [], "recent": {
                     "accessionNumber": [named], "form": ["13F-HR"], "filingDate": [THURSDAY],
                     "acceptanceDateTime": ["2026-03-05T12:00:00.000Z"], "isXBRL": [0], "isInlineXBRL": [0],
@@ -378,7 +383,7 @@ mod tests {
         let gone = || Err(Fault::Unknown("test"));
         let later = FRIDAY.saturating_add(9.days());
         assert_eq!(desk.run_with(FRIDAY, gone(), "another").1.missing.len(), 1);
-        // Its holder's list still has it.
+        // The list of one of its holders still has it.
         assert_eq!(desk.run_with(later, gone(), "two").1.missing.len(), 1);
         let (fine, day) = desk.run_with(later, gone(), "another");
         assert_eq!((fine, day.missing.len(), day.taken_back.len()), (true, 0, 1));

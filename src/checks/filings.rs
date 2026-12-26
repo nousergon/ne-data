@@ -26,24 +26,26 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     }
     let unread = progress.unread.range(..since);
     problems.extend(unread.map(|day| format!("the list of filings of {day} can't be had")));
-    let late = progress.waiting.iter().filter(|(_, filing)| filing.listed < since);
-    problems.extend(late.map(|(accession, filing)| {
-        format!(
-            "the numbers of {} {accession} of company {} are late",
-            filing.form, filing.company
-        )
-    }));
+    for (company, state) in &progress.companies {
+        let late = state.waiting.iter().filter(|(_, report)| report.listed < since);
+        problems.extend(late.map(|(accession, report)| {
+            format!(
+                "the numbers of {} {accession} of company {company} are late",
+                report.form
+            )
+        }));
+        if let Some(first) = state.failing.filter(|first| *first < since) {
+            problems.push(format!("the filings of company {company} can't be had since {first}"));
+        }
+    }
     let unknown = progress.without_company.iter();
     problems.extend(unknown.map(|symbol| format!("the SEC names no company for {symbol}")));
-    let failing = progress.failing.iter().filter(|(_, first)| **first < since);
-    problems
-        .extend(failing.map(|(company, first)| format!("the filings of company {company} can't be had since {first}")));
     for symbol in &stored.symbols.listed {
         let member = stored.symbols.securities.company(symbol, stored.today);
         let company = member
             .map(|(_, company)| company)
             .or(progress.others.get(symbol).copied());
-        let newest = company.and_then(|company| progress.newest.get(&company));
+        let newest = company.and_then(|company| progress.companies.get(&company)?.newest.as_ref());
         // A stock on one's own list can be a fund, which has no reports.
         let new = member.is_none_or(|(since, _)| since >= stored.today.saturating_sub(QUARTER.days()));
         if newest.is_none() && !new {
@@ -81,18 +83,20 @@ mod tests {
         desk.symbols.securities = register;
         let old = json!({"filed": "2025-10-01", "form": "10-Q"});
         let abroad = json!({"filed": "2025-10-01", "form": "20-F"});
-        let waiting = json!({"a": {"company": 1, "form": "10-Q", "listed": "2026-02-27"}});
-        let progress = json!({"run": "", "written_at": "2026-03-09T12:00:00Z", "read": [FRIDAY], "waiting": waiting,
-            "newest": {"1": old, "2": abroad}, "without_company": ["CCC"],
-            "unread": ["2026-02-26", FRIDAY], "failing": {"3": "2026-02-27", "4": FRIDAY}});
+        let companies = json!({
+            "1": {"newest": old, "waiting": {"a": {"form": "10-Q", "listed": "2026-02-27"}}},
+            "2": {"newest": abroad}, "3": {"newest": null, "failing": "2026-02-27"},
+            "4": {"newest": null, "failing": FRIDAY}});
+        let progress = json!({"run": "", "written_at": "2026-03-09T12:00:00Z", "since": "2026-02-01", "read": [FRIDAY],
+            "unread": ["2026-02-26", FRIDAY], "companies": companies, "others": {}, "without_company": ["CCC"]});
         desk.store.write("filings.json", progress.to_string().into()).unwrap();
         assert_eq!(
             desk.check(check, MONDAY),
             [
                 "the list of filings of 2026-02-26 can't be had",
                 "the numbers of 10-Q a of company 1 are late",
-                "the SEC names no company for CCC",
                 "the filings of company 3 can't be had since 2026-02-27",
+                "the SEC names no company for CCC",
                 "the newest report of AAA is from 2025-10-01"
             ]
         );

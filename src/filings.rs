@@ -12,7 +12,7 @@ use crate::{
     http::{Ask, at_once},
     members,
     securities::Securities,
-    sources::sec::{Company, Fact, Receipt, Sec},
+    sources::sec::{Company, Sec},
     store::Store,
 };
 
@@ -27,9 +27,9 @@ const FORMS: [&str; 7] = ["10-K", "10-KT", "10-Q", "10-QT", "20-F", "40-F", "6-K
 /// The run fails if a larger share of the companies has no filings.
 const TOLERATED: f64 = 0.05;
 
+/// A report whose numbers we don't have yet.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Waiting {
-    pub company: Company,
     pub form: String,
     /// The day of the list that it was on.
     pub listed: Date,
@@ -41,37 +41,43 @@ pub struct Newest {
     pub form: String,
 }
 
-/// What came of asking for a company.
-struct Answer {
-    /// The filings that we don't have to wait for any longer.
-    arrived: BTreeSet<String>,
-    /// Other reports whose numbers couldn't be had.
-    lacking: BTreeMap<String, Receipt>,
-    newest: Option<Newest>,
+/// What we have of a company, and what we lack.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct State {
+    /// The newest report that we have numbers of.
+    pub newest: Option<Newest>,
+    /// By accession.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting: BTreeMap<String, Waiting>,
+    /// We couldn't ask for it, since that day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Date>,
 }
 
-/// How far we are.
+impl State {
+    fn is_complete(&self) -> bool {
+        self.waiting.is_empty() && self.failing.is_none()
+    }
+}
+
+/// How far we are. Only what is noted here as complete is never asked for again. It is written after everything else,
+/// so a run that breaks off is done again.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
     pub run: String,
     pub written_at: Timestamp,
-    /// The days whose lists we have read. Every run reads those that are missing since the first.
+    /// The first day whose list we need. It never moves.
+    pub since: Option<Date>,
+    /// The days whose lists we have read. Every run reads the others.
     pub read: BTreeSet<Date>,
     /// The days whose lists couldn't be had.
-    #[serde(default)]
     pub unread: BTreeSet<Date>,
-    /// The filings whose numbers we don't have yet.
-    pub waiting: BTreeMap<String, Waiting>,
-    /// The newest report of each company that we have numbers of.
-    pub newest: BTreeMap<Company, Newest>,
+    /// Those that we asked for at least once.
+    pub companies: BTreeMap<Company, State>,
     /// The companies of the symbols on the person's own list. A fund has one too, but it has no reports.
-    #[serde(default)]
     pub others: BTreeMap<String, Company>,
     /// What is on our list and for which the SEC names neither a company nor a fund.
     pub without_company: BTreeSet<String>,
-    /// The companies that we couldn't ask for, since when. Every run tries them again.
-    #[serde(default)]
-    pub failing: BTreeMap<Company, Date>,
 }
 
 pub struct Filings<'a> {
@@ -107,52 +113,31 @@ impl Filings<'_> {
         let mut progress = progress(self.store)?;
         let mut problems = Vec::new();
         let companies = self.companies(&sec, &mut progress, &mut problems)?;
-        self.read_lists(&sec, &companies, &mut progress, &mut problems);
+        // One that left the person's own list. Should it come back, it is asked for anew.
+        progress.companies.retain(|company, _| companies.contains(company));
+        self.read_lists(&sec, &mut progress, &mut problems);
 
-        let held: BTreeSet<String> = self.store.list(FOLDER)?.into_iter().collect();
-        let mut wanted: BTreeMap<Company, BTreeMap<String, Date>> = BTreeMap::new();
-        for (accession, filing) in &progress.waiting {
-            wanted
-                .entry(filing.company)
-                .or_default()
-                .insert(accession.clone(), filing.listed);
-        }
-        for company in &companies {
-            if !held.contains(&file_name(*company)) {
-                wanted.entry(*company).or_default();
-            }
-        }
-        let wanted: Vec<_> = wanted.into_iter().collect();
-        let done = at_once(&wanted, |(company, waiting)| {
-            (*company, self.complete(&sec, *company, waiting))
+        let wanted: Vec<_> = companies
+            .iter()
+            .filter(|company| !progress.companies.get(*company).is_some_and(State::is_complete))
+            .collect();
+        let done = at_once(&wanted, |company| {
+            let state = progress.companies.get(*company).cloned().unwrap_or_default();
+            (**company, self.complete(&sec, **company, &state.waiting), state)
         });
-        let mut failing = BTreeMap::new();
-        for (company, result) in done {
-            match result {
-                Ok(answer) => {
-                    progress
-                        .waiting
-                        .retain(|accession, _| !answer.arrived.contains(accession));
-                    progress
-                        .waiting
-                        .extend(answer.lacking.into_iter().map(|(accession, receipt)| {
-                            let waiting = Waiting {
-                                company,
-                                form: receipt.form,
-                                listed: receipt.filed,
-                            };
-                            (accession, waiting)
-                        }));
-                    progress.newest.extend(answer.newest.map(|newest| (company, newest)));
+        for (company, result, before) in done {
+            let state = result.unwrap_or_else(|problem| {
+                warn!(company, problem, "no filings");
+                State {
+                    failing: before.failing.or(Some(self.today)),
+                    ..before
                 }
-                Err(problem) => {
-                    warn!(company, problem, "no filings");
-                    failing.insert(company, progress.failing.get(&company).copied().unwrap_or(self.today));
-                }
-            }
+            });
+            progress.companies.insert(company, state);
         }
-        progress.failing = failing;
-        let failed = progress.failing.len();
+        let states = || progress.companies.values();
+        let failed = states().filter(|state| state.failing.is_some()).count();
+        let waiting: usize = states().map(|state| state.waiting.len()).sum();
         if failed as f64 > companies.len() as f64 * TOLERATED {
             problems.push(format!("{failed} of {} companies couldn't be had", companies.len()));
         }
@@ -161,7 +146,7 @@ impl Filings<'_> {
             companies = companies.len(),
             asked = wanted.len(),
             failed,
-            waiting = progress.waiting.len(),
+            waiting,
             "filings"
         );
         progress.run = self.run.into();
@@ -194,11 +179,7 @@ impl Filings<'_> {
                     progress.others.remove(&member.symbol);
                 }
                 register.write(self.store)?;
-                let known = |symbol: &String| {
-                    tickers.contains_key(symbol)
-                        || funds.contains(symbol)
-                        || register.company(symbol, self.today).is_some()
-                };
+                let known = |symbol: &String| tickers.contains_key(symbol) || funds.contains(symbol);
                 progress.without_company = self.symbols.iter().filter(|symbol| !known(symbol)).cloned().collect();
             }
             // We know nearly all of them from yesterday.
@@ -210,15 +191,10 @@ impl Filings<'_> {
     }
 
     /// Reads the lists of the days that we haven't seen, and notes what our companies filed.
-    fn read_lists(
-        &self,
-        sec: &Sec,
-        companies: &BTreeSet<Company>,
-        progress: &mut Progress,
-        problems: &mut Vec<String>,
-    ) {
-        let first = self.today.saturating_sub(FIRST.days());
-        let since = progress.read.first().map_or(first, |read| first.min(*read));
+    fn read_lists(&self, sec: &Sec, progress: &mut Progress, problems: &mut Vec<String>) {
+        let since = *progress
+            .since
+            .get_or_insert_with(|| self.today.saturating_sub(FIRST.days()));
         let lists = match sec.lists(since, self.today) {
             Ok(lists) => lists,
             Err(fault) => return problems.push(format!("the lists of filings: {fault}")),
@@ -230,17 +206,18 @@ impl Filings<'_> {
             }
             match sec.filings(list) {
                 Ok(filings) => {
-                    let ours = filings
-                        .into_iter()
-                        .filter(|filing| companies.contains(&filing.company) && is_report(&filing.form));
-                    progress.waiting.extend(ours.map(|filing| {
-                        let waiting = Waiting {
-                            company: filing.company,
-                            form: filing.form,
-                            listed: *day,
-                        };
-                        (filing.accession, waiting)
-                    }));
+                    for filing in filings {
+                        // A company that we never asked for comes with all its reports.
+                        if let Some(state) = progress.companies.get_mut(&filing.company)
+                            && is_report(&filing.form)
+                        {
+                            let waiting = Waiting {
+                                form: filing.form,
+                                listed: *day,
+                            };
+                            state.waiting.insert(filing.accession, waiting);
+                        }
+                    }
                     progress.read.insert(*day);
                 }
                 Err(fault) => {
@@ -251,8 +228,8 @@ impl Filings<'_> {
         }
     }
 
-    /// Fetches everything a company filed, and says which of the filings that we wait for are complete now.
-    fn complete(&self, sec: &Sec, company: Company, waiting: &BTreeMap<String, Date>) -> Result<Answer, String> {
+    /// Fetches everything a company filed, and says what is still missing then.
+    fn complete(&self, sec: &Sec, company: Company, waiting: &BTreeMap<String, Waiting>) -> Result<State, String> {
         let name = format!("{FOLDER}/{}", file_name(company));
         let held = self.store.read(&name)?;
         let is_new = held.is_none();
@@ -264,11 +241,37 @@ impl Filings<'_> {
         let known = facts.accessions();
         let older = found.iter().filter(|fact| !known.contains(fact.accession.as_str()));
         let mut older: BTreeMap<String, Date> = older.map(|fact| (fact.accession.clone(), fact.filed)).collect();
-        older.extend(waiting.clone());
+        older.extend(waiting.iter().map(|(accession, one)| (accession.clone(), one.listed)));
         let receipts = sec.receipts(company, &older).map_err(|fault| fault.to_string())?;
-        let known: BTreeSet<String> = known.into_iter().map(str::to_owned).collect();
-        let (more, empty, failed) = self.left_out(sec, company, &receipts, &known, &found);
+
+        // The SEC's collection lacks some reports, the newest ones for months. Their numbers come from the report.
+        let there: BTreeSet<&str> = found.iter().map(|fact| fact.accession.as_str()).collect();
+        let lacks = |accession: &str| !there.contains(accession) && !known.contains(accession);
+        let lacking = receipts
+            .iter()
+            .filter(|(accession, receipt)| lacks(accession) && receipt.has_facts && is_report(&receipt.form));
+        let mut still = BTreeMap::new();
+        let mut more = Vec::new();
+        for (accession, receipt) in lacking {
+            match sec.filing(company, accession, receipt) {
+                Ok(numbers) => more.extend(numbers),
+                Err(fault) => {
+                    warn!(company, accession, %fault, "a report without numbers");
+                    let waiting = Waiting {
+                        form: receipt.form.clone(),
+                        listed: receipt.filed,
+                    };
+                    still.insert(accession.clone(), waiting);
+                }
+            }
+        }
+        // The SEC's own list of the company can come later than that of the day.
+        let unnamed = waiting.iter().filter(|(accession, one)| {
+            !receipts.contains_key(*accession) && one.listed >= self.today.saturating_sub(TAKEN_BACK.days())
+        });
+        still.extend(unnamed.map(|(accession, one)| (accession.clone(), one.clone())));
         found.extend(more);
+
         let now = (self.clock)();
         let new = facts.add(found, &receipts, now);
         if new > 0 || is_new {
@@ -284,56 +287,14 @@ impl Filings<'_> {
             self.store.write(&name, file)?;
             info!(company, new, rows = facts.len(), "company");
         }
-        let have = facts.accessions();
-        let arrived = |(accession, listed): (&String, &Date)| {
-            let done = match receipts.get(accession) {
-                Some(receipt) => have.contains(accession.as_str()) || !receipt.has_facts || empty.contains(accession),
-                None => *listed < self.today.saturating_sub(TAKEN_BACK.days()),
-            };
-            done.then(|| accession.clone())
-        };
-        Ok(Answer {
-            arrived: waiting.iter().filter_map(arrived).collect(),
-            lacking: failed
-                .into_iter()
-                .filter(|(accession, _)| !waiting.contains_key(accession))
-                .collect(),
+        Ok(State {
             newest: facts.newest(is_report).map(|(filed, form)| Newest { filed, form }),
+            waiting: still,
+            failing: None,
         })
-    }
-
-    /// The numbers of the reports that the SEC's collection lacks, the reports that have none after all, and those whose
-    /// numbers couldn't be had. The collection can lack the newest ones for months.
-    fn left_out(
-        &self,
-        sec: &Sec,
-        company: Company,
-        receipts: &BTreeMap<String, Receipt>,
-        known: &BTreeSet<String>,
-        found: &[Fact],
-    ) -> (Vec<Fact>, BTreeSet<String>, BTreeMap<String, Receipt>) {
-        let there: BTreeSet<&str> = found.iter().map(|fact| fact.accession.as_str()).collect();
-        let mut facts = Vec::new();
-        let mut empty = BTreeSet::new();
-        let mut failed = BTreeMap::new();
-        for (accession, receipt) in receipts {
-            let lacks = !there.contains(accession.as_str()) && !known.contains(accession);
-            if lacks && receipt.has_facts && receipt.file.is_some() && is_report(&receipt.form) {
-                match sec.filing(company, accession, receipt) {
-                    Ok(more) if more.is_empty() => _ = empty.insert(accession.clone()),
-                    Ok(more) => facts.extend(more),
-                    Err(fault) => {
-                        warn!(company, accession, %fault, "a report without numbers");
-                        failed.insert(accession.clone(), receipt.clone());
-                    }
-                }
-            }
-        }
-        (facts, empty, failed)
     }
 }
 
-/// The reports that the forms name, and their amendments.
 fn is_report(form: &str) -> bool {
     FORMS.contains(&form.strip_suffix("/A").unwrap_or(form))
 }
@@ -374,6 +335,9 @@ mod tests {
                 .unwrap();
             let mut register = Securities::default();
             register.see("AAA", &[], false, WEDNESDAY).unwrap();
+            // Its company has another ticker by now.
+            register.see("OLD", &[], false, WEDNESDAY).unwrap();
+            register.belongs("OLD", 7, WEDNESDAY);
             register.write(&store).unwrap();
             Self {
                 store,
@@ -442,7 +406,7 @@ mod tests {
             let job = Filings {
                 ask,
                 store: &self.store,
-                symbols: &["AAA", "FUND", "NOBODY", "OWN"].map(str::to_owned).into(),
+                symbols: &["AAA", "FUND", "NOBODY", "OLD", "OWN"].map(str::to_owned).into(),
                 contact: String::new(),
                 clock: &|| today.at(20, 0, 0, 0).in_tz("UTC").unwrap().timestamp(),
                 today,
@@ -453,6 +417,12 @@ mod tests {
 
         fn asked(&self, what: &str) -> bool {
             self.asked.lock().unwrap().iter().any(|url| url.contains(what))
+        }
+
+        /// The reports of company 7 that we lack.
+        fn waiting(&self) -> Vec<String> {
+            let mut companies = progress(&self.store).unwrap().companies;
+            companies.remove(&7).unwrap().waiting.into_keys().collect()
         }
 
         /// The day that each number is about, and the one on which we saw it.
@@ -472,10 +442,10 @@ mod tests {
         desk.filed.push(("b", FRIDAY, false));
         desk.run(FRIDAY).unwrap();
         desk.run(FRIDAY.saturating_add(60.days())).unwrap();
-        assert_eq!(progress(&desk.store).unwrap().waiting.keys().collect::<Vec<_>>(), ["b"]);
+        assert_eq!(desk.waiting(), ["b"]);
         desk.filed[1].2 = true;
         desk.run(MONDAY).unwrap();
-        assert!(progress(&desk.store).unwrap().waiting.is_empty());
+        assert!(desk.waiting().is_empty());
         assert_eq!(desk.seen(), [(THURSDAY, THURSDAY), (FRIDAY, MONDAY)]);
         // Nothing new, so nobody is asked again.
         desk.run(MONDAY).unwrap();
@@ -490,7 +460,7 @@ mod tests {
         // Nobody knows what this one is.
         assert_eq!(
             progress(&desk.store).unwrap().without_company,
-            ["NOBODY".to_owned()].into()
+            ["NOBODY", "OLD"].map(str::to_owned).into()
         );
     }
 
@@ -500,10 +470,10 @@ mod tests {
         desk.filed = vec![("a", WEDNESDAY.saturating_sub(300.days()), false)];
         desk.run(THURSDAY).unwrap();
         // The report itself couldn't be had either.
-        assert!(progress(&desk.store).unwrap().waiting.contains_key("a"));
+        assert_eq!(desk.waiting(), ["a"]);
         desk.filed[0].2 = true;
         desk.run(FRIDAY).unwrap();
-        assert!(progress(&desk.store).unwrap().waiting.is_empty());
+        assert!(desk.waiting().is_empty());
     }
 
     #[test]
@@ -511,20 +481,24 @@ mod tests {
         let mut desk = Desk::new();
         desk.filed = vec![("a", THURSDAY, true)];
         desk.run(THURSDAY).unwrap();
-        desk.filed.push(("b", FRIDAY, true));
+        // One from before the first list that we could read, and one after it.
+        desk.filed.push(("b", WEDNESDAY, true));
+        desk.filed.push(("c", FRIDAY, true));
         let answers = |url: &str| match url {
-            _ if url.ends_with("20260306.idx") => Err(Fault::Failed("test", "is down".into())),
+            _ if url.ends_with("20260306.idx") || url.ends_with("20260304.idx") => {
+                Err(Fault::Failed("test", "is down".into()))
+            }
             _ => desk.answer(url),
         };
         desk.run_against(&Fake(&answers), MONDAY).unwrap_err();
-        assert_eq!(progress(&desk.store).unwrap().unread, [FRIDAY].into());
+        assert_eq!(progress(&desk.store).unwrap().unread, [WEDNESDAY, FRIDAY].into());
         desk.run(FRIDAY.saturating_add(60.days())).unwrap();
-        assert_eq!(desk.seen().len(), 2);
+        assert_eq!(desk.seen().len(), 3);
     }
 
     #[test]
     fn a_report_that_never_had_numbers_is_waited_for_for_ever() {
-        for (file, waiting) in [("report.xsd", 1), ("photo.jpg", 0)] {
+        for (file, waiting) in [("a.xsd", 1), ("photo.jpg", 0)] {
             let mut desk = Desk::new();
             desk.filed = vec![("a", THURSDAY, false)];
             let answers = |url: &str| match url {
@@ -532,8 +506,41 @@ mod tests {
                 _ => desk.answer(url),
             };
             desk.run_against(&Fake(&answers), FRIDAY).unwrap();
-            assert_eq!(progress(&desk.store).unwrap().waiting.len(), waiting);
+            assert_eq!(desk.waiting().len(), waiting);
         }
+    }
+
+    #[test]
+    fn numbers_in_a_file_with_another_name_are_never_found() {
+        for file in ["amendment_htm.xml", "aaa-20251231.xml"] {
+            let mut desk = Desk::new();
+            desk.filed = vec![("a", THURSDAY, false)];
+            let names = ["a.xsd", "FilingSummary.xml", "aaa-20251231_lab.xml", file].map(|name| json!({"name": name}));
+            let answers = |url: &str| match url {
+                _ if url.ends_with("/a/index.json") => Ok(json!({"directory": {"item": names}})),
+                _ if url.ends_with(file) => Ok(json!(
+                    "<xbrl xmlns:g='http://xbrl.us/us-gaap/2009'><context id='c'><instant>2025-12-31</instant></context>\
+                     <unit id='u'><measure>USD</measure></unit><g:Assets contextRef='c' unitRef='u'>5</g:Assets></xbrl>"
+                )),
+                _ => desk.answer(url),
+            };
+            desk.run_against(&Fake(&answers), FRIDAY).unwrap();
+            assert_eq!((desk.waiting().len(), desk.seen().len()), (0, 1), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_run_that_broke_off_leaves_a_gap_that_nobody_knows() {
+        let mut desk = Desk::new();
+        desk.filed = vec![("a", WEDNESDAY.saturating_sub(300.days()), false)];
+        desk.run(THURSDAY).unwrap();
+        // The file of the company was written, and what we lack wasn't.
+        let mut before = progress(&desk.store).unwrap();
+        before.companies.clear();
+        let before = serde_json::to_vec(&before).unwrap();
+        desk.store.write(FILE, before.into()).unwrap();
+        desk.run(FRIDAY).unwrap();
+        assert_eq!(desk.waiting(), ["a"]);
     }
 
     #[test]
@@ -545,10 +552,14 @@ mod tests {
                 _ => desk.answer(url),
             };
             let _ = desk.run_against(&Fake(&answers), today);
-            progress(&desk.store).unwrap().failing
+            let companies = progress(&desk.store).unwrap().companies;
+            companies
+                .into_iter()
+                .map(|(company, state)| (company, state.failing))
+                .collect::<Vec<_>>()
         };
         run(THURSDAY);
-        assert_eq!(run(FRIDAY), [(7, THURSDAY), (8, THURSDAY)].into());
+        assert_eq!(run(FRIDAY), [(7, Some(THURSDAY)), (8, Some(THURSDAY))]);
     }
 
     #[test]
@@ -558,9 +569,9 @@ mod tests {
         desk.run(THURSDAY).unwrap();
         desk.filed.clear();
         desk.run(FRIDAY).unwrap();
-        assert_eq!(progress(&desk.store).unwrap().waiting.len(), 1);
+        assert_eq!(desk.waiting().len(), 1);
         desk.run(THURSDAY.saturating_add(5.days())).unwrap();
-        assert!(progress(&desk.store).unwrap().waiting.is_empty());
+        assert!(desk.waiting().is_empty());
     }
 
     #[test]

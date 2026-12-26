@@ -17,10 +17,13 @@ use super::sec::Fact;
 
 /// The common vocabularies, by the start of their address. A company's own words can't be compared, so the SEC's
 /// collection has none either.
-const FAMILIES: [(&str, &str); 6] = [
+const FAMILIES: [(&str, &str); 8] = [
     ("http://fasb.org/us-gaap/", "us-gaap"),
     ("http://fasb.org/srt/", "srt"),
     ("http://xbrl.sec.gov/dei/", "dei"),
+    // Until 2010.
+    ("http://xbrl.us/us-gaap/", "us-gaap"),
+    ("http://xbrl.us/dei/", "dei"),
     ("http://xbrl.sec.gov/ecd/", "ecd"),
     ("http://xbrl.sec.gov/invest/", "invest"),
     ("https://xbrl.ifrs.org/taxonomy/", "ifrs-full"),
@@ -44,7 +47,8 @@ struct Number {
     exact: i32,
 }
 
-/// `None` if it isn't such a file. The facts come without the day on which they were filed, which the file can't know.
+/// `None` if it isn't such a file. One whose numbers are all about parts of the company, or
+/// in its own words, has none. The facts come without the day on which they were filed, which the file can't know.
 pub fn facts(file: &str, accession: &str, form: &str, filed: Date) -> Option<Vec<Fact>> {
     let mut reader = NsReader::from_str(file);
     let mut periods: HashMap<String, Period> = HashMap::new();
@@ -87,8 +91,9 @@ pub fn facts(file: &str, accession: &str, form: &str, filed: Date) -> Option<Vec
                                     context,
                                     unit,
                                     value,
-                                    // `INF` is exact.
-                                    exact: attribute(&tag, "decimals")?.parse().unwrap_or(i32::MAX),
+                                    // `INF` is exact, and old files may not say.
+                                    exact: attribute(&tag, "decimals")
+                                        .map_or(i32::MIN, |decimals| decimals.parse().unwrap_or(i32::MAX)),
                                 });
                             }
                         }
@@ -107,6 +112,9 @@ pub fn facts(file: &str, accession: &str, form: &str, filed: Date) -> Option<Vec
             Event::Eof => break,
             _ => {}
         }
+    }
+    if periods.is_empty() {
+        return None;
     }
     let year = focus.get("year").and_then(|year| year.parse().ok());
     // The text of a report repeats some numbers in millions. Like the SEC, we keep the most exact one.

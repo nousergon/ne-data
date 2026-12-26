@@ -185,6 +185,12 @@ impl Receipts {
 /// Fees that a filing pays. Nobody here reads them, and a bank has thousands.
 const FEES: &str = "ffd";
 
+/// Whether it is named after a company and a day, like `abc-20120630.xml`. Its labels have `_lab` behind that.
+fn is_instance(name: &str) -> bool {
+    let day = name.strip_suffix(".xml").and_then(|name| name.rsplit_once('-'));
+    day.is_some_and(|(_, day)| Date::strptime("%Y%m%d", day).is_ok())
+}
+
 impl<'a> Sec<'a> {
     pub fn new(ask: &'a dyn Ask, contact: &'a str) -> Self {
         Self {
@@ -223,11 +229,14 @@ impl<'a> Sec<'a> {
         Ok(all.data.into_iter().map(|(_, _, _, ticker)| ticker).collect())
     }
 
-    /// Whether a filing that was on a list is no longer among those of its company. It was taken back then. That
-    /// asking for the filing finds nothing isn't enough: it can be there again tomorrow.
-    pub fn took_back(&self, filing: &Filing, listed: Date) -> bool {
-        let receipts = self.receipts(filing.company, &[(filing.accession.clone(), listed)].into());
-        receipts.is_ok_and(|receipts| !receipts.contains_key(&filing.accession))
+    /// Whether a filing that was on a list is no longer among those of any of its companies. It was taken back then.
+    /// That asking for the filing finds nothing isn't enough: it can be there again tomorrow.
+    pub fn took_back(&self, accession: &str, companies: &BTreeSet<Company>, listed: Date) -> bool {
+        let filed = [(accession.to_owned(), listed)].into();
+        companies.iter().all(|company| {
+            let receipts = self.receipts(*company, &filed);
+            receipts.is_ok_and(|receipts| !receipts.contains_key(accession))
+        })
     }
 
     /// The days that have a list of filings, with the address of each. It comes at about ten in the evening, and
@@ -329,23 +338,30 @@ impl<'a> Sec<'a> {
     }
 
     /// The numbers of one filing, from the filing itself. The SEC marks a few as having numbers although whoever filed
-    /// them sent none. Only a folder without the description that numbers always come with proves that.
+    /// them sent none. Only a folder without a schema, the file that numbers always come with, proves that.
     pub fn filing(&self, company: Company, accession: &str, receipt: &Receipt) -> Result<Vec<Fact>, Fault> {
-        let folder = "https://www.sec.gov/Archives/edgar/data";
-        let file = receipt.file.as_deref().ok_or(Fault::Unknown(NAME))?;
-        let folder = format!("{folder}/{company}/{}", accession.replace('-', ""));
-        let file = match self.get(&format!("{folder}/{file}")) {
-            Err(Fault::Unknown(_)) => {
+        let folder = format!(
+            "https://www.sec.gov/Archives/edgar/data/{company}/{}",
+            accession.replace('-', "")
+        );
+        let part_of_text = receipt.file.as_ref().map(|name| self.get(&format!("{folder}/{name}")));
+        let file = match part_of_text {
+            None | Some(Err(Fault::Unknown(_))) => {
                 let files: Folder = self.json(&format!("{folder}/index.json"))?;
                 let files = files.directory.item;
-                let sent_none = !files.is_empty() && !files.iter().any(|file| file.name.ends_with(".xsd"));
-                return if sent_none {
-                    Ok(Vec::new())
-                } else {
-                    Err(Fault::Unknown(NAME))
-                };
+                if files.is_empty() {
+                    return Err(Fault::Unknown(NAME));
+                }
+                if !files.iter().any(|file| file.name.ends_with(".xsd")) {
+                    return Ok(Vec::new());
+                }
+                // The text of an amendment can have another name than its first page.
+                let of_text = files.iter().find(|file| file.name.ends_with("_htm.xml"));
+                // Before the numbers were part of the text, they had a file of their own.
+                let file = of_text.or_else(|| files.iter().find(|file| is_instance(&file.name)));
+                self.get(&format!("{folder}/{}", file.ok_or(Fault::Unknown(NAME))?.name))?
             }
-            answer => answer?,
+            Some(answer) => answer?,
         };
         let facts = str::from_utf8(&file).ok();
         let facts = facts.and_then(|file| xbrl::facts(file, accession, &receipt.form, receipt.filed));
