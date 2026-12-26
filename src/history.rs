@@ -2,21 +2,19 @@
 
 use std::collections::BTreeMap;
 
-use jiff::{Timestamp, ToSpan, civil::Date};
+use jiff::{Timestamp, civil::Date};
 use tracing::info;
 
 use crate::{
     bar::{About, Bar, PriceFile, Rows},
     http::Ask,
     sources::yahoo,
-    splits::Split,
+    splits::{Split, leave_only_cash},
     store::Store,
 };
 
 /// Two sources name the same closing price if they differ by less.
 const SAME: f64 = 0.005;
-/// Two vendors date the same split at most this many days apart.
-const NEAR: i64 = 7;
 
 pub struct Histories<'a> {
     pub ask: &'a dyn Ask,
@@ -87,6 +85,7 @@ impl Histories<'_> {
             return Ok(None);
         }
         let mut found = yahoo::bars(self.ask, symbol, self.start, self.today).map_err(|fault| fault.to_string())?;
+        leave_only_cash(splits.range(..=joined), &mut found);
         add_missed_splits(symbol, splits.range(..=joined), &mut found);
         let found = found.bars;
         let both = days
@@ -165,17 +164,12 @@ fn add_missed_splits<'a>(symbol: &str, splits: impl Iterator<Item = (&'a Date, &
         let (Some(before), Some(after)) = (before, after) else {
             continue;
         };
-        let near = on.saturating_sub(NEAR.days())..=on.saturating_add(NEAR.days());
-        let listed = found.splits.range(near).next().is_some();
         let missed = if split.visible() {
             split.seen_between(before, after)
         } else {
-            !listed
+            !found.lists(*on)
         };
         if missed {
-            if let Some(bar) = found.bars.get_mut(on) {
-                bar.dividend = split.only_cash(before, bar.dividend);
-            }
             info!(symbol, %on, from = split.from, to = split.to, "Yahoo missed this split");
             let (price, shares) = split.factors();
             for (_, bar) in found.bars.range_mut(..on) {

@@ -9,7 +9,7 @@ use tracing::{info, warn};
 use crate::{
     http::{Ask, Fault},
     securities::Name,
-    sources::polygon,
+    sources::{polygon, yahoo},
     store::Store,
 };
 
@@ -31,15 +31,6 @@ pub struct Split {
 }
 
 impl Split {
-    /// Yahoo writes some stock dividends as cash. Leaves what was really cash. `before` is the price of the day before.
-    pub fn only_cash(self, before: f64, dividend: Option<f64>) -> Option<f64> {
-        let in_shares = before * (1.0 - 1.0 / self.ratio());
-        if self.visible() || in_shares <= 0.0 || dividend? < in_shares * NEARLY {
-            return dividend;
-        }
-        dividend.map(|cash| cash - in_shares).filter(|cash| *cash > 0.0)
-    }
-
     pub fn ratio(self) -> f64 {
         self.to / self.from
     }
@@ -76,6 +67,28 @@ impl Split {
     }
 }
 
+/// Yahoo writes some stock dividends as cash. Leaves what was really cash. This is done to Yahoo's own answer, because
+/// another vendor's cash next to a stock dividend is real.
+pub fn leave_only_cash<'a>(splits: impl Iterator<Item = (&'a Date, &'a Split)>, found: &mut yahoo::Found) {
+    for (on, split) in splits.filter(|(_, split)| !split.visible() && split.ratio() > 1.0) {
+        if found.lists(*on) {
+            continue;
+        }
+        let before = found.bars.range(..on).next_back().map(|(_, bar)| bar.close);
+        if let (Some(before), Some(bar)) = (before, found.bars.get_mut(on)) {
+            let in_shares = before * (1.0 - 1.0 / split.ratio());
+            let taken = |cash: f64| {
+                if cash < in_shares * NEARLY {
+                    cash
+                } else {
+                    cash - in_shares
+                }
+            };
+            bar.dividend = bar.dividend.map(taken).filter(|cash| *cash > 0.0);
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Splits {
     /// We have asked for every split up to this day.
@@ -93,13 +106,13 @@ impl Splits {
         }
     }
 
-    /// Asks for what is new, and saves it.
     /// Whether we asked for all splits up to this day.
     pub fn cover(&self, day: Date) -> bool {
         self.through
             .is_some_and(|through| day <= through.saturating_add(AHEAD.days()))
     }
 
+    /// Asks for what is new, and saves it.
     pub fn update(&mut self, ask: &dyn Ask, key: &str, store: &Store, start: Date, today: Date) -> Result<(), String> {
         let from = self.through.map_or(start, |day| day.saturating_sub(AGAIN.days()));
         let found = polygon::splits(ask, key, from, today.saturating_add(AHEAD.days()))

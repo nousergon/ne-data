@@ -45,7 +45,7 @@ enum Job {
     },
     /// Compute the long series of index levels and rates.
     Levels,
-    /// Compute what readers use from all daily prices, after completing the histories and the splits.
+    /// Compute what readers use from all daily prices, after completing the histories.
     Panel {
         /// How far back it goes, in calendar days.
         #[arg(long, default_value_t = 600)]
@@ -78,6 +78,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
                 levels: &config.levels,
                 polygon_key: config::key(config.polygon_key_env.as_ref())?,
                 fred_key: config::key(config.fred_key_env.as_ref())?,
+                start: config.history_start,
                 now: now.clone(),
                 run: id,
             };
@@ -97,13 +98,11 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             levels.build()
         }
         Job::Panel { days } => {
-            let key = config::key(config.polygon_key_env.as_ref())?;
             let panel = panel::Panel {
                 ask: &ask,
                 store: &store,
                 symbols: &symbols,
                 levels: config.levels.keys().collect(),
-                polygon_key: key.ok_or("the table needs Polygon's list of splits, so set polygon_key_env")?,
                 history_start: config.history_start,
                 days,
                 now: now.timestamp(),

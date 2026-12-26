@@ -13,6 +13,8 @@ use crate::{
 };
 
 const NAME: &str = "yahoo";
+/// Two vendors date the same split at most this many days apart.
+const NEAR: i64 = 7;
 
 #[derive(Deserialize)]
 struct Answer {
@@ -78,6 +80,14 @@ pub struct Found {
     /// split that its prices don't show, and miss one that they need.
     pub bars: BTreeMap<Date, Bar>,
     pub splits: BTreeSet<Date>,
+}
+
+impl Found {
+    /// Whether Yahoo names a split around this day.
+    pub fn lists(&self, split: Date) -> bool {
+        let near = split.saturating_sub(NEAR.days())..=split.saturating_add(NEAR.days());
+        self.splits.range(near).next().is_some()
+    }
 }
 
 /// Every day from `from` to today that Yahoo has. Empty if it doesn't know the symbol.

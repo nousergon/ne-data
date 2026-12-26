@@ -13,6 +13,7 @@ use crate::{
     members::Symbols,
     merge::merge,
     sources::{fred, polygon, yahoo},
+    splits::{Splits, leave_only_cash},
     store::Store,
 };
 
@@ -23,6 +24,8 @@ const ENOUGH: f64 = 0.95;
 const FOLDER: &str = "prices";
 /// For so many days, a day that isn't complete is asked for again.
 const PATIENCE: i64 = 30;
+/// No exchange is closed for so many days in a row.
+const EARLIER: i64 = 7;
 
 pub struct Prices<'a> {
     pub ask: &'a dyn Ask,
@@ -31,6 +34,8 @@ pub struct Prices<'a> {
     pub levels: &'a BTreeMap<String, Level>,
     pub polygon_key: Option<String>,
     pub fred_key: Option<String>,
+    /// How far back the list of splits goes.
+    pub start: Date,
     /// In New York.
     pub now: ZonedDateTime,
     pub run: &'a str,
@@ -74,6 +79,11 @@ impl Prices<'_> {
     pub fn collect(&self, days: usize) -> Result<(), String> {
         let mut problems = Vec::new();
         let mut drafts = Vec::new();
+        let mut splits = Splits::read(self.store)?;
+        if let Some(key) = &self.polygon_key {
+            let updated = splits.update(self.ask, key, self.store, self.start, self.now.date());
+            problems.extend(updated.err().map(|problem| format!("splits: {problem}")));
+        }
         let recent = self.days(days);
         let older = match recent.last() {
             Some(first) => self.unfinished(*first)?,
@@ -86,7 +96,7 @@ impl Prices<'_> {
             }
         }
         self.settle_levels(&mut drafts, &mut problems);
-        let unanswered = self.fill_gaps(&mut drafts);
+        let unanswered = self.fill_gaps(&mut drafts, &splits);
         self.add_dividends(&mut drafts, &mut problems);
         for draft in drafts {
             let day = draft.day;
@@ -121,7 +131,7 @@ impl Prices<'_> {
     fn unfinished(&self, end: Date) -> Result<Vec<Date>, String> {
         let since = self.now.date().saturating_sub(PATIENCE.days());
         let mut files = BTreeMap::new();
-        for day in end.series(-1.day()).skip(1).take_while(|day| *day >= since) {
+        for day in self.now.date().series(-1.day()).take_while(|day| *day >= since) {
             if let Some(file) = self.held(day)? {
                 files.insert(day, file);
             }
@@ -210,7 +220,7 @@ impl Prices<'_> {
     }
 
     /// Asks Yahoo once for each symbol for which any of the days lacks something. Returns the failures.
-    fn fill_gaps(&self, drafts: &mut [Draft]) -> Vec<Fault> {
+    fn fill_gaps(&self, drafts: &mut [Draft], splits: &Splits) -> Vec<Fault> {
         let gap = |symbol: &String| {
             let name = match self.levels.get(symbol) {
                 Some(level) => level.yahoo.as_ref()?,
@@ -223,12 +233,18 @@ impl Prices<'_> {
         };
         let gaps: Vec<_> = self.wanted().chain(&self.symbols.departed).filter_map(gap).collect();
         let answers = at_once(&gaps, |(symbol, name, from)| {
-            (symbol.clone(), yahoo::bars(self.ask, name, *from, self.now.date()))
+            // The day before the first one tells what of a dividend was cash.
+            let from = from.saturating_sub(EARLIER.days());
+            (symbol.clone(), yahoo::bars(self.ask, name, from, self.now.date()))
         });
         let mut failures = Vec::new();
         for (symbol, answer) in answers {
             match answer {
                 Ok(mut found) => {
+                    let register = &self.symbols.securities;
+                    let names = register.names(&register.id(&symbol, self.now.date()));
+                    let [splits, _] = splits.of(&names);
+                    leave_only_cash(splits.iter(), &mut found);
                     for draft in &mut *drafts {
                         draft.open |= found.bars.contains_key(&draft.day);
                     }
@@ -354,6 +370,7 @@ mod tests {
                 levels: &BTreeMap::new(),
                 polygon_key: polygon.then(String::new),
                 fred_key: None,
+                start: WEDNESDAY,
                 now: at.in_tz("America/New_York").unwrap(),
                 run: "test",
             };
@@ -446,7 +463,7 @@ mod tests {
         let later = |days: i64| FRIDAY.saturating_add(days.days()).at(6, 0, 0, 0);
         let answers = |late: bool| {
             move |url: &str| {
-                if url.contains("dividends") {
+                if url.contains("dividends") || url.contains("splits") {
                     return Ok(json!({}));
                 }
                 if !url.contains("polygon") {
@@ -486,7 +503,7 @@ mod tests {
                 let next = FRIDAY.saturating_add(10.days());
                 let days = [(FRIDAY, 5.0), (monday, 5.0), (next, 5.0)];
                 let lacks = url.contains("/LATE") && !late;
-                Ok(yahoo_answer(&days[usize::from(lacks)..], json!({})))
+                Ok(yahoo_answer(&days[if lacks { 2 } else { 0 }..], json!({})))
             }
         };
         let evening = |days: i64| FRIDAY.saturating_add(days.days()).at(19, 0, 0, 0);
@@ -494,7 +511,10 @@ mod tests {
             desk.run(&names, evening(days), false, &answers(false)).unwrap();
         }
         assert_eq!(desk.day(FRIDAY).unwrap().about.missing, ["LATE"]);
-        desk.run(&names, evening(10), false, &answers(true)).unwrap();
+        // The first run finds out that Yahoo has it again, and the second one asks for the older days.
+        for _ in 0..2 {
+            desk.run(&names, evening(10), false, &answers(true)).unwrap();
+        }
         assert!(desk.day(FRIDAY).unwrap().about.missing.is_empty());
     }
 
@@ -506,6 +526,9 @@ mod tests {
                 return Ok(json!({"results": [
                     {"ticker": "AAA", "ex_dividend_date": FRIDAY, "cash_amount": 0.1, "currency": "USD"},
                     {"ticker": "AAA", "ex_dividend_date": FRIDAY, "cash_amount": 0.2, "currency": "USD"}]}));
+            }
+            if url.contains("splits") {
+                return Ok(json!({}));
             }
             if url.contains("polygon") {
                 return Ok(polygon_answer(&[("AAA", 5.0), ("BF.B", 7.0)]));
@@ -520,6 +543,34 @@ mod tests {
         let day = desk.day(FRIDAY).unwrap();
         let held: Vec<_> = day.rows.values().map(|bar| (bar.close, bar.dividend)).collect();
         assert_eq!(held, [(5.0, Some(0.1 + 0.2)), (7.0, Some(0.4))]);
+    }
+
+    #[test]
+    fn a_stock_dividend_that_yahoo_wrote_as_cash_was_paid() {
+        // Polygon names cash of its own for AAA, and that is real. Yahoo's dollar for BF-B was only shares.
+        let desk = Desk::new();
+        let answers = |url: &str| {
+            if url.contains("splits") {
+                let split = |name| json!({"ticker": name, "execution_date": FRIDAY, "split_from": 1, "split_to": 1.05});
+                return Ok(json!({"results": [split("AAA"), split("BF.B")]}));
+            }
+            if url.contains("dividends") {
+                return Ok(json!({"results": [
+                    {"ticker": "AAA", "ex_dividend_date": FRIDAY, "cash_amount": 1.0, "currency": "USD"}]}));
+            }
+            if url.contains("polygon") {
+                return Ok(polygon_answer(&[("AAA", 20.0), ("BF.B", 20.0)]));
+            }
+            let mut answer = yahoo_answer(&[(WEDNESDAY, 21.0), (THURSDAY, 21.0), (FRIDAY, 20.0)], json!({}));
+            answer["chart"]["result"][0]["events"]["dividends"] =
+                json!({"1": {"date": opening(FRIDAY), "amount": 1.0}});
+            Ok(answer)
+        };
+        desk.run(&["AAA", "BF-B"], MONDAY.at(6, 0, 0, 0), true, &answers)
+            .unwrap();
+        let day = desk.day(FRIDAY).unwrap();
+        let paid: Vec<_> = day.rows.values().map(|bar| bar.dividend).collect();
+        assert_eq!(paid, [Some(1.0), None]);
     }
 
     #[test]

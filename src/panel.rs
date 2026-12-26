@@ -44,8 +44,6 @@ pub struct Panel<'a> {
     pub symbols: &'a Symbols,
     /// Not in the panel: they are not something one can buy.
     pub levels: BTreeSet<&'a String>,
-    /// Without a list of splits, a split would look like a loss.
-    pub polygon_key: String,
     pub history_start: Date,
     pub days: i64,
     pub now: Timestamp,
@@ -132,16 +130,14 @@ pub fn newest(store: &Store) -> Result<Option<(u32, Published)>, String> {
 impl Panel<'_> {
     pub fn build(&self) -> Result<(), String> {
         let held = newest(self.store)?;
-        let mut splits = Splits::read(self.store)?;
-        // They are asked for two weeks ahead, so after a failure the table is still good. But the run fails.
-        let problem = splits
-            .update(self.ask, &self.polygon_key, self.store, self.history_start, self.today)
-            .err();
+        let splits = Splits::read(self.store)?;
         let (sessions, collected) = self.collected()?;
         let last = *sessions.last().ok_or("there are no daily prices yet")?;
+        // They are asked for two weeks ahead, so a day on which the vendor was down does no harm.
         if !splits.cover(last) {
-            let problem = problem.unwrap_or_default();
-            return Err(format!("there is no list of splits up to {last}: {problem}"));
+            return Err(format!(
+                "there is no list of splits up to {last}, and a split would look like a loss"
+            ));
         }
         let histories = Histories {
             ask: self.ask,
@@ -252,11 +248,7 @@ impl Panel<'_> {
             &new.adjustments,
             adjustments_file(&adjustments, &about).map_err(|e| e.to_string())?,
         )?;
-        self.publish(&mut new, held, &about)?;
-        // The splits of the next days were known before, so the table is good, but somebody has to look.
-        problem.map_or(Ok(()), |problem| {
-            Err(format!("the splits are not up to date: {problem}"))
-        })
+        self.publish(&mut new, held, &about)
     }
 
     fn publish(&self, new: &mut Published, held: Option<(u32, Published)>, about: &About) -> Result<(), String> {
@@ -324,16 +316,6 @@ fn in_last_shares(
             (Some(before), Some(after)) => split.seen_between(before.close, after.open.unwrap_or(after.close)),
             _ => true,
         };
-        // The price of the day before, in the shares of that day also when it is already in later ones.
-        let close = same.range(..on).next_back().map(|(_, (bar, shares_of))| {
-            let later = *shares_of >= on;
-            bar.close * if later { split.ratio() } else { 1.0 }
-        });
-        let paid = same.get_mut(&on).filter(|(_, shares_of)| *shares_of == on);
-        // A history has this done already.
-        if let (true, Some(close), Some((bar, _))) = (seen, close, paid) {
-            bar.dividend = split.only_cash(close, bar.dividend);
-        }
         let state = if seen { State::Applied } else { State::Unseen };
         adjustments.push(adjustment(symbol, on, split, state));
         let (price, shares) = split.factors();
@@ -507,6 +489,9 @@ mod tests {
         }
 
         fn run(&self, listed: &[&str], answers: &Answers) -> Result<(), String> {
+            let mut splits = Splits::read(&self.store).unwrap();
+            // The prices job does this, and fails if it can't.
+            let _ = splits.update(&Fake(answers), "", &self.store, WEDNESDAY, MONDAY);
             let mut securities = Securities::default();
             for (ticker, cusip, day) in [("OLD", "1", FRIDAY), ("NEW", "1", MONDAY), ("OLD", "2", MONDAY)] {
                 securities.see(ticker, &[cusip.to_owned()], false, day).unwrap();
@@ -520,7 +505,6 @@ mod tests {
                     ..Symbols::default()
                 },
                 levels: BTreeSet::new(),
-                polygon_key: String::new(),
                 history_start: WEDNESDAY,
                 days: 600,
                 now: Timestamp::UNIX_EPOCH,
@@ -695,34 +679,6 @@ mod tests {
             "{price}"
         );
         assert_eq!(volume, 630.0);
-    }
-
-    #[test]
-    fn an_evening_price_with_a_stock_dividend_as_cash_counts_it_twice() {
-        let bar = |close, dividend| Bar {
-            open: None,
-            high: None,
-            low: None,
-            close,
-            volume: Some(600.0),
-            vwap: None,
-            dividend,
-            source: Source::Yahoo,
-        };
-        let series = Series::from([
-            (THURSDAY, (bar(21.0, None), THURSDAY)),
-            (FRIDAY, (bar(20.0, Some(1.0)), FRIDAY)),
-        ]);
-        let splits = BTreeMap::from([(FRIDAY, Split { from: 1.0, to: 1.05 })]);
-        let same = in_last_shares("AAA", &series, &splits, FRIDAY, &mut Vec::new());
-        assert_eq!((same[&THURSDAY].close, same[&FRIDAY].dividend), (20.0, None));
-        // The same when the day before comes from a history that is already in the new shares.
-        let series = Series::from([
-            (THURSDAY, (bar(20.0, None), FRIDAY)),
-            (FRIDAY, (bar(20.0, Some(1.0)), FRIDAY)),
-        ]);
-        let same = in_last_shares("AAA", &series, &splits, FRIDAY, &mut Vec::new());
-        assert_eq!((same[&THURSDAY].close, same[&FRIDAY].dividend), (20.0, None));
     }
 
     #[test]
