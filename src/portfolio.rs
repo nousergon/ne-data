@@ -441,7 +441,7 @@ mod tests {
         let past = [(THURSDAY, 50.0), (FRIDAY, 50.0), (MONDAY, 51.0)];
         let answers = |days: usize| {
             move |url: &str| match url {
-                _ if url.contains("polygon") => Ok(json!({"results": [{"ticker": "AAA", "execution_date": FRIDAY,
+                _ if url.contains("massive") => Ok(json!({"results": [{"ticker": "AAA", "execution_date": FRIDAY,
                     "split_from": 1, "split_to": 2}]})),
                 _ if url.contains("search") => Ok(json!({"quotes": [{"symbol": "BBB.SW", "sector": "Healthcare"}]})),
                 _ if url.contains("CHFUSD") => Ok(yahoo_answer(&[(MONDAY, 1.123_456_7)], json!({}))),
@@ -472,7 +472,7 @@ mod tests {
         assert!(run(&store, &portfolio, &answers(1)).is_err());
         assert_eq!(rows(&store, "portfolio/BBB.SW.parquet"), abroad);
         let down = |url: &str| match url {
-            _ if url.contains("polygon") => Ok(json!({})),
+            _ if url.contains("massive") => Ok(json!({})),
             _ => Err(Fault::Failed("test", "is down".into())),
         };
         assert!(run(&store, &portfolio, &down).is_err());

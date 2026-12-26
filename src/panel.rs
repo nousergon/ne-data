@@ -491,7 +491,7 @@ mod tests {
     fn a_new_member_has_no_past() {
         let desk = Desk::new(&[(THURSDAY, &[("AAA", 1.0)]), (FRIDAY, &[("AAA", 1.0), ("BBB", 9.0)])]);
         let answers = |url: &str| {
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 return Ok(json!({}));
             }
             Ok(yahoo_answer(
@@ -508,7 +508,7 @@ mod tests {
     fn a_stock_that_left_disappears_from_the_past() {
         let desk = Desk::new(&[(FRIDAY, &[("AAA", 1.0), ("LEFT", 2.0)]), (MONDAY, &[("AAA", 1.0)])]);
         let answers = |url: &str| {
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 Ok(json!({}))
             } else {
                 Ok(yahoo_answer(&[(FRIDAY, 1.0)], json!({})))
@@ -522,7 +522,7 @@ mod tests {
         // It was renamed on Monday, and another company took the old name.
         let desk = Desk::new(&[(FRIDAY, &[("OLD", 9.0)]), (MONDAY, &[("NEW", 9.5), ("OLD", 50.0)])]);
         let answers = |url: &str| match url {
-            _ if url.contains("polygon") => Ok(json!({})),
+            _ if url.contains("massive") => Ok(json!({})),
             _ if url.contains("/NEW") => Ok(yahoo_answer(
                 &[(THURSDAY, 8.0), (FRIDAY, 9.0), (MONDAY, 9.5)],
                 json!({}),
@@ -548,7 +548,7 @@ mod tests {
         ]);
         // Yahoo has applied the first split, and has missed the small one.
         let answers = |url: &str| match url {
-            _ if url.contains("polygon") => Ok(json!({"results": [
+            _ if url.contains("massive") => Ok(json!({"results": [
                 split("AAA", MONDAY, 1.0, 3.0)["results"][0], split("BBB", MONDAY, 1.0, 1.05)["results"][0]]})),
             _ if url.contains("AAA") => Ok(yahoo_answer(
                 &[(THURSDAY, 9.0), (FRIDAY, 10.0), (MONDAY, 10.0)],
@@ -576,7 +576,7 @@ mod tests {
     fn a_small_split_that_yahoo_missed_leaves_a_step_in_the_past() {
         let desk = Desk::new(&[(MONDAY, &[("AAA", 20.5)])]);
         let answers = |url: &str| match url {
-            _ if url.contains("polygon") => Ok(split("AAA", FRIDAY, 1.0, 1.05)),
+            _ if url.contains("massive") => Ok(split("AAA", FRIDAY, 1.0, 1.05)),
             _ => Ok(yahoo_answer(
                 &[(THURSDAY, 21.0), (FRIDAY, 20.5), (MONDAY, 20.5)],
                 json!({}),
@@ -584,7 +584,7 @@ mod tests {
         };
         // At first nobody told us about it.
         let unknown = move |url: &str| {
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 Ok(json!({}))
             } else {
                 answers(url)
@@ -605,7 +605,7 @@ mod tests {
     fn a_stock_dividend_that_yahoo_wrote_as_cash_counts_twice() {
         let desk = Desk::new(&[(MONDAY, &[("AAA", 19.0)])]);
         let answers = |url: &str| {
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 return Ok(split("AAA", FRIDAY, 1.0, 1.05));
             }
             let mut answer = yahoo_answer(&[(THURSDAY, 20.0), (FRIDAY, 19.0), (MONDAY, 19.0)], json!({}));
@@ -631,7 +631,7 @@ mod tests {
         ]);
         let answers = |known: bool| {
             move |url: &str| {
-                if url.contains("polygon") {
+                if url.contains("massive") {
                     return Ok(if known {
                         split("BF.B", FRIDAY, 1.0, 1.05)
                     } else {
@@ -708,7 +708,7 @@ mod tests {
             (MONDAY, &[("AAA", 29.0), ("BBB", 14.0)]),
         ]);
         let answers = |url: &str| match url {
-            _ if url.contains("polygon") => Ok(split("AAA", MONDAY, 1.0, 2.0)),
+            _ if url.contains("massive") => Ok(split("AAA", MONDAY, 1.0, 2.0)),
             _ if url.contains("AAA") => Ok(yahoo_answer(&[(FRIDAY, 30.0)], json!({}))),
             _ => Ok(yahoo_answer(&[(FRIDAY, 5.0)], json!({}))),
         };
@@ -723,8 +723,8 @@ mod tests {
         let desk = Desk::new(&[(THURSDAY, &[("AAA", 21.0)])]);
         let yahoo = |days: &'static [(Date, f64)], split: Option<Value>| {
             move |url: &str| match &split {
-                Some(split) if url.contains("polygon") => Ok(split.clone()),
-                _ if url.contains("polygon") => Ok(json!({})),
+                Some(split) if url.contains("massive") => Ok(split.clone()),
+                _ if url.contains("massive") => Ok(json!({})),
                 Some(_) => Ok(yahoo_answer(
                     days,
                     json!({"1": {"date": opening(FRIDAY), "numerator": 21, "denominator": 20}}),
@@ -749,7 +749,7 @@ mod tests {
         let desk = Desk::new(&[(THURSDAY, &[("AAA", 30.0)])]);
         let yahoo = |days: &'static [(Date, f64)]| {
             move |url: &str| match url {
-                _ if url.contains("polygon") => Ok(split("AAA", FRIDAY, 1.0, 2.0)),
+                _ if url.contains("massive") => Ok(split("AAA", FRIDAY, 1.0, 2.0)),
                 _ => Ok(yahoo_answer(days, json!({}))),
             }
         };
@@ -780,7 +780,7 @@ mod tests {
     fn a_poor_table_reaches_the_readers() {
         let desk = Desk::new(&[(FRIDAY, &[("AAA", 9.0), ("BBB", 5.0)])]);
         let answers = |url: &str| {
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 Ok(json!({}))
             } else {
                 Ok(yahoo_answer(&[(FRIDAY, 9.0)], json!({})))
@@ -803,7 +803,7 @@ mod tests {
         let listed: Vec<&str> = names.iter().map(String::as_str).collect();
         let desk = Desk::new(&[(FRIDAY, &prices)]);
         let answers = |url: &str| match url {
-            _ if url.contains("polygon") => Ok(json!({})),
+            _ if url.contains("massive") => Ok(json!({})),
             _ if url.contains("/S7?") => Err(Fault::Failed("yahoo", "answered 500".into())),
             _ => Ok(yahoo_answer(&[(THURSDAY, 4.0), (FRIDAY, 5.0)], json!({}))),
         };

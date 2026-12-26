@@ -470,7 +470,7 @@ mod tests {
         // The next morning Polygon has one of the two, and Yahoo fills in the other.
         let answers = |url: &str| {
             let friday = url.contains(&format!("/{FRIDAY}"));
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 return Ok(polygon_answer(if friday {
                     &[("BRK.B", 7.0), ("OTHER", 1.0)]
                 } else {
@@ -507,7 +507,7 @@ mod tests {
                     *asked.lock().unwrap() += 1;
                     Ok(polygon_answer(&[("AAA", 5.0)]))
                 }
-                _ if url.contains("polygon") => Ok(json!({})),
+                _ if url.contains("massive") => Ok(json!({})),
                 _ if yahoo => Ok(yahoo_answer(&[(FRIDAY, 7.0)], json!({}))),
                 _ => Err(Fault::Failed("test", "is down".into())),
             };
@@ -532,7 +532,7 @@ mod tests {
                 if url.contains("dividends") || url.contains("splits") {
                     return Ok(json!({}));
                 }
-                if !url.contains("polygon") {
+                if !url.contains("massive") {
                     return Ok(yahoo_answer(&[(FRIDAY, 5.0)], json!({})));
                 }
                 let all: &[(&str, f64)] = &[("AAA", 5.5), ("BBB", 1.0)];
@@ -596,7 +596,7 @@ mod tests {
             if url.contains("splits") {
                 return Ok(json!({}));
             }
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 return Ok(polygon_answer(&[("AAA", 5.0), ("BF.B", 7.0)]));
             }
             let mut answer = yahoo_answer(&[(FRIDAY, 7.1)], json!({}));
@@ -626,7 +626,7 @@ mod tests {
     fn a_source_that_is_down_looks_like_success() {
         let desk = Desk::new();
         let answers = |url: &str| {
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 Err(Fault::Failed("polygon", "answered 403".into()))
             } else {
                 Ok(yahoo_answer(&[(FRIDAY, 5.0)], json!({})))

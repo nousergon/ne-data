@@ -14,7 +14,8 @@ use crate::{
 };
 
 const NAME: &str = "polygon";
-const HOST: &str = "https://api.polygon.io/";
+/// Polygon renamed itself Massive in 2025. Its old address still works, for now.
+const HOST: &str = "https://api.massive.com/";
 
 #[derive(Deserialize)]
 struct Answer {
