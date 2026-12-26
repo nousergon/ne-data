@@ -93,6 +93,9 @@ pub struct About {
     /// The day whose shares all prices are counted in. Without it, each is as it was traded on its own day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shares_of: Option<Date>,
+    /// The days of the splits that were known when this history was made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<Date>,
 }
 
 pub type Rows = BTreeMap<(Date, String), Bar>;

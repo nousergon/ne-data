@@ -304,6 +304,7 @@ impl Prices<'_> {
                 missing,
                 disputed,
                 shares_of: None,
+                splits: Vec::new(),
             };
             let name = file_name(day);
             let file = PriceFile { rows, about }

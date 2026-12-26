@@ -264,14 +264,15 @@ impl Panel<'_> {
             let ticker = register.ticker(id, self.today);
             let first = days.keys().next().filter(|_| is_share_class(&ticker));
             let Some(first) = first.copied() else { continue };
-            if self.symbols.listed.contains(&ticker) {
-                let [splits, _] = splits.of(&register.names(id));
-                if let Err(problem) = ours.update(self.ask, id, &ticker, first, self.today, &splits) {
-                    warn!(symbol = ticker, problem, "no new dividends");
-                    without.push(ticker);
-                }
+            let listed = self.symbols.listed.contains(&ticker);
+            if (listed || self.symbols.departed.contains(&ticker))
+                && let Err(problem) = ours.update(self.ask, id, &ticker, first, self.today)
+            {
+                warn!(symbol = ticker, problem, "no new dividends");
+                without.extend(listed.then_some(ticker));
             }
-            ours.add_to(id, days);
+            let [splits, _] = splits.of(&register.names(id));
+            ours.add_to(id, days, &splits);
         }
         ours.write(self.store)?;
         Ok(without)
@@ -473,6 +474,19 @@ mod tests {
         securities::Securities,
     };
 
+    fn bar_at(close: f64) -> Bar {
+        Bar {
+            open: Some(close),
+            high: Some(close),
+            low: Some(close),
+            close,
+            volume: Some(600.0),
+            vwap: None,
+            dividend: None,
+            source: Source::Polygon,
+        }
+    }
+
     struct Desk {
         _folder: TempDir,
         store: Store,
@@ -491,19 +505,9 @@ mod tests {
         }
 
         fn add(&self, day: Date, prices: &[(&str, f64)]) {
-            let bar = |close| Bar {
-                open: Some(close),
-                high: Some(close),
-                low: Some(close),
-                close,
-                volume: Some(600.0),
-                vwap: None,
-                dividend: None,
-                source: Source::Polygon,
-            };
             let rows: Rows = prices
                 .iter()
-                .map(|(symbol, close)| ((day, (*symbol).to_owned()), bar(*close)))
+                .map(|(symbol, close)| ((day, (*symbol).to_owned()), bar_at(*close)))
                 .collect();
             let file = PriceFile {
                 rows,
@@ -680,6 +684,15 @@ mod tests {
                 json!({}),
             )),
         };
+        // At first nobody told us about it.
+        let unknown = move |url: &str| {
+            if url.contains("polygon") {
+                Ok(json!({}))
+            } else {
+                answers(url)
+            }
+        };
+        assert_eq!(desk.build(&["AAA"], "AAA", &unknown).0[0], (21.0, 600.0));
         assert_eq!(
             desk.build(&["AAA"], "AAA", &answers).0,
             [(20.0, 630.0), (20.5, 600.0), (20.5, 600.0)]
@@ -733,6 +746,29 @@ mod tests {
         // Until the split is known it looks like cash, and that is a dividend that Polygon lacks.
         assert_eq!(thursday(false), (20.0, 600.0));
         assert_eq!(thursday(true), (20.0, 630.0));
+        thursday(false);
+        // It left our list, and only then the split became known. So nobody asks Yahoo again.
+        let mut days = BTreeMap::from([(FRIDAY, bar_at(20.0))]);
+        let held = ShareClasses::read(&desk.store).unwrap();
+        held.add_to("BF-B", &mut days, &BTreeMap::new());
+        assert_eq!(days[&FRIDAY].dividend, Some(1.0));
+        held.add_to(
+            "BF-B",
+            &mut days,
+            &BTreeMap::from([(FRIDAY, Split { from: 1.0, to: 1.05 })]),
+        );
+        assert_eq!(days[&FRIDAY].dividend, None);
+        // Polygon's price is a bit different, and the dividend isn't. In other shares it is.
+        let mut days = BTreeMap::from([(FRIDAY, bar_at(19.8))]);
+        held.add_to("BF-B", &mut days, &BTreeMap::new());
+        assert_eq!(days[&FRIDAY].dividend, Some(1.0));
+        let mut days = BTreeMap::from([(FRIDAY, bar_at(39.8))]);
+        held.add_to(
+            "BF-B",
+            &mut days,
+            &BTreeMap::from([(MONDAY, Split { from: 1.0, to: 2.0 })]),
+        );
+        assert_eq!(days[&FRIDAY].dividend, Some(2.0));
     }
 
     #[test]

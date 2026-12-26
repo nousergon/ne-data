@@ -69,7 +69,7 @@ impl Histories<'_> {
         self.store.read(name)?.map(read).transpose()
     }
 
-    /// Fetches the history of a symbol that is new, or that came back after a gap. `None` if ours is complete.
+    /// Fetches the history of a symbol that is new, that came back after a gap, or that had a split we didn't know. `None` if ours is complete.
     fn complete(
         &self,
         symbol: &str,
@@ -81,7 +81,14 @@ impl Histories<'_> {
         let Some(joined) = self.joined(days) else {
             return Ok(None);
         };
-        if held.is_some_and(|file| file.about.shares_of >= Some(joined)) {
+        // A split that became known later, or was taken back, makes a history wrong.
+        let known = |until: Date| splits.range(..=until).map(|(on, _)| *on).collect::<Vec<_>>();
+        let good = |about: &About| {
+            about
+                .shares_of
+                .is_some_and(|day| day >= joined && about.splits == known(day))
+        };
+        if held.is_some_and(|file| good(&file.about)) {
             return Ok(None);
         }
         let mut found = yahoo::bars(self.ask, symbol, self.start, self.today).map_err(|fault| fault.to_string())?;
@@ -112,6 +119,7 @@ impl Histories<'_> {
             run: self.run.into(),
             written_at: self.now,
             shares_of: Some(joined),
+            splits: known(joined),
             ..About::default()
         };
         let file = PriceFile { rows, about };

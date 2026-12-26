@@ -31,6 +31,15 @@ pub struct Split {
 }
 
 impl Split {
+    /// Yahoo writes some stock dividends as cash. Returns what was really cash. `before` is the price of the day before.
+    pub fn only_cash(self, before: f64, paid: f64) -> Option<f64> {
+        let in_shares = before * (1.0 - 1.0 / self.ratio());
+        if self.visible() || in_shares <= 0.0 || paid < in_shares * NEARLY {
+            return Some(paid);
+        }
+        Some(paid - in_shares).filter(|cash| *cash > 0.0)
+    }
+
     pub fn ratio(self) -> f64 {
         self.to / self.from
     }
@@ -67,24 +76,15 @@ impl Split {
     }
 }
 
-/// Yahoo writes some stock dividends as cash. Leaves what was really cash. This is done to Yahoo's own answer, because
-/// another vendor's cash next to a stock dividend is real.
+/// This is done to Yahoo's own answer, because another vendor's cash next to a stock dividend is real.
 pub fn leave_only_cash<'a>(splits: impl Iterator<Item = (&'a Date, &'a Split)>, found: &mut yahoo::Found) {
-    for (on, split) in splits.filter(|(_, split)| !split.visible() && split.ratio() > 1.0) {
+    for (on, split) in splits {
         if found.lists(*on) {
             continue;
         }
         let before = found.bars.range(..on).next_back().map(|(_, bar)| bar.close);
         if let (Some(before), Some(bar)) = (before, found.bars.get_mut(on)) {
-            let in_shares = before * (1.0 - 1.0 / split.ratio());
-            let taken = |cash: f64| {
-                if cash < in_shares * NEARLY {
-                    cash
-                } else {
-                    cash - in_shares
-                }
-            };
-            bar.dividend = bar.dividend.map(taken).filter(|cash| *cash > 0.0);
+            bar.dividend = bar.dividend.and_then(|paid| split.only_cash(before, paid));
         }
     }
 }
