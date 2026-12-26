@@ -10,7 +10,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 - **A stock is more than its ticker.** Tickers change, and are used again by other companies. `securities.json` gives each stock an id of our own, with the dates of its tickers and of its outside identifiers.
 - **One file per day**: `prices/2026-03-06.parquet`, one row per symbol. It holds the prices as they were traded that day. A later split changes nothing in it.
 - **Each file says what is wrong with it.** The metadata entry `collector` names the symbols that are missing and those on which two sources disagree. Nothing is ever filled in with another day's number.
-- **A new symbol gets its past once**: `history/{id}.parquet`, from Yahoo. A day that we had is never lost to a newer answer. When a symbol leaves your list, all its files stay.
+- **A new symbol gets its past once**: `history/{id}/{day}.parquet`, from Yahoo. A day that we had is never lost to a newer answer. When a symbol leaves your list, all its files stay.
 - **One list of splits**: `splits.json`. A split that the prices don't show is named and not applied.
 - **Dividends** are Polygon's, on each day. It lists none for share classes such as `BF-B`: theirs come from Yahoo and are in `dividends.json`.
 - **Readers get a computed table**: every symbol over the last 600 days, with splits and dividends taken out. It is made anew each time, so there is nothing to repair. A second file lists each adjustment.

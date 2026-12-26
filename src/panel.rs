@@ -822,29 +822,28 @@ mod tests {
 
     #[test]
     fn a_new_answer_without_a_day_that_we_had_loses_it() {
-        let desk = Desk::new(&[(FRIDAY, &[("AAA", 9.0)])]);
-        let first = [(WEDNESDAY, 7.0), (THURSDAY, 8.0), (FRIDAY, 9.0)];
-        let answers = move |url: &str| {
-            if url.contains("polygon") {
-                Ok(json!({}))
-            } else {
-                Ok(yahoo_answer(&first, json!({})))
+        let desk = Desk::new(&[(THURSDAY, &[("AAA", 21.0)])]);
+        let yahoo = |days: &'static [(Date, f64)], split: Option<Value>| {
+            move |url: &str| match &split {
+                Some(split) if url.contains("polygon") => Ok(split.clone()),
+                _ if url.contains("polygon") => Ok(json!({})),
+                Some(_) => Ok(yahoo_answer(
+                    days,
+                    json!({"1": {"date": opening(FRIDAY), "numerator": 21, "denominator": 20}}),
+                )),
+                None => Ok(yahoo_answer(days, json!({}))),
             }
         };
-        desk.build(&["AAA"], "AAA", &answers);
-        // It was gone for a day, so the history is asked for again. There was a split since, and Yahoo lacks Thursday.
+        let first = yahoo(&[(WEDNESDAY, 21.0), (THURSDAY, 21.0)], None);
+        desk.build(&["AAA"], "AAA", &first);
+        // It was gone for a day, so the history is asked for again. There was a split on that day, and Yahoo lacks
+        // Wednesday and has no other day in common with its first answer.
         desk.add(FRIDAY, &[("BBB", 1.0)]);
-        desk.add(MONDAY, &[("AAA", 4.5)]);
-        let second = [(WEDNESDAY, 3.5), (MONDAY, 4.5)];
-        let answers = move |url: &str| {
-            if url.contains("polygon") {
-                Ok(json!({}))
-            } else {
-                Ok(yahoo_answer(&second, json!({})))
-            }
-        };
-        let prices = desk.build(&["AAA"], "AAA", &answers).0;
-        assert_eq!(prices.iter().map(|row| row.0).collect::<Vec<_>>(), [3.5, 4.0, 4.5, 4.5]);
+        desk.add(MONDAY, &[("AAA", 20.0)]);
+        let second = yahoo(&[(FRIDAY, 20.0), (MONDAY, 20.0)], Some(split("AAA", FRIDAY, 1.0, 1.05)));
+        let expected = [(20.0, 630.0), (20.0, 630.0), (20.0, 600.0), (20.0, 600.0)];
+        assert_eq!(desk.build(&["AAA"], "AAA", &second).0, expected);
+        assert_eq!(desk.build(&[], "AAA", &second).0, expected);
     }
 
     #[test]
