@@ -88,7 +88,8 @@ pub fn collect(
     now: Timestamp,
     run: &str,
 ) -> Result<(), String> {
-    let failing = newest(store)?.map(|news| news.failing).unwrap_or_default();
+    let last = newest(store)?;
+    let failing = last.as_ref().map(|news| news.failing.clone()).unwrap_or_default();
     let date = TimeZone::UTC.to_datetime(now).date();
     let first = |source: String| (source.clone(), failing.get(&source).copied().unwrap_or(date));
     let mut failing = BTreeMap::new();
@@ -173,17 +174,20 @@ pub fn collect(
 
     let counts: BTreeMap<&String, usize> = sections.iter().map(|(name, stories)| (name, stories.len())).collect();
     info!(?counts, "news");
-    if sections.values().all(Vec::is_empty) {
-        problems.push("there is no news at all, so the last file stays".into());
+    let news = if sections.values().all(Vec::is_empty) {
+        problems.push("there is no news at all, so the last stories stay".into());
+        last.map(|last| News { failing, ..last })
     } else {
-        let news = News {
+        Some(News {
             schema_version: VERSION,
             run: run.into(),
             date,
             generated_at: now,
             failing,
             sections,
-        };
+        })
+    };
+    if let Some(news) = news {
         let file = serde_json::to_vec(&news).map_err(|e| e.to_string())?;
         store.write(FILE, file.into())?;
     }
@@ -362,5 +366,13 @@ mod tests {
             ("new & more", "One word")
         );
         assert_eq!(story.ticker.as_deref(), Some("AAA"));
+
+        // Everything is down: the stories stay, and so does the day since when.
+        let down = |_: &str| Err(Fault::Failed("test", "is down".into()));
+        let later = now + 24.hours();
+        assert!(collect(&Fake(&down), &store, &portfolio, &topics, None, later, "test").is_err());
+        let news = newest(&store).unwrap().unwrap();
+        assert_eq!((news.date, news.sections[PORTFOLIO].len()), (FRIDAY, 1));
+        assert_eq!((news.failing["Two about tech"], news.failing.len()), (FRIDAY, 4));
     }
 }

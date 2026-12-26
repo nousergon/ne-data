@@ -15,7 +15,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 - **Dividends** are Polygon's, on each day. It lists none for share classes such as `BF-B` and for mutual funds: theirs come from Yahoo and are in `dividends.json`.
 - **Readers get a computed table**: every symbol over the last 600 days, with splits and dividends taken out. It is made anew each time, so there is nothing to repair. A second file lists each adjustment.
 - **Only good tables are published.** A finished table gets the next numbered record in `panel/published/`. The record with the highest number names the files to read. If too much is missing there is no new record, and readers keep the last good table. Tables and records are never changed, so you can always see what was in use at some moment.
-- **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when.
+- **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when. Only a news feed's answer isn't in it: it can repeat the feed's address, and that can hold a key.
 - **Two runs at once are safe.** A file is saved only if nobody changed it since it was read.
 - **Index levels and rates**, such as the VIX: `levels.parquet`, each as one long series.
 - **For those who hold a stock**: name a list of symbols as `portfolio`, and each gets a file with its whole past as it was traded, with splits and dividends beside it. Exchange rates are kept the same way. Symbols from other countries are welcome here, such as `NESN.SW`. `quotes` reads the newest price of each.

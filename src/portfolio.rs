@@ -333,6 +333,14 @@ impl Traded {
     /// Everything as it was traded, with the days that only `held` has.
     fn rows(self, held: Rows) -> Rows {
         let mut rows = held;
+        // The new answer says nothing about the splits from before it begins.
+        let first = self.bars.keys().next().copied();
+        let is_older = |day: Date| first.is_none_or(|first| day <= first);
+        let older = rows.iter().filter(|(day, _)| is_older(**day));
+        let older: Vec<_> = older.map(|(day, row)| (*day, row.split, row.spin_off)).collect();
+        for row in rows.values_mut() {
+            (row.split, row.spin_off) = (None, None);
+        }
         let mut left = self.events.clone();
         let (mut price, mut shares) = (1.0, 1.0);
         for (day, bar) in self.bars.iter().rev() {
@@ -361,11 +369,19 @@ impl Traded {
                 }
             }
         }
+        for (day, split, spin_off) in older {
+            if let Some(row) = rows
+                .get_mut(&day)
+                .filter(|row| row.split.is_none() && row.spin_off.is_none())
+            {
+                (row.split, row.spin_off) = (split, spin_off);
+            }
+        }
         rows
     }
 }
 
-/// What was saved, without the splits: they are worked out anew.
+/// What was saved.
 fn from_parquet(file: Bytes, currency: &str) -> Result<Rows, FileError> {
     let (about, batches) = open(file)?;
     if serde_json::from_str::<About>(&about)?.currency != currency {
@@ -377,7 +393,11 @@ fn from_parquet(file: Bytes, currency: &str) -> Result<Rows, FileError> {
         let column = |name| batch.column_by_name(name).ok_or(FileError::Column(name));
         let days = column("day")?.as_primitive::<Date32Type>();
         let closes = column("close")?.as_primitive::<Float64Type>();
-        let dividends = column("dividend")?.as_primitive::<Float64Type>();
+        let number = |name| {
+            let column = column(name)?.as_primitive::<Float64Type>();
+            Ok::<_, FileError>(move |at| column.is_valid(at).then(|| column.value(at)))
+        };
+        let (dividend, split, spin_off) = (number("dividend")?, number("split")?, number("spin_off")?);
         let sources = column("source")?.as_string::<i32>();
         for at in 0..batch.num_rows() {
             let bar = Bar {
@@ -387,13 +407,13 @@ fn from_parquet(file: Bytes, currency: &str) -> Result<Rows, FileError> {
                 close: closes.value(at),
                 volume: None,
                 vwap: None,
-                dividend: dividends.is_valid(at).then(|| dividends.value(at)),
+                dividend: dividend(at),
                 source: Source::named(sources.value(at)).ok_or(FileError::Column("source"))?,
             };
             let row = Row {
                 bar,
-                split: None,
-                spin_off: None,
+                split: split(at),
+                spin_off: spin_off(at),
             };
             rows.insert(numbered_day(days.value(at)).ok_or(FileError::Column("day"))?, row);
         }
@@ -495,8 +515,15 @@ mod tests {
                 newest: None,
             };
             let rows = super::abroad(found).rows(Rows::new());
-            let rows: Vec<_> = rows.values().map(|row| (row.bar.close, row.split)).collect();
-            assert_eq!(rows, [(100.0, None), (50.0, Some(2.0))]);
+            let seen = |rows: &Rows| rows.values().map(|row| (row.bar.close, row.split)).collect::<Vec<_>>();
+            let split = [(100.0, None), (50.0, Some(2.0)), (51.0, None)];
+            assert_eq!(seen(&rows), split[..2]);
+            // The next answer begins after the split.
+            let later = Traded {
+                bars: [(MONDAY, bar(51.0))].into(),
+                events: BTreeMap::new(),
+            };
+            assert_eq!(seen(&later.rows(rows)), split);
         }
     }
 

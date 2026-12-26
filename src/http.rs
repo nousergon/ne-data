@@ -26,7 +26,7 @@ pub enum Key<'a> {
     None,
     Bearer(&'a str),
     Parameter(&'static str, &'a str),
-    /// The address itself may hold one, as that of a paid news feed does. Only its host is ever written down.
+    /// The address itself may hold one, as that of a paid news feed does. Neither it nor the answer is written down.
     InAddress,
     /// Who asks, for a service that wants another answer than this program's name. It can be private too.
     Caller(&'a str),

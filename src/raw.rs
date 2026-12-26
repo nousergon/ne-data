@@ -1,4 +1,4 @@
-//! Keeps every answer as the vendor sent it, with the time, before anybody reads it. If our reading was wrong, or the
+//! Keeps every answer but a feed's as the vendor sent it, with the time, before anybody reads it. If our reading was wrong, or the
 //! vendor changes its past, this is the evidence, and what we knew on any day can be worked out again.
 
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,6 @@ use arrow::{
 use bytes::Bytes;
 use jiff::{Timestamp, civil::Date};
 use parquet::arrow::ArrowWriter;
-use url::Url;
 
 use crate::{
     bar::{FileError, compressed},
@@ -45,17 +44,17 @@ pub struct Recorder<A> {
 impl<A: Ask> Ask for Recorder<A> {
     fn get(&self, source: &'static str, url: &str, key: Key) -> Result<Bytes, Fault> {
         let body = self.ask.get(source, url, key)?;
-        if !url.starts_with(PERMANENT)
+        // A feed repeats its own address in what it sends.
+        let is_secret = matches!(key, Key::InAddress);
+        if !is_secret
+            && !url.starts_with(PERMANENT)
             && let Ok(mut kept) = self.kept.lock()
         {
-            let url = match key {
-                Key::InAddress => Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_owned)),
-                _ => Some(url.to_owned()),
-            };
+            // The key isn't part of the address, so it isn't in here.
             kept.waiting.push(Answer {
                 at: Timestamp::now(),
                 source,
-                url: url.unwrap_or_default(),
+                url: url.to_owned(),
                 body: body.clone(),
             });
             if kept.waiting.iter().map(|answer| answer.body.len()).sum::<usize>() > GROUP {
@@ -172,7 +171,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rows.column(2).as_string::<i32>().value(0), "https://example.com/a");
-        assert_eq!(rows.column(2).as_string::<i32>().value(1), "feed.example");
+        assert_eq!(rows.num_rows(), 1);
         assert_eq!(rows.column(3).as_binary::<i32>().value(0), br#"{"a":1}"#);
     }
 }
