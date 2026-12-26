@@ -99,8 +99,8 @@ impl Prices<'_> {
         }
     }
 
-    /// Prices don't change after a month, and a day for which every source answered then is done. So a long run that
-    /// broke off goes on where it was.
+    /// Prices don't change after a month, and a day for which every source answered for every symbol is done. So a long
+    /// run that broke off goes on where it was, and a new symbol gets the old days that are asked for.
     fn is_final(&self, day: Date) -> Result<bool, String> {
         if day >= self.now.date().saturating_sub(PATIENCE.days()) {
             return Ok(false);
@@ -109,7 +109,12 @@ impl Prices<'_> {
         let settled = |file: &PriceFile| {
             self.polygon_key.is_none() || file.rows.values().any(|bar| bar.source == Source::Polygon)
         };
-        Ok(held.is_some_and(|file| file.about.answered && settled(&file)))
+        let whole = |file: &PriceFile| {
+            let asked =
+                |symbol: &String| file.rows.contains_key(&(day, symbol.clone())) || file.about.missing.contains(symbol);
+            file.about.answered && self.wanted().all(asked)
+        };
+        Ok(held.is_some_and(|file| whole(&file) && settled(&file)))
     }
 
     /// Some days in a row, newest first. They are saved before the next ones begin.
@@ -496,7 +501,7 @@ mod tests {
         let desk = Desk::new();
         let later = FRIDAY.saturating_add(60.days());
         let asked = std::sync::Mutex::new(0);
-        let run = |yahoo: bool| {
+        let run = |symbols: &[&str], yahoo: bool| {
             let answers = |url: &str| match url {
                 _ if url.contains(&format!("/{FRIDAY}")) => {
                     *asked.lock().unwrap() += 1;
@@ -506,13 +511,16 @@ mod tests {
                 _ if yahoo => Ok(yahoo_answer(&[(FRIDAY, 7.0)], json!({}))),
                 _ => Err(Fault::Failed("test", "is down".into())),
             };
-            let _ = desk.run_days(&["AAA", "BBB"], later.at(6, 0, 0, 0), true, &answers, 44);
+            let _ = desk.run_days(symbols, later.at(6, 0, 0, 0), true, &answers, 44);
             (desk.day(FRIDAY).unwrap().rows.len(), *asked.lock().unwrap())
         };
         // As long as a source is down, the day isn't done.
-        assert_eq!(run(false), (1, 1));
-        assert_eq!(run(true), (2, 2));
-        assert_eq!(run(true), (2, 2));
+        assert_eq!(run(&["AAA", "BBB"], false), (1, 1));
+        assert_eq!(run(&["AAA", "BBB"], true), (2, 2));
+        assert_eq!(run(&["AAA", "BBB"], true), (2, 2));
+        // It isn't done for a symbol that joined since.
+        assert_eq!(run(&["AAA", "BBB", "NEW"], true), (3, 3));
+        assert_eq!(run(&["AAA", "BBB", "NEW"], true), (3, 3));
     }
 
     #[test]

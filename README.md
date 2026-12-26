@@ -38,7 +38,7 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 
 `cargo run --release -- check` looks for what no single run can see, and exits with 1 if it finds something. It only reads:
 
-- `filings`: the SEC's lists don't come any more, the numbers of a report are late, or a company on your list hasn't reported for 130 days (400 if it reports from abroad).
+- `filings`: the SEC's lists don't come any more, the numbers of a report or a whole company are late, a symbol is of no company or fund that the SEC knows, or a company on your list hasn't reported for 130 days (400 if it reports from abroad).
 - `holdings`: the reports of big holders don't come any more, or some of a day are missing.
 - `freshness`: the newest table is older than the last weekday, or its last day is older than the last two.
 - `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.

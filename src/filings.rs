@@ -45,6 +45,8 @@ pub struct Newest {
 struct Answer {
     /// The filings that we don't have to wait for any longer.
     arrived: BTreeSet<String>,
+    /// Other reports whose numbers couldn't be had.
+    lacking: BTreeMap<String, Receipt>,
     newest: Option<Newest>,
 }
 
@@ -62,8 +64,11 @@ pub struct Progress {
     /// The companies of the symbols on the person's own list. A fund has one too, but it has no reports.
     #[serde(default)]
     pub others: BTreeMap<String, Company>,
-    /// Members of an index for which the SEC names no company.
+    /// What is on our list and for which the SEC names neither a company nor a fund.
     pub without_company: BTreeSet<String>,
+    /// The companies that we couldn't ask for, since when. Every run tries them again.
+    #[serde(default)]
+    pub failing: BTreeMap<Company, Date>,
 }
 
 pub struct Filings<'a> {
@@ -118,21 +123,33 @@ impl Filings<'_> {
         let done = at_once(&wanted, |(company, waiting)| {
             (*company, self.complete(&sec, *company, waiting))
         });
-        let mut failed = 0;
+        let mut failing = BTreeMap::new();
         for (company, result) in done {
             match result {
                 Ok(answer) => {
                     progress
                         .waiting
                         .retain(|accession, _| !answer.arrived.contains(accession));
+                    progress
+                        .waiting
+                        .extend(answer.lacking.into_iter().map(|(accession, receipt)| {
+                            let waiting = Waiting {
+                                company,
+                                form: receipt.form,
+                                listed: receipt.filed,
+                            };
+                            (accession, waiting)
+                        }));
                     progress.newest.extend(answer.newest.map(|newest| (company, newest)));
                 }
                 Err(problem) => {
                     warn!(company, problem, "no filings");
-                    failed += 1;
+                    failing.insert(company, progress.failing.get(&company).copied().unwrap_or(self.today));
                 }
             }
         }
+        progress.failing = failing;
+        let failed = progress.failing.len();
         if failed as f64 > companies.len() as f64 * TOLERATED {
             problems.push(format!("{failed} of {} companies couldn't be had", companies.len()));
         }
@@ -163,22 +180,23 @@ impl Filings<'_> {
         problems: &mut Vec<String>,
     ) -> Result<BTreeSet<Company>, String> {
         let mut register = Securities::read(self.store)?;
-        match sec.tickers() {
-            Ok(tickers) => {
-                progress.without_company.clear();
+        match sec.tickers().and_then(|tickers| Ok((tickers, sec.funds()?))) {
+            Ok((tickers, funds)) => {
                 let companies = |symbol: &String| Some((symbol.clone(), *tickers.get(symbol)?));
                 progress.others = self.symbols.iter().filter_map(companies).collect();
                 for member in members::newest(self.store)? {
-                    match tickers.get(&member.symbol) {
-                        Some(company) => register.belongs(&member.symbol, *company, self.today),
-                        None if register.company(&member.symbol, self.today).is_some() => {}
-                        None => {
-                            progress.without_company.insert(member.symbol.clone());
-                        }
+                    if let Some(company) = tickers.get(&member.symbol) {
+                        register.belongs(&member.symbol, *company, self.today);
                     }
                     progress.others.remove(&member.symbol);
                 }
                 register.write(self.store)?;
+                let known = |symbol: &String| {
+                    tickers.contains_key(symbol)
+                        || funds.contains(symbol)
+                        || register.company(symbol, self.today).is_some()
+                };
+                progress.without_company = self.symbols.iter().filter(|symbol| !known(symbol)).cloned().collect();
             }
             // We know nearly all of them from yesterday.
             Err(fault) => problems.push(format!("the list of companies: {fault}")),
@@ -242,7 +260,8 @@ impl Filings<'_> {
         older.extend(waiting.clone());
         let receipts = sec.receipts(company, &older).map_err(|fault| fault.to_string())?;
         let known: BTreeSet<String> = known.into_iter().map(str::to_owned).collect();
-        found.extend(self.left_out(sec, company, &receipts, &known, &found));
+        let (more, failed) = self.left_out(sec, company, &receipts, &known, &found);
+        found.extend(more);
         let now = (self.clock)();
         let new = facts.add(found, &receipts, now);
         if new > 0 || is_new {
@@ -268,11 +287,16 @@ impl Filings<'_> {
         };
         Ok(Answer {
             arrived: waiting.iter().filter_map(arrived).collect(),
+            lacking: failed
+                .into_iter()
+                .filter(|(accession, _)| !waiting.contains_key(accession))
+                .collect(),
             newest: facts.newest(is_report).map(|(filed, form)| Newest { filed, form }),
         })
     }
 
-    /// The numbers of the reports that the SEC's collection lacks. It can lack the newest ones for months.
+    /// The numbers of the reports that the SEC's collection lacks, and the reports whose numbers couldn't be had. It can
+    /// lack the newest ones for months.
     fn left_out(
         &self,
         sec: &Sec,
@@ -280,19 +304,23 @@ impl Filings<'_> {
         receipts: &BTreeMap<String, Receipt>,
         known: &BTreeSet<String>,
         found: &[Fact],
-    ) -> Vec<Fact> {
+    ) -> (Vec<Fact>, BTreeMap<String, Receipt>) {
         let there: BTreeSet<&str> = found.iter().map(|fact| fact.accession.as_str()).collect();
         let mut facts = Vec::new();
+        let mut failed = BTreeMap::new();
         for (accession, receipt) in receipts {
             let lacks = !there.contains(accession.as_str()) && !known.contains(accession);
             if lacks && receipt.has_facts && receipt.file.is_some() && is_report(&receipt.form) {
                 match sec.filing(company, accession, receipt) {
                     Ok(more) => facts.extend(more),
-                    Err(fault) => warn!(company, accession, %fault, "a report without numbers"),
+                    Err(fault) => {
+                        warn!(company, accession, %fault, "a report without numbers");
+                        failed.insert(accession.clone(), receipt.clone());
+                    }
                 }
             }
         }
-        facts
+        (facts, failed)
     }
 }
 
@@ -354,6 +382,7 @@ mod tests {
             Ok(match url {
                 _ if url.ends_with("tickers.json") => json!({"0": {"cik_str": 7, "ticker": "AAA"},
                     "1": {"cik_str": 8, "ticker": "OWN"}}),
+                _ if url.ends_with("tickers_mf.json") => json!({"data": [[9, "S1", "C1", "FUND"]]}),
                 _ if url.ends_with("index.json") => {
                     let days = self
                         .filed
@@ -394,10 +423,14 @@ mod tests {
         fn run(&self, today: Date) -> Result<(), String> {
             self.asked.lock().unwrap().clear();
             let answers = |url: &str| self.answer(url);
+            self.run_against(&Fake(&answers), today)
+        }
+
+        fn run_against(&self, ask: &dyn Ask, today: Date) -> Result<(), String> {
             let job = Filings {
-                ask: &Fake(&answers),
+                ask,
                 store: &self.store,
-                symbols: &["OWN".to_owned()].into(),
+                symbols: &["AAA", "FUND", "NOBODY", "OWN"].map(str::to_owned).into(),
                 contact: String::new(),
                 clock: &|| today.at(20, 0, 0, 0).in_tz("UTC").unwrap().timestamp(),
                 today,
@@ -442,6 +475,38 @@ mod tests {
         let desk = Desk::new();
         desk.run(THURSDAY).unwrap();
         assert!(desk.asked("companyfacts/CIK0000000008"));
+        // Nobody knows what this one is.
+        assert_eq!(
+            progress(&desk.store).unwrap().without_company,
+            ["NOBODY".to_owned()].into()
+        );
+    }
+
+    #[test]
+    fn a_report_from_before_a_company_was_ours_is_forgotten() {
+        let mut desk = Desk::new();
+        desk.filed = vec![("a", WEDNESDAY.saturating_sub(300.days()), false)];
+        desk.run(THURSDAY).unwrap();
+        // The report itself couldn't be had either.
+        assert!(progress(&desk.store).unwrap().waiting.contains_key("a"));
+        desk.filed[0].2 = true;
+        desk.run(FRIDAY).unwrap();
+        assert!(progress(&desk.store).unwrap().waiting.is_empty());
+    }
+
+    #[test]
+    fn a_company_that_always_fails_looks_healthy() {
+        let desk = Desk::new();
+        let run = |today: Date| {
+            let answers = |url: &str| match url {
+                _ if url.contains("companyfacts") => Err(Fault::Failed("test", "is down".into())),
+                _ => desk.answer(url),
+            };
+            let _ = desk.run_against(&Fake(&answers), today);
+            progress(&desk.store).unwrap().failing
+        };
+        run(THURSDAY);
+        assert_eq!(run(FRIDAY), [(7, THURSDAY), (8, THURSDAY)].into());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! requests a second.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -73,6 +73,12 @@ pub struct Receipt {
 struct Ticker {
     cik_str: Company,
     ticker: String,
+}
+
+#[derive(Deserialize)]
+struct Funds {
+    /// Company, series, class and ticker.
+    data: Vec<(Company, String, String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -209,6 +215,19 @@ impl<'a> Sec<'a> {
     pub fn tickers(&self) -> Result<BTreeMap<String, Company>, Fault> {
         let all: BTreeMap<String, Ticker> = self.json("https://www.sec.gov/files/company_tickers.json")?;
         Ok(all.into_values().map(|one| (one.ticker, one.cik_str)).collect())
+    }
+
+    /// The tickers of mutual funds and exchange-traded funds. They file no numbers of a company.
+    pub fn funds(&self) -> Result<BTreeSet<String>, Fault> {
+        let all: Funds = self.json("https://www.sec.gov/files/company_tickers_mf.json")?;
+        Ok(all.data.into_iter().map(|(_, _, _, ticker)| ticker).collect())
+    }
+
+    /// Whether a filing that was on a list is no longer among those of its company. It was taken back then. That
+    /// asking for the filing finds nothing isn't enough: it can be there again tomorrow.
+    pub fn took_back(&self, filing: &Filing, listed: Date) -> bool {
+        let receipts = self.receipts(filing.company, &[(filing.accession.clone(), listed)].into());
+        receipts.is_ok_and(|receipts| !receipts.contains_key(&filing.accession))
     }
 
     /// The days that have a list of filings, with the address of each. It comes at about ten in the evening, and
