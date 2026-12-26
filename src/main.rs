@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, error::Error, io, path::PathBuf, process::ExitCode};
+use std::{error::Error, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 use jiff::Timestamp;
@@ -9,6 +9,7 @@ use uuid::Uuid;
 mod bar;
 mod checks;
 mod config;
+mod contributions;
 mod dividends;
 mod facts;
 #[cfg(test)]
@@ -21,7 +22,10 @@ mod levels;
 mod members;
 mod merge;
 mod panel;
+mod past;
+mod portfolio;
 mod prices;
+mod quotes;
 mod raw;
 mod securities;
 mod sources;
@@ -55,6 +59,10 @@ enum Job {
         #[arg(long, default_value_t = 600)]
         days: i64,
     },
+    /// Write the whole past of everything that somebody holds or watches, one file each. It needs the daily prices.
+    Portfolio,
+    /// Read the newest price of the same symbols.
+    Quotes,
     /// Collect the numbers in the companies' filings, for those that filed something new.
     Filings,
     /// Collect what big holders reported to have at the end of a quarter, one file for each day of filings.
@@ -70,18 +78,25 @@ enum Job {
 fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     let config = config::Config::read(&command.config)?;
     let store = store::Store::open(&config.store)?;
-    let list = store.read(&config.symbols)?.ok_or("the list of symbols isn't there")?;
-    let list = std::str::from_utf8(&list)?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let others: BTreeSet<String> = list.map(str::to_owned).collect();
+    let portfolio = portfolio::Portfolio::read(&store, config.portfolio.as_ref())?;
+    let mut others = portfolio::symbols(&store, &config.symbols)?;
+    others.extend(portfolio.home.iter().cloned());
     let now = Timestamp::now().in_tz("America/New_York")?;
     let symbols = members::Symbols::read(&store, others, now.date())?;
     info!(symbols = symbols.listed.len(), "start");
     let ask = raw::Recorder::new(http::Http::new())?;
     let contact = || -> Result<String, String> {
         config::key(config.sec_contact_env.as_ref())?.ok_or("the settings name no contact for the SEC".into())
+    };
+    let pasts = || past::Pasts {
+        ask: &ask,
+        store: &store,
+        symbols: &symbols,
+        levels: config.levels.keys().collect(),
+        history_start: config.history_start,
+        now: now.timestamp(),
+        today: now.date(),
+        run: id,
     };
     let done = match command.job {
         Job::Members => members::collect(&ask, &store, &config.indexes, now.timestamp(), id),
@@ -113,19 +128,17 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             levels.build()
         }
         Job::Panel { days } => {
-            let panel = panel::Panel {
-                ask: &ask,
-                store: &store,
-                symbols: &symbols,
-                levels: config.levels.keys().collect(),
-                history_start: config.history_start,
-                days,
-                now: now.timestamp(),
-                today: now.date(),
-                run: id,
-            };
+            let panel = panel::Panel { past: pasts(), days };
             panel.build()
         }
+        Job::Portfolio => {
+            let job = portfolio::Job {
+                past: pasts(),
+                portfolio: &portfolio,
+            };
+            job.collect()
+        }
+        Job::Quotes => quotes::collect(&ask, &store, &portfolio, now.timestamp(), now.date(), id),
         Job::Filings => {
             let filings = filings::Filings {
                 ask: &ask,
@@ -156,7 +169,11 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             today: now.date(),
         }),
     };
-    let kept = ask.save(&store, now.date(), id);
+    // A quote is replaced within minutes, and the evening has the day's prices.
+    let kept = match command.job {
+        Job::Quotes => Ok(()),
+        _ => ask.save(&store, now.date(), id),
+    };
     done?;
     Ok(kept?)
 }

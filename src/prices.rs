@@ -270,7 +270,7 @@ impl Prices<'_> {
                     for draft in &mut *drafts {
                         draft.open |= found.bars.contains_key(&draft.day);
                     }
-                    let last_split = found.splits.last().copied();
+                    let last_split = found.splits.last_key_value().map(|(day, _)| *day);
                     // What Yahoo has from before a split may not be as traded, so it stays a gap.
                     for draft in drafts.iter_mut().filter(|draft| Some(draft.day) >= last_split) {
                         if let Some(bar) = found.bars.remove(&draft.day) {
@@ -345,7 +345,7 @@ impl Prices<'_> {
                 disputed,
                 answered,
                 joined: None,
-                yahoo_splits: BTreeSet::new(),
+                yahoo_splits: BTreeMap::new(),
             };
             let name = file_name(day);
             let file = PriceFile { rows, about }
@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn yahoos_price_from_before_a_split_passes_as_traded() {
         let desk = Desk::new();
-        let split = json!({"1": {"date": opening(MONDAY), "splitRatio": "3:1"}});
+        let split = json!({"1": {"date": opening(MONDAY), "numerator": 3, "denominator": 1}});
         let answers = move |_: &str| Ok(yahoo_answer(&[(FRIDAY, 5.0), (MONDAY, 5.0)], split.clone()));
         // Friday was no holiday, so the run says that it is missing.
         desk.run(&["AAA"], MONDAY.at(19, 0, 0, 0), false, &answers).unwrap_err();

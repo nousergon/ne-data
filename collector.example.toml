@@ -4,6 +4,9 @@ store = "file:///tmp/ne-data"
 # A file in the store with one symbol per line, as Yahoo writes them, for symbols that are in no index below.
 symbols = "symbols.txt"
 
+# A file like it, for symbols whose whole past somebody needs as it was traded. Those with a dot are from other countries.
+# portfolio = "portfolio.txt"
+
 # How far back the history of a new symbol goes.
 history_start = "2016-01-01"
 

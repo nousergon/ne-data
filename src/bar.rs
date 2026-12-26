@@ -1,9 +1,6 @@
 //! One symbol's prices on one day, and the file that holds many of them.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use arrow::{
     array::{Array, AsArray, Date32Array, Float64Array, RecordBatch, StringArray},
@@ -24,6 +21,8 @@ use parquet::{
     },
 };
 use serde::{Deserialize, Serialize};
+
+use crate::splits::Split;
 
 const ABOUT: &str = "collector";
 const NUMBERS: [&str; 7] = ["open", "high", "low", "close", "volume", "vwap", "dividend"];
@@ -102,9 +101,9 @@ pub struct About {
     /// Only a history has this and the next one. The day on which its prices meet those that we collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<Date>,
-    /// The days of the splits that Yahoo named.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub yahoo_splits: BTreeSet<Date>,
+    /// The splits that Yahoo named.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub yahoo_splits: BTreeMap<Date, Split>,
 }
 
 pub type Rows = BTreeMap<(Date, String), Bar>;

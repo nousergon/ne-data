@@ -21,12 +21,9 @@ use tracing::{info, warn};
 
 use crate::{
     bar::{Bar, FileError, day_number, parquet},
-    dividends::{ShareClasses, is_share_class},
-    history::{Histories, Series},
-    http::{Ask, at_once},
-    members::Symbols,
-    prices,
-    splits::{Split, Splits},
+    contributions::{self, Contribution},
+    members,
+    past::{Adjustment, Pasts, State, Whole},
     store::Store,
 };
 
@@ -40,16 +37,9 @@ const PUBLISHED: &str = "panel/published";
 const VERSION: u32 = 1;
 
 pub struct Panel<'a> {
-    pub ask: &'a dyn Ask,
-    pub store: &'a Store,
-    pub symbols: &'a Symbols,
-    /// Not in the panel: they are not something one can buy.
-    pub levels: BTreeSet<&'a String>,
-    pub history_start: Date,
+    pub past: Pasts<'a>,
+    /// How far back it goes, in calendar days.
     pub days: i64,
-    pub now: Timestamp,
-    pub today: Date,
-    pub run: &'a str,
 }
 
 /// Inside the file, for the reader.
@@ -76,28 +66,10 @@ pub struct Published {
     pub published_at: Timestamp,
     prices: String,
     adjustments: String,
+    contributions: String,
     /// The index members of that moment.
     members: Option<String>,
     rows: usize,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum State {
-    Applied,
-    /// A vendor named a split that the prices don't show, so it isn't applied.
-    Unseen,
-    /// The vendor took it back.
-    Withdrawn,
-}
-
-/// What a split or a dividend does to all prices and volumes from before its day.
-struct Adjustment {
-    symbol: String,
-    day: Date,
-    kind: &'static str,
-    price: f64,
-    volume: f64,
-    state: State,
 }
 
 struct Row {
@@ -110,9 +82,6 @@ struct Row {
     dividends: f64,
     listed: bool,
 }
-
-/// By our id, as they were traded.
-type Collected = BTreeMap<String, BTreeMap<Date, Bar>>;
 
 /// The number of the newest record, and the record.
 pub fn newest(store: &Store) -> Result<Option<(u32, Published)>, String> {
@@ -130,43 +99,38 @@ pub fn newest(store: &Store) -> Result<Option<(u32, Published)>, String> {
 
 impl Panel<'_> {
     pub fn build(&self) -> Result<(), String> {
-        let held = newest(self.store)?;
-        let splits = Splits::read(self.store)?;
-        let (sessions, mut collected) = self.collected()?;
-        let last = *sessions.last().ok_or("there are no daily prices yet")?;
-        // They are asked for two weeks ahead, so a day on which the vendor was down does no harm.
-        if !splits.cover(last) {
-            return Err(format!(
-                "there is no list of splits up to {last}, and a split would look like a loss"
-            ));
-        }
-        let histories = Histories {
-            ask: self.ask,
-            store: self.store,
-            sessions: &sessions,
-            start: self.history_start,
-            now: self.now,
-            today: self.today,
-            run: self.run,
-        };
-        let register = &self.symbols.securities;
-        let unpaid = self.add_dividends(&mut collected, &splits)?;
-        let symbols: Vec<_> = collected.iter().collect();
-        let series = at_once(&symbols, |(id, days)| {
-            let ticker = register.ticker(id, self.today);
-            let listed = self.symbols.listed.contains(&ticker);
-            let [splits, withdrawn] = splits.of(&register.names(id));
-            let found = histories.series(id, listed.then_some(&ticker), days, &splits);
-            (*id, ticker, listed, splits, withdrawn, found)
-        });
+        let Pasts {
+            store,
+            symbols,
+            now,
+            run,
+            ..
+        } = self.past;
+        let held = newest(store)?;
+        let Whole {
+            sessions,
+            last,
+            symbols: pasts,
+            unpaid,
+        } = self.past.read(None)?;
 
         let mut about = About {
             version: VERSION,
-            run: self.run,
-            written_at: self.now,
+            run,
+            written_at: now,
+            incomplete: unpaid,
             ..About::default()
         };
-        about.incomplete.extend(unpaid);
+        let priced: BTreeSet<&String> = pasts
+            .iter()
+            .filter(|past| past.priced)
+            .map(|past| &past.ticker)
+            .collect();
+        let missing = symbols.listed.iter().filter(|symbol| !priced.contains(symbol));
+        about.missing = missing.cloned().collect();
+        let contributions = contributions::all(&members::newest(store)?, &sessions, &pasts);
+
+        let count = pasts.len();
         let mut rows: Vec<Row> = Vec::new();
         let mut adjustments = Vec::new();
         let from = last.saturating_sub(self.days.days());
@@ -174,18 +138,13 @@ impl Panel<'_> {
             .first()
             .copied()
             .unwrap_or(last);
-        for (id, ticker, listed, splits, withdrawn, (series, problem)) in series {
-            let symbol = &ticker;
-            if let Some(problem) = problem {
-                warn!(symbol, problem, "history incomplete");
+        for past in pasts {
+            let symbol = &past.ticker;
+            if past.problem.is_some() {
                 about.incomplete.push(symbol.clone());
             }
-            let same = in_last_shares(symbol, &series, &splits, last, &mut adjustments);
-            let taken_back = withdrawn
-                .into_iter()
-                .map(|(on, split)| adjustment(symbol, on, split, State::Withdrawn));
-            adjustments.extend(taken_back);
-            let same = without_dividends(symbol, &same, &mut adjustments);
+            adjustments.extend(past.splits);
+            let same = without_dividends(symbol, &past.bars, &mut adjustments);
             for ((_, (before, _)), (day, (after, _))) in same.range(..).zip(same.range(..).skip(1)) {
                 let times = after.close / before.close;
                 if *day >= recent && !(1.0 / JUMP..JUMP).contains(&times) {
@@ -197,26 +156,15 @@ impl Panel<'_> {
                     .filter(|(day, _)| *day > from)
                     .map(|(day, (bar, dividends))| Row {
                         day,
-                        id: id.clone(),
+                        id: past.id.clone(),
                         symbol: symbol.clone(),
                         bar,
                         dividends,
-                        listed,
+                        listed: past.listed,
                     }),
             );
         }
         rows.sort_by(|a, b| (a.day, &a.symbol).cmp(&(b.day, &b.symbol)));
-        let priced = |ticker: &&String| {
-            let days = collected.get(&register.id(ticker, self.today));
-            days.is_some_and(|days| days.contains_key(&last))
-        };
-        about.missing = self
-            .symbols
-            .listed
-            .iter()
-            .filter(|symbol| !priced(symbol))
-            .cloned()
-            .collect();
         about.incomplete.sort();
         about.incomplete.dedup();
         about.jumps.sort();
@@ -228,7 +176,7 @@ impl Panel<'_> {
             .map(|adjustment| format!("{} {}", adjustment.symbol, adjustment.day))
             .collect();
 
-        info!(%last, rows = rows.len(), symbols = symbols.len(), missing = about.missing.len(), "panel");
+        info!(%last, rows = rows.len(), symbols = count, missing = about.missing.len(), "panel");
         if !(about.jumps.is_empty() && unseen.is_empty()) {
             warn!(
                 jumps = about.jumps.join(", "),
@@ -236,50 +184,31 @@ impl Panel<'_> {
                 "look at these"
             );
         }
+        let name = |kind: &str| format!("panel/{last}/{run}{kind}.parquet");
         let mut new = Published {
             version: VERSION,
             day: last,
-            run: self.run.into(),
-            published_at: self.now,
-            prices: format!("panel/{last}/{}.parquet", self.run),
-            adjustments: format!("panel/{last}/{}-adjustments.parquet", self.run),
-            members: self.symbols.file.clone(),
+            run: run.into(),
+            published_at: now,
+            prices: name(""),
+            adjustments: name("-adjustments"),
+            contributions: name("-contributions"),
+            members: symbols.file.clone(),
             rows: rows.len(),
         };
-        self.store
-            .write(&new.prices, prices_file(&rows, &about).map_err(|e| e.to_string())?)?;
-        self.store.write(
-            &new.adjustments,
-            adjustments_file(&adjustments, &about).map_err(|e| e.to_string())?,
-        )?;
+        let files = [
+            (&new.prices, prices_file(&rows, &about)),
+            (&new.adjustments, adjustments_file(&adjustments, &about)),
+            (&new.contributions, contributions_file(&contributions, &about)),
+        ];
+        for (name, file) in files {
+            store.write(name, file.map_err(|e| format!("can't make {name}: {e}"))?)?;
+        }
         self.publish(&mut new, held, &about)
     }
 
-    /// Those of share classes. Returns the listed ones for which there is no new answer. They keep what we had.
-    fn add_dividends(&self, collected: &mut Collected, splits: &Splits) -> Result<Vec<String>, String> {
-        let register = &self.symbols.securities;
-        let mut ours = ShareClasses::read(self.store)?;
-        let mut without = Vec::new();
-        for (id, days) in collected {
-            let ticker = register.ticker(id, self.today);
-            let first = days.keys().next().filter(|_| is_share_class(&ticker));
-            let Some(first) = first.copied() else { continue };
-            let listed = self.symbols.listed.contains(&ticker);
-            if (listed || self.symbols.departed.contains(&ticker))
-                && let Err(problem) = ours.update(self.ask, id, &ticker, first, self.today)
-            {
-                warn!(symbol = ticker, problem, "no new dividends");
-                without.extend(listed.then_some(ticker));
-            }
-            let [splits, _] = splits.of(&register.names(id));
-            ours.add_to(id, days, &splits);
-        }
-        ours.write(self.store)?;
-        Ok(without)
-    }
-
     fn publish(&self, new: &mut Published, held: Option<(u32, Published)>, about: &About) -> Result<(), String> {
-        let too_many = |count: usize| count as f64 > self.symbols.listed.len() as f64 * (1.0 - ENOUGH);
+        let too_many = |count: usize| count as f64 > self.past.symbols.listed.len() as f64 * (1.0 - ENOUGH);
         let mut problems = Vec::new();
         if too_many(about.missing.len()) {
             problems.push(format!("{} symbols have no price on {}", about.missing.len(), new.day));
@@ -302,68 +231,11 @@ impl Panel<'_> {
         new.published_at = Timestamp::now();
         // If another run published since we began, the number is taken and this fails.
         let record = serde_json::to_vec(new).map_err(|e| e.to_string())?;
-        self.store
+        self.past
+            .store
             .write(&format!("{PUBLISHED}/{number:08}.json"), record.into())?;
         info!(day = %new.day, number, "published");
         Ok(())
-    }
-
-    /// Every day we have, and every price on them.
-    fn collected(&self) -> Result<(Vec<Date>, Collected), String> {
-        let mut sessions = Vec::new();
-        let mut collected: Collected = BTreeMap::new();
-        for (day, file) in prices::files(self.store)? {
-            sessions.push(day);
-            for ((day, symbol), bar) in file.rows {
-                if !self.levels.contains(&symbol) {
-                    let id = self.symbols.securities.id(&symbol, day);
-                    collected.entry(id).or_default().insert(day, bar);
-                }
-            }
-        }
-        Ok((sessions, collected))
-    }
-}
-
-/// Applies each split to the prices that are still in the shares from before it, the newest split first.
-fn in_last_shares(
-    symbol: &str,
-    series: &Series,
-    splits: &BTreeMap<Date, Split>,
-    last: Date,
-    adjustments: &mut Vec<Adjustment>,
-) -> BTreeMap<Date, Bar> {
-    let mut same = series.clone();
-    for (&on, &split) in splits.range(..=last).rev() {
-        // The later splits are done. So if this one is real, it is the step between the last price in the old shares
-        // and the next one, which can be from a history and from before the split.
-        let old = same.iter().rfind(|(_, (_, shares_of))| *shares_of < on);
-        let next = old.and_then(|(day, _)| same.range(*day..).nth(1));
-        let seen = match (old, next) {
-            (Some((_, (old, _))), Some((_, (next, _)))) => {
-                split.seen_between(old.close, next.open.unwrap_or(next.close))
-            }
-            _ => true,
-        };
-        let state = if seen { State::Applied } else { State::Unseen };
-        adjustments.push(adjustment(symbol, on, split, state));
-        let (price, shares) = split.factors();
-        for (bar, _) in same.values_mut().filter(|(_, shares_of)| seen && *shares_of < on) {
-            *bar = bar.in_other_shares(price, shares);
-        }
-    }
-    same.into_iter().map(|(day, (bar, _))| (day, bar)).collect()
-}
-
-fn adjustment(symbol: &str, day: Date, split: Split, state: State) -> Adjustment {
-    let (price, shares) = split.factors();
-    Adjustment {
-        symbol: symbol.into(),
-        day,
-        kind: "split",
-        price,
-        volume: 1.0 / shares,
-        state,
     }
 }
 
@@ -442,6 +314,24 @@ fn adjustments_file(rows: &[Adjustment], about: &About) -> Result<Bytes, FileErr
     file(columns, about)
 }
 
+fn contributions_file(rows: &[Contribution], about: &About) -> Result<Bytes, FileError> {
+    let number = |pick: fn(&Contribution) -> Option<f64>| -> Arc<dyn Array> {
+        Arc::new(rows.iter().map(pick).collect::<Float64Array>())
+    };
+    let columns = vec![
+        ("index", false, texts(rows.iter().map(|row| row.index.as_str()))),
+        ("ticker", false, texts(rows.iter().map(|row| row.symbol.as_str()))),
+        ("weight", false, number(|row| Some(row.weight))),
+        ("return", true, number(|row| row.change)),
+        (
+            "contribution",
+            true,
+            number(|row| row.change.map(|change| change * row.weight)),
+        ),
+    ];
+    file(columns, about)
+}
+
 fn days(days: impl Iterator<Item = Date>) -> Arc<dyn Array> {
     Arc::new(Date32Array::from_iter_values(days.map(day_number)))
 }
@@ -471,9 +361,13 @@ mod tests {
     use super::*;
     use crate::{
         bar::{PriceFile, Rows, Source},
+        dividends::Dividends,
         fake::*,
         http::Fault,
+        members::Symbols,
+        prices,
         securities::Securities,
+        splits::{Split, Splits},
     };
 
     fn bar_at(close: f64) -> Bar {
@@ -529,19 +423,21 @@ mod tests {
                 securities.see(ticker, &[cusip.to_owned()], false, day).unwrap();
             }
             let panel = Panel {
-                ask: &Fake(answers),
-                store: &self.store,
-                symbols: &Symbols {
-                    listed: listed.iter().map(|s| (*s).to_owned()).collect(),
-                    securities,
-                    ..Symbols::default()
+                past: Pasts {
+                    ask: &Fake(answers),
+                    store: &self.store,
+                    symbols: &Symbols {
+                        listed: listed.iter().map(|s| (*s).to_owned()).collect(),
+                        securities,
+                        ..Symbols::default()
+                    },
+                    levels: BTreeSet::new(),
+                    history_start: WEDNESDAY,
+                    now: Timestamp::UNIX_EPOCH,
+                    today: MONDAY,
+                    run: &uuid::Uuid::new_v4().to_string(),
                 },
-                levels: BTreeSet::new(),
-                history_start: WEDNESDAY,
                 days: 600,
-                now: Timestamp::UNIX_EPOCH,
-                today: MONDAY,
-                run: &uuid::Uuid::new_v4().to_string(),
             };
             panel.build()
         }
@@ -755,7 +651,7 @@ mod tests {
         thursday(false);
         // It left our list, and only then the split became known. So nobody asks Yahoo again.
         let mut days = BTreeMap::from([(FRIDAY, bar_at(20.0))]);
-        let held = ShareClasses::read(&desk.store).unwrap();
+        let held = Dividends::read(&desk.store).unwrap();
         held.add_to("BF-B", &mut days, &BTreeMap::new());
         assert_eq!(days[&FRIDAY].dividend, Some(1.0));
         held.add_to(

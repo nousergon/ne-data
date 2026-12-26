@@ -1,0 +1,476 @@
+//! What someone who holds a security needs: its whole past as it was traded, with splits and dividends beside it, what
+//! it is, and what its currency was worth. One file for each, so nobody has to read the others.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use arrow::{
+    array::{ArrayRef, Date32Array, Float64Array, RecordBatch, StringArray},
+    datatypes::{Field, Schema},
+};
+use bytes::Bytes;
+use jiff::{Timestamp, ToSpan, civil::Date};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+use crate::{
+    bar::{Bar, FileError, day_number, open, parquet},
+    http::at_once,
+    members,
+    past::{Adjustment, Past, Pasts, State},
+    sources::yahoo::{self, Details, Found},
+    store::Store,
+};
+
+const FILE: &str = "portfolio.json";
+const FOLDER: &str = "portfolio";
+const RATES: &str = "rates";
+const DOLLAR: &str = "USD";
+/// How long we take a name or a sector as known, in days.
+const KNOWN: i64 = 30;
+/// The run fails if a larger share of the symbols couldn't be had.
+const TOLERATED: f64 = 0.05;
+
+/// The symbols that somebody holds or watches.
+#[derive(Default)]
+pub struct Portfolio {
+    /// Traded in the USA, so the other jobs collect their prices.
+    pub home: BTreeSet<String>,
+    /// Traded elsewhere, on other days, as Yahoo writes them: `NESN.SW`.
+    pub abroad: BTreeSet<String>,
+}
+
+impl Portfolio {
+    pub fn read(store: &Store, file: Option<&String>) -> Result<Self, String> {
+        let symbols = file.map(|file| symbols(store, file)).transpose()?.unwrap_or_default();
+        let (abroad, home) = symbols.into_iter().partition(|symbol| symbol.contains('.'));
+        Ok(Self { home, abroad })
+    }
+}
+
+/// A file with one symbol per line.
+pub fn symbols(store: &Store, file: &str) -> Result<BTreeSet<String>, String> {
+    let list = store.read(file)?.ok_or_else(|| format!("{file} isn't there"))?;
+    let list = std::str::from_utf8(&list).map_err(|e| format!("can't read {file}: {e}"))?;
+    let symbols = list.lines().map(str::trim).filter(|line| !line.is_empty());
+    Ok(symbols.map(str::to_owned).collect())
+}
+
+/// What we know about one symbol besides its prices.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    /// `None` if we never had a price.
+    pub currency: Option<String>,
+    pub last: Option<Date>,
+    #[serde(flatten)]
+    pub details: Details,
+    /// When we asked for the details.
+    asked: Option<Date>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Overview {
+    run: String,
+    pub written_at: Timestamp,
+    pub symbols: BTreeMap<String, Entry>,
+    /// The last day of each exchange rate.
+    pub rates: BTreeMap<String, Option<Date>>,
+}
+
+pub fn overview(store: &Store) -> Result<Option<Overview>, String> {
+    let Some(file) = store.read(FILE)? else { return Ok(None) };
+    let overview = serde_json::from_slice(&file).map_err(|e| format!("can't read {FILE}: {e}"))?;
+    Ok(Some(overview))
+}
+
+/// Inside each file.
+#[derive(Serialize, Deserialize)]
+struct About {
+    run: String,
+    written_at: Timestamp,
+    currency: String,
+    first: Date,
+    last: Date,
+}
+
+/// One security on one day, as it was traded.
+struct Row {
+    bar: Bar,
+    /// So many shares one became that day.
+    split: Option<f64>,
+    /// A part of the company went its own way that day, and the price fell by so many times. The shares stayed.
+    spin_off: Option<f64>,
+}
+
+type Rows = BTreeMap<Date, Row>;
+
+/// The currency and the last day of what was saved, or why nothing was.
+type Answer = Result<(String, Date), String>;
+
+pub struct Job<'a> {
+    pub past: Pasts<'a>,
+    pub portfolio: &'a Portfolio,
+}
+
+impl Job<'_> {
+    pub fn collect(&self) -> Result<(), String> {
+        let store = self.past.store;
+        let mut overview = overview(store)?.unwrap_or_default();
+        let mut problems = Vec::new();
+        let mut failed = BTreeSet::new();
+        let mut note = |symbol: &str, problem: String| {
+            warn!(symbol, problem, "nothing new");
+            failed.insert(symbol.to_owned());
+        };
+
+        let mut lasts = BTreeMap::new();
+        match self.past.read(Some(&self.portfolio.home)) {
+            Ok(whole) => {
+                for past in whole.symbols {
+                    let done = match &past.problem {
+                        Some(problem) => Err(problem.clone()),
+                        None => self.save(FOLDER, &past.ticker, DOLLAR, &at_home(&past)),
+                    };
+                    match done {
+                        Ok(last) => _ = lasts.insert(past.ticker, (DOLLAR.to_owned(), last)),
+                        Err(problem) => note(&past.ticker, problem),
+                    }
+                }
+            }
+            Err(problem) => problems.push(problem),
+        }
+        for (symbol, result) in self.yahoo(&self.portfolio.abroad, FOLDER, |symbol| symbol.to_owned()) {
+            match result {
+                Ok(found) => _ = lasts.insert(symbol, found),
+                Err(problem) => note(&symbol, problem),
+            }
+        }
+
+        let wanted: BTreeSet<&String> = self.portfolio.home.iter().chain(&self.portfolio.abroad).collect();
+        overview.symbols.retain(|symbol, _| wanted.contains(symbol));
+        for symbol in &wanted {
+            let entry = overview.symbols.entry((*symbol).clone()).or_default();
+            if let Some((currency, last)) = lasts.remove(*symbol) {
+                (entry.currency, entry.last) = (Some(currency), Some(last));
+            }
+        }
+        let currencies = overview.symbols.values().filter_map(|entry| entry.currency.clone());
+        let currencies: BTreeSet<String> = currencies.filter(|currency| currency != DOLLAR).collect();
+        overview.rates.retain(|currency, _| currencies.contains(currency));
+        for (currency, result) in self.yahoo(&currencies, RATES, |currency| format!("{currency}{DOLLAR}=X")) {
+            let last = overview.rates.entry(currency.clone()).or_default();
+            match result {
+                Ok(found) => *last = Some(found.1),
+                Err(problem) => note(&currency, problem),
+            }
+        }
+        self.add_details(&mut overview)?;
+
+        overview.run = self.past.run.into();
+        overview.written_at = self.past.now;
+        let file = serde_json::to_vec(&overview).map_err(|e| e.to_string())?;
+        store.write(FILE, file.into())?;
+        info!(
+            symbols = wanted.len(),
+            rates = currencies.len(),
+            failed = failed.len(),
+            "portfolio"
+        );
+        if failed.len() as f64 > wanted.len() as f64 * TOLERATED {
+            problems.push(format!("{} of {} symbols couldn't be had", failed.len(), wanted.len()));
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// Asks Yahoo for the whole past of each, and saves it.
+    fn yahoo(
+        &self,
+        names: &BTreeSet<String>,
+        folder: &str,
+        symbol: impl Fn(&str) -> String + Sync,
+    ) -> Vec<(String, Answer)> {
+        let past = &self.past;
+        let one = |name: &String| {
+            let mut found =
+                yahoo::bars(past.ask, &symbol(name), past.history_start, past.today).map_err(|e| e.to_string())?;
+            if folder == RATES {
+                // On a Saturday Yahoo shows one for that day, and later takes it back.
+                found.bars.retain(|day, _| day.weekday().to_monday_one_offset() < 6);
+            }
+            let currency = found.currency.clone().ok_or("Yahoo doesn't know it")?;
+            let last = self.save(folder, name, &currency, &abroad(found))?;
+            Ok((currency, last))
+        };
+        let names: Vec<&String> = names.iter().collect();
+        at_once(&names, |name| ((*name).clone(), one(name)))
+    }
+
+    /// Returns the last day.
+    fn save(&self, folder: &str, name: &str, currency: &str, rows: &Rows) -> Result<Date, String> {
+        let days = rows.first_key_value().zip(rows.last_key_value());
+        let ((first, _), (last, _)) = days.ok_or("there are no prices")?;
+        let file = format!("{folder}/{name}.parquet");
+        if let Some(held) = self.past.store.read(&file)? {
+            let held = open(held).map_err(|e| format!("can't read {file}: {e}"))?.0;
+            let held: About = serde_json::from_str(&held).map_err(|e| format!("can't read {file}: {e}"))?;
+            if *first > held.first || *last < held.last {
+                return Err(format!(
+                    "it now goes from {first} to {last}, and we have {} to {}",
+                    held.first, held.last
+                ));
+            }
+        }
+        let about = About {
+            run: self.past.run.into(),
+            written_at: self.past.now,
+            currency: currency.into(),
+            first: *first,
+            last: *last,
+        };
+        let made = to_parquet(rows, &about).map_err(|e| format!("can't make {file}: {e}"))?;
+        self.past.store.write(&file, made)?;
+        Ok(*last)
+    }
+
+    /// An index's list says best what a member is. For the others we ask Yahoo, once a month.
+    fn add_details(&self, overview: &mut Overview) -> Result<(), String> {
+        let since = self.past.today.saturating_sub(KNOWN.days());
+        let old = overview
+            .symbols
+            .iter()
+            .filter(|(_, entry)| entry.asked.is_none_or(|asked| asked < since));
+        let old: Vec<String> = old.map(|(symbol, _)| symbol.clone()).collect();
+        for (symbol, answer) in at_once(&old, |symbol| (symbol.clone(), yahoo::details(self.past.ask, symbol))) {
+            match answer {
+                Ok(Some(details)) => {
+                    let entry = overview.symbols.entry(symbol).or_default();
+                    (entry.details, entry.asked) = (details, Some(self.past.today));
+                }
+                Ok(None) => warn!(symbol, "Yahoo has no details"),
+                Err(fault) => warn!(symbol, %fault, "no details"),
+            }
+        }
+        for member in members::newest(self.past.store)? {
+            if let Some(entry) = overview.symbols.get_mut(&member.symbol) {
+                entry.details.name.get_or_insert(member.name);
+                entry.details.sector = member.sector.or(entry.details.sector.take());
+                entry.details.industry = member.industry.or(entry.details.industry.take());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Takes the splits out again that a past has in it.
+fn at_home(past: &Past) -> Rows {
+    let applied = past.splits.iter().filter(|split| split.state == State::Applied);
+    let applied: BTreeMap<Date, &Adjustment> = applied.map(|split| (split.day, split)).collect();
+    as_traded(
+        &past.bars,
+        &applied
+            .into_iter()
+            .map(|(day, split)| (day, (1.0 / split.price, split.volume)))
+            .collect(),
+    )
+}
+
+/// Yahoo means to count everything in the shares of its last split. If its prices still show the step, it didn't.
+fn abroad(found: Found) -> Rows {
+    let mut splits = BTreeMap::new();
+    for (on, split) in found.splits {
+        let before = found.bars.range(..on).next_back();
+        let after = found.bars.range(on..).next();
+        let step = before.zip(after).is_some_and(|((_, before), (_, after))| {
+            split.visible() && split.seen_between(before.close, after.open.unwrap_or(after.close))
+        });
+        if step {
+            warn!(day = %on, "Yahoo's prices still have this split");
+        } else {
+            let (price, shares) = split.factors();
+            splits.insert(on, (1.0 / price, 1.0 / shares));
+        }
+    }
+    as_traded(&found.bars, &splits)
+}
+
+/// `splits` says how many times lower the price was after it, and how many shares one became.
+fn as_traded(bars: &BTreeMap<Date, Bar>, splits: &BTreeMap<Date, (f64, f64)>) -> Rows {
+    let mut rows = Rows::new();
+    let mut left = splits.clone();
+    let (mut price, mut shares) = (1.0, 1.0);
+    for (day, bar) in bars.iter().rev() {
+        while let Some(split) = left.last_entry().filter(|split| split.key() > day) {
+            let (lower, more) = split.remove();
+            price *= lower;
+            shares *= more;
+        }
+        let row = Row {
+            bar: bar.in_other_shares(price, shares),
+            split: None,
+            spin_off: None,
+        };
+        rows.insert(*day, row);
+    }
+    for (on, (lower, more)) in splits {
+        // Its own day, or the next one with a price.
+        if let Some((_, row)) = rows.range_mut(on..).next() {
+            let times = |held: Option<f64>, new: f64| Some(held.unwrap_or(1.0) * new);
+            if *more == 1.0 {
+                row.spin_off = times(row.spin_off, *lower);
+            } else {
+                row.split = times(row.split, *more);
+            }
+        }
+    }
+    rows
+}
+
+fn to_parquet(rows: &Rows, about: &About) -> Result<Bytes, FileError> {
+    let number =
+        |pick: fn(&Row) -> Option<f64>| -> ArrayRef { Arc::new(rows.values().map(pick).collect::<Float64Array>()) };
+    let columns: [(&str, bool, ArrayRef); 6] = [
+        (
+            "day",
+            false,
+            Arc::new(Date32Array::from_iter_values(rows.keys().map(|day| day_number(*day)))),
+        ),
+        ("close", false, number(|row| Some(row.bar.close))),
+        ("dividend", true, number(|row| row.bar.dividend)),
+        ("split", true, number(|row| row.split)),
+        ("spin_off", true, number(|row| row.spin_off)),
+        (
+            "source",
+            false,
+            Arc::new(StringArray::from_iter_values(
+                rows.values().map(|row| row.bar.source.name()),
+            )),
+        ),
+    ];
+    let field = |(name, empty, column): &(&str, bool, ArrayRef)| Field::new(*name, column.data_type().clone(), *empty);
+    let schema = Arc::new(Schema::new(columns.iter().map(field).collect::<Vec<_>>()));
+    let columns = columns.into_iter().map(|(_, _, column)| column).collect();
+    parquet(&RecordBatch::try_new(schema, columns)?, &serde_json::to_string(about)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::{array::AsArray, datatypes::Float64Type};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{bar::PriceFile, bar::Source, fake::*, http::Fault, members::Symbols, prices, splits::Splits};
+
+    fn run(store: &Store, portfolio: &Portfolio, answers: &Answers) -> Result<(), String> {
+        let ask = Fake(answers);
+        Splits::read(store)
+            .unwrap()
+            .update(&ask, "", store, WEDNESDAY, MONDAY)
+            .unwrap();
+        let symbols = Symbols {
+            listed: portfolio.home.clone(),
+            ..Symbols::default()
+        };
+        let past = Pasts {
+            ask: &ask,
+            store,
+            symbols: &symbols,
+            levels: BTreeSet::new(),
+            history_start: WEDNESDAY,
+            now: Timestamp::UNIX_EPOCH,
+            today: MONDAY,
+            run: "test",
+        };
+        Job { past, portfolio }.collect()
+    }
+
+    /// The closing prices, dividends and splits in a file.
+    fn rows(store: &Store, name: &str) -> Vec<[Option<f64>; 3]> {
+        let file = store.read(name).unwrap().unwrap();
+        let batch = open(file).unwrap().1.next().unwrap().unwrap();
+        let column = |name| batch.column_by_name(name).unwrap().as_primitive::<Float64Type>().iter();
+        column("close")
+            .zip(column("dividend"))
+            .zip(column("split"))
+            .map(|((close, dividend), split)| [close, dividend, split])
+            .collect()
+    }
+
+    fn split_in_two(day: Date) -> Value {
+        json!({"1": {"date": opening(day), "numerator": 2, "denominator": 1}})
+    }
+
+    #[test]
+    fn a_split_changes_what_was_paid_before_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        for (day, close, dividend) in [(THURSDAY, 100.0, Some(4.0)), (FRIDAY, 50.0, None), (MONDAY, 51.0, None)] {
+            let bar = Bar {
+                open: None,
+                high: None,
+                low: None,
+                close,
+                volume: None,
+                vwap: None,
+                dividend,
+                source: Source::Polygon,
+            };
+            let rows = [((day, "AAA".to_owned()), bar)].into();
+            let file = PriceFile {
+                rows,
+                about: crate::bar::About::default(),
+            };
+            store
+                .write(&prices::file_name(day), file.to_parquet().unwrap())
+                .unwrap();
+        }
+        let portfolio = Portfolio {
+            home: ["AAA".to_owned()].into(),
+            abroad: ["BBB.SW".to_owned()].into(),
+        };
+        let past = [(THURSDAY, 50.0), (FRIDAY, 50.0), (MONDAY, 51.0)];
+        let answers = |days: usize| {
+            move |url: &str| match url {
+                _ if url.contains("polygon") => Ok(json!({"results": [{"ticker": "AAA", "execution_date": FRIDAY,
+                    "split_from": 1, "split_to": 2}]})),
+                _ if url.contains("search") => Ok(json!({"quotes": [{"symbol": "BBB.SW", "sector": "Healthcare"}]})),
+                _ if url.contains("CHFUSD") => Ok(yahoo_answer(&[(MONDAY, 1.123_456_7)], json!({}))),
+                _ if url.contains("BBB.SW") => {
+                    let mut answer = yahoo_answer(&past[3 - days..], split_in_two(FRIDAY));
+                    answer["chart"]["result"][0]["meta"]["currency"] = json!("CHF");
+                    Ok(answer)
+                }
+                _ => Ok(yahoo_answer(&past, split_in_two(FRIDAY))),
+            }
+        };
+        // Yahoo doesn't say what a currency's prices are in here, so there is no rate yet.
+        assert!(run(&store, &portfolio, &answers(3)).is_err());
+        let traded = [
+            [Some(100.0), Some(4.0), None],
+            [Some(50.0), None, Some(2.0)],
+            [Some(51.0), None, None],
+        ];
+        assert_eq!(rows(&store, "portfolio/AAA.parquet"), traded);
+        let abroad = traded.map(|[close, _, split]| [close, None, split]);
+        assert_eq!(rows(&store, "portfolio/BBB.SW.parquet"), abroad);
+        let overview = overview(&store).unwrap().unwrap();
+        let entry = &overview.symbols["BBB.SW"];
+        assert_eq!(entry.details.sector.as_deref(), Some("Health Care"));
+        assert_eq!((entry.currency.as_deref(), entry.last), (Some("CHF"), Some(MONDAY)));
+
+        // Yahoo answers with a part of the past, and then with nothing.
+        assert!(run(&store, &portfolio, &answers(1)).is_err());
+        assert_eq!(rows(&store, "portfolio/BBB.SW.parquet"), abroad);
+        let down = |url: &str| match url {
+            _ if url.contains("polygon") => Ok(json!({})),
+            _ => Err(Fault::Failed("test", "is down".into())),
+        };
+        assert!(run(&store, &portfolio, &down).is_err());
+        assert_eq!(rows(&store, "portfolio/BBB.SW.parquet"), abroad);
+    }
+}

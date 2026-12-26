@@ -13,6 +13,8 @@ pub struct Config {
     pub store: String,
     /// The file in the store with one symbol per line, for those that are in no index.
     pub symbols: String,
+    /// The file in the store with one symbol per line, for those whose whole past a reader wants as it was traded.
+    pub portfolio: Option<String>,
     #[serde(default)]
     pub indexes: BTreeMap<String, Index>,
     #[serde(default)]
