@@ -616,4 +616,67 @@ mod tests {
         assert!(run(&store, &portfolio, &down).is_err());
         assert_eq!(rows(&store, "portfolio/BBB.SW.parquet"), abroad);
     }
+
+    #[test]
+    fn two_splits_before_their_prices_both_count() {
+        let bar = |close: f64, volume: f64| Bar {
+            open: None,
+            high: None,
+            low: None,
+            close,
+            volume: Some(volume),
+            vwap: None,
+            dividend: None,
+            source: Source::Yahoo,
+        };
+        // Both splits come after the WEDNESDAY price and are not yet reflected in it; FRIDAY lies between them.
+        let traded = Traded {
+            bars: [
+                (WEDNESDAY, bar(100.0, 100.0)),
+                (FRIDAY, bar(100.0, 100.0)),
+                (MONDAY, bar(100.0, 100.0)),
+            ]
+            .into(),
+            events: [
+                (THURSDAY, Event { price: 0.5, shares: 2.0, in_prices: false }),
+                (MONDAY, Event { price: 0.2, shares: 5.0, in_prices: false }),
+            ]
+            .into(),
+        };
+        let seen: Vec<(f64, Option<f64>)> = traded
+            .rows(Rows::new())
+            .values()
+            .map(|row| (row.bar.close, row.bar.volume))
+            .collect();
+        assert_eq!(seen, [(10.0, Some(1000.0)), (20.0, Some(500.0)), (100.0, Some(100.0))]);
+    }
+
+    #[test]
+    fn symbols_reads_trimmed_lines_and_names_a_missing_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        store
+            .write("list.txt", Bytes::from_static(b"  AAA  \n\nBBB\n  NESN.SW\n"))
+            .unwrap();
+        let list = symbols(&store, "list.txt").unwrap();
+        assert_eq!(list, ["AAA", "BBB", "NESN.SW"].map(str::to_owned).into());
+        let problem = symbols(&store, "missing.txt").unwrap_err();
+        assert!(problem.contains("missing.txt"), "{problem}");
+    }
+
+    #[test]
+    fn read_splits_abroad_from_home_and_is_empty_without_a_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let none = Portfolio::read(&store, None).unwrap();
+        assert!(none.home.is_empty());
+        assert!(none.abroad.is_empty());
+        store
+            .write("list.txt", Bytes::from_static(b"AAA\nNESN.SW\n"))
+            .unwrap();
+        let file = "list.txt".to_owned();
+        let portfolio = Portfolio::read(&store, Some(&file)).unwrap();
+        assert_eq!(portfolio.home, ["AAA".to_owned()].into());
+        assert_eq!(portfolio.abroad, ["NESN.SW".to_owned()].into());
+    }
 }
