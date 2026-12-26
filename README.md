@@ -17,7 +17,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 - **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when.
 - **Two runs at once are safe.** A file is saved only if nobody changed it since it was read.
 - **Index levels and rates**, such as the VIX: `levels.parquet`, each as one long series.
-- **One command, at any time.** `prices` completes the last five weekdays. In the evening it adds today from Yahoo. The next morning it replaces that with the settled prices from Polygon and FRED. A run that failed is repaired by the next one.
+- **One command, at any time.** `prices` completes the last five weekdays, and for 30 days every day that still lacks something. In the evening it adds today from Yahoo. The next morning it replaces that with the settled prices from Polygon and FRED, which always win. If neither has a price, there is no row, and the file names the symbol. A run that failed is repaired by the next one.
 - **One symbol can't stop the others.** A stock can join or leave the list at any time. What was collected stays.
 
 ## Use
@@ -31,6 +31,12 @@ Needs [rustup](https://rustup.rs) and `make`.
 They log one JSON line per step, and exit with 1 if a source is down or more than 5% of the symbols have no price or no history. If the list of an index can't be had, its last one stays in use.
 
 One folder is for one exchange calendar: a day without any price counts as a holiday for all symbols.
+
+`cargo run --release -- check` looks for what no single run can see, and exits with 1 if it finds something. It only reads:
+
+- `freshness`: the newest table is older than the last weekday.
+- `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.
+- `missing`: a symbol on your list has had no price for three days.
 
 Daily files, histories and levels:
 
@@ -53,6 +59,7 @@ The table:
 | `open_raw`, `high_raw`, `low_raw`, `close_raw` | In the shares of the last day, as if each dividend had been invested in the same stock |
 | `volume_raw` | In the shares of the last day |
 | `dividends` | Divide a price by it to put the dividends back |
+| `source` | `yahoo` is an evening price or from the past, `polygon` is settled |
 | `listed` | Whether the symbol is on your list today |
 
 Yahoo offers no official service, and an index's list belongs to its owner. Check each vendor's terms before you use or publish its data.

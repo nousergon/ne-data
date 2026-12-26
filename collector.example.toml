@@ -7,7 +7,7 @@ symbols = "symbols.txt"
 # How far back the history of a new symbol goes.
 history_start = "2016-01-01"
 
-# The variables that hold the keys. Leave a line out to do without that source.
+# The variables that hold the keys. Leave a line out to do without that source. Only `panel` needs Polygon.
 polygon_key_env = "POLYGON_API_KEY"
 fred_key_env = "FRED_API_KEY"
 

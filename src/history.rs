@@ -167,15 +167,15 @@ fn add_missed_splits<'a>(symbol: &str, splits: impl Iterator<Item = (&'a Date, &
         };
         let near = on.saturating_sub(NEAR.days())..=on.saturating_add(NEAR.days());
         let listed = found.splits.range(near).next().is_some();
-        // Yahoo writes some stock dividends as cash.
-        let as_cash = found.bars.get(on).and_then(|bar| bar.dividend).unwrap_or(0.0);
-        let as_cash = as_cash / before >= 1.0 - 1.0 / split.ratio();
         let missed = if split.visible() {
             split.seen_between(before, after)
         } else {
-            !listed && !as_cash
+            !listed
         };
         if missed {
+            if let Some(bar) = found.bars.get_mut(on) {
+                bar.dividend = split.only_cash(before, bar.dividend);
+            }
             info!(symbol, %on, from = split.from, to = split.to, "Yahoo missed this split");
             let (price, shares) = split.factors();
             for (_, bar) in found.bars.range_mut(..on) {

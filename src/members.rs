@@ -95,6 +95,14 @@ fn list(store: &Store, name: &str) -> Result<List, String> {
     serde_json::from_slice(&file).map_err(|e| format!("can't read {name}: {e}"))
 }
 
+/// The members of all indexes, by the last list that we have.
+pub fn newest(store: &Store) -> Result<Vec<Member>, String> {
+    match store.list(FOLDER)?.last() {
+        Some(newest) => Ok(list(store, newest)?.members),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Reads the list of each index, and saves today's. An index whose list can't be had keeps its members.
 pub fn collect(
     ask: &dyn Ask,
@@ -104,10 +112,7 @@ pub fn collect(
     today: Date,
     run: &str,
 ) -> Result<(), String> {
-    let before = match store.list(FOLDER)?.last() {
-        Some(newest) => list(store, newest)?.members,
-        None => Vec::new(),
-    };
+    let before = newest(store)?;
     let mut problems = Vec::new();
     let mut members = Vec::new();
     for (index, from) in indexes {
@@ -159,10 +164,7 @@ pub fn collect(
             "members"
         );
         let mut register = Securities::read(store)?;
-        for member in &file.members {
-            let stayed = old.contains(&member.symbol);
-            problems.extend(register.see(&member.symbol, &member.ids, stayed, today).err());
-        }
+        problems.extend(add_to_register(&mut register, &before, &file.members, today));
         register.write(store)?;
         // The time is part of the name, so a list is never written over and the newest is the last.
         let name = format!("{FOLDER}/{}.json", now.strftime("%Y-%m-%dT%H%M%SZ"));
@@ -173,6 +175,17 @@ pub fn collect(
     } else {
         Err(problems.join("; "))
     }
+}
+
+/// Returns the members that can't be told apart.
+fn add_to_register(register: &mut Securities, before: &[Member], members: &[Member], today: Date) -> Vec<String> {
+    let see = |member: &Member| {
+        // A new identifier alone, such as after a move to another state, doesn't make another company.
+        let same = |old: &Member| old.symbol == member.symbol && old.name == member.name;
+        let stayed = before.iter().any(same);
+        register.see(&member.symbol, &member.ids, stayed, today).err()
+    };
+    members.iter().filter_map(see).collect()
 }
 
 fn usable(new: Vec<Member>, held: usize) -> Result<Vec<Member>, String> {
@@ -213,6 +226,25 @@ mod tests {
             as_of: THURSDAY,
             ids: vec![id.into()],
         }
+    }
+
+    #[test]
+    fn a_company_that_takes_over_a_ticker_gets_the_others_past() {
+        let named = |symbol, name: &str, id| Member {
+            name: name.into(),
+            ..member(symbol, id)
+        };
+        let mut register = Securities::default();
+        let first = [named("OLD", "One Inc", "1"), named("SAME", "Two Inc", "2")];
+        let second = [
+            named("NEW", "One Inc", "1"),
+            named("OLD", "Three Inc", "3"),
+            named("SAME", "Two Inc", "4"),
+        ];
+        assert!(add_to_register(&mut register, &[], &first, FRIDAY).is_empty());
+        assert!(add_to_register(&mut register, &first, &second, MONDAY).is_empty());
+        let ids = ["NEW", "OLD", "SAME"].map(|ticker| register.id(ticker, MONDAY));
+        assert_eq!(ids, ["OLD", "OLD.2", "SAME"]);
     }
 
     #[test]

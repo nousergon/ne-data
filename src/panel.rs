@@ -44,7 +44,8 @@ pub struct Panel<'a> {
     pub symbols: &'a Symbols,
     /// Not in the panel: they are not something one can buy.
     pub levels: BTreeSet<&'a String>,
-    pub polygon_key: Option<String>,
+    /// Without a list of splits, a split would look like a loss.
+    pub polygon_key: String,
     pub history_start: Date,
     pub days: i64,
     pub now: Timestamp,
@@ -68,12 +69,12 @@ struct About<'a> {
 
 /// A table that passed the checks.
 #[derive(Deserialize, Serialize)]
-struct Published {
+pub struct Published {
     version: u32,
     /// Its last day.
     day: Date,
     run: String,
-    published_at: Timestamp,
+    pub published_at: Timestamp,
     prices: String,
     adjustments: String,
     /// The index members of that moment.
@@ -114,19 +115,34 @@ struct Row {
 /// By our id, as they were traded.
 type Collected = BTreeMap<String, BTreeMap<Date, Bar>>;
 
+/// The number of the newest record, and the record.
+pub fn newest(store: &Store) -> Result<Option<(u32, Published)>, String> {
+    let Some(name) = store.list(PUBLISHED)?.pop() else {
+        return Ok(None);
+    };
+    let number = name.strip_suffix(".json").and_then(|number| number.parse().ok());
+    let number = number.ok_or_else(|| format!("{PUBLISHED}/{name} has no number"))?;
+    let file = store
+        .read(&format!("{PUBLISHED}/{name}"))?
+        .ok_or_else(|| format!("{name} is gone"))?;
+    let record = serde_json::from_slice(&file).map_err(|e| format!("can't read {PUBLISHED}/{name}: {e}"))?;
+    Ok(Some((number, record)))
+}
+
 impl Panel<'_> {
     pub fn build(&self) -> Result<(), String> {
-        let held = self.newest()?;
-        let mut problem = None;
+        let held = newest(self.store)?;
         let mut splits = Splits::read(self.store)?;
-        if let Some(key) = &self.polygon_key {
-            // Without the newest splits the panel is still better than none, but the run fails.
-            problem = splits
-                .update(self.ask, key, self.store, self.history_start, self.today)
-                .err();
-        }
+        // They are asked for two weeks ahead, so after a failure the table is still good. But the run fails.
+        let problem = splits
+            .update(self.ask, &self.polygon_key, self.store, self.history_start, self.today)
+            .err();
         let (sessions, collected) = self.collected()?;
         let last = *sessions.last().ok_or("there are no daily prices yet")?;
+        if !splits.cover(last) {
+            let problem = problem.unwrap_or_default();
+            return Err(format!("there is no list of splits up to {last}: {problem}"));
+        }
         let histories = Histories {
             ask: self.ask,
             store: self.store,
@@ -243,21 +259,6 @@ impl Panel<'_> {
         })
     }
 
-    /// The number of the newest record, and the record.
-    fn newest(&self) -> Result<Option<(u32, Published)>, String> {
-        let Some(name) = self.store.list(PUBLISHED)?.pop() else {
-            return Ok(None);
-        };
-        let number = name.strip_suffix(".json").and_then(|number| number.parse().ok());
-        let number = number.ok_or_else(|| format!("{PUBLISHED}/{name} has no number"))?;
-        let file = self
-            .store
-            .read(&format!("{PUBLISHED}/{name}"))?
-            .ok_or_else(|| format!("{name} is gone"))?;
-        let record = serde_json::from_slice(&file).map_err(|e| format!("can't read {PUBLISHED}/{name}: {e}"))?;
-        Ok(Some((number, record)))
-    }
-
     fn publish(&self, new: &mut Published, held: Option<(u32, Published)>, about: &About) -> Result<(), String> {
         let too_many = |count: usize| count as f64 > self.symbols.listed.len() as f64 * (1.0 - ENOUGH);
         let mut problems = Vec::new();
@@ -319,10 +320,13 @@ fn in_last_shares(
         let before = series.range(..on).next_back().and_then(traded);
         let after = series.range(on..).next().and_then(traded);
         // Without a price as traded on both sides, the older one is already in later shares.
-        let seen = match (before, after) {
+        let seen = match (&before, after) {
             (Some(before), Some(after)) => split.seen_between(before.close, after.open.unwrap_or(after.close)),
             _ => true,
         };
+        if let (true, Some(before), Some((bar, _))) = (seen, before, same.get_mut(&on)) {
+            bar.dividend = split.only_cash(before.close, bar.dividend);
+        }
         let state = if seen { State::Applied } else { State::Unseen };
         adjustments.push(adjustment(symbol, on, split, state));
         let (price, shares) = split.factors();
@@ -393,6 +397,7 @@ fn prices_file(rows: &[Row], about: &About) -> Result<Bytes, FileError> {
         ("close_raw", false, number(|bar| Some(bar.close))),
         ("volume_raw", true, number(|bar| bar.volume)),
         ("dividends", false, numbers(rows.iter().map(|row| row.dividends))),
+        ("source", false, texts(rows.iter().map(|row| row.bar.source.name()))),
         (
             "listed",
             false,
@@ -508,7 +513,7 @@ mod tests {
                     ..Symbols::default()
                 },
                 levels: BTreeSet::new(),
-                polygon_key: Some(String::new()),
+                polygon_key: String::new(),
                 history_start: WEDNESDAY,
                 days: 600,
                 now: Timestamp::UNIX_EPOCH,
@@ -673,10 +678,37 @@ mod tests {
             }
             let mut answer = yahoo_answer(&[(THURSDAY, 20.0), (FRIDAY, 19.0), (MONDAY, 19.0)], json!({}));
             answer["chart"]["result"][0]["events"]["dividends"] =
-                json!({"1": {"date": opening(FRIDAY), "amount": 1.0}});
+                json!({"1": {"date": opening(FRIDAY), "amount": 1.952_381}});
             Ok(answer)
         };
-        assert_eq!(desk.build(&["AAA"], "AAA", &answers).0[0], (19.0, 600.0));
+        // One dollar was cash, and one share in twenty the rest.
+        let (price, volume) = desk.build(&["AAA"], "AAA", &answers).0[0];
+        assert!(
+            (price - 20.0 / 1.05 * (1.0 - 1.0 / (20.0 / 1.05))).abs() < 1e-4,
+            "{price}"
+        );
+        assert_eq!(volume, 630.0);
+    }
+
+    #[test]
+    fn an_evening_price_with_a_stock_dividend_as_cash_counts_it_twice() {
+        let bar = |close, dividend| Bar {
+            open: None,
+            high: None,
+            low: None,
+            close,
+            volume: Some(600.0),
+            vwap: None,
+            dividend,
+            source: Source::Yahoo,
+        };
+        let series = Series::from([
+            (THURSDAY, (bar(21.0, None), THURSDAY)),
+            (FRIDAY, (bar(20.0, Some(1.0)), FRIDAY)),
+        ]);
+        let splits = BTreeMap::from([(FRIDAY, Split { from: 1.0, to: 1.05 })]);
+        let same = in_last_shares("AAA", &series, &splits, FRIDAY, &mut Vec::new());
+        assert_eq!((same[&THURSDAY].close, same[&FRIDAY].dividend), (20.0, None));
     }
 
     #[test]
@@ -749,6 +781,21 @@ mod tests {
         };
         let prices = desk.build(&["AAA"], "AAA", &answers).0;
         assert_eq!(prices.iter().map(|row| row.0).collect::<Vec<_>>(), [3.5, 4.0, 4.5]);
+    }
+
+    #[test]
+    fn a_split_that_nobody_told_us_about_looks_like_a_loss() {
+        let desk = Desk::new(&[(FRIDAY, &[("AAA", 9.0)])]);
+        let answers = |url: &str| {
+            if url.contains("splits") {
+                Err(crate::http::Fault::Failed("polygon", "can't be reached".into()))
+            } else {
+                Ok(yahoo_answer(&[(FRIDAY, 9.0)], json!({})))
+            }
+        };
+        let problem = desk.run(&["AAA"], &answers).unwrap_err();
+        assert!(problem.contains("no list of splits up to 2026-03-06"), "{problem}");
+        assert!(desk.store.list(PUBLISHED).unwrap().is_empty());
     }
 
     #[test]

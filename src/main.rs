@@ -7,6 +7,7 @@ use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
 mod bar;
+mod checks;
 mod config;
 #[cfg(test)]
 mod fake;
@@ -50,6 +51,8 @@ enum Job {
         #[arg(long, default_value_t = 600)]
         days: i64,
     },
+    /// Look for what no single run can see, such as a job that stopped. It only reads.
+    Check,
 }
 
 fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
@@ -61,7 +64,6 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         .map(str::trim)
         .filter(|line| !line.is_empty());
     let others: BTreeSet<String> = list.map(str::to_owned).collect();
-    let polygon_key = config::key(config.polygon_key_env.as_ref())?;
     let now = Timestamp::now().in_tz("America/New_York")?;
     let symbols = members::Symbols::read(&store, others, now.date())?;
     info!(symbols = symbols.listed.len(), "start");
@@ -74,7 +76,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
                 store: &store,
                 symbols: &symbols,
                 levels: &config.levels,
-                polygon_key,
+                polygon_key: config::key(config.polygon_key_env.as_ref())?,
                 fred_key: config::key(config.fred_key_env.as_ref())?,
                 now: now.clone(),
                 run: id,
@@ -95,12 +97,13 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             levels.build()
         }
         Job::Panel { days } => {
+            let key = config::key(config.polygon_key_env.as_ref())?;
             let panel = panel::Panel {
                 ask: &ask,
                 store: &store,
                 symbols: &symbols,
                 levels: config.levels.keys().collect(),
-                polygon_key,
+                polygon_key: key.ok_or("the table needs Polygon's list of splits, so set polygon_key_env")?,
                 history_start: config.history_start,
                 days,
                 now: now.timestamp(),
@@ -109,6 +112,12 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             };
             panel.build()
         }
+        Job::Check => checks::run(&checks::Stored {
+            store: &store,
+            config: &config,
+            symbols: &symbols,
+            today: now.date(),
+        }),
     };
     let kept = ask.save(&store, now.date(), id);
     done?;

@@ -1,7 +1,7 @@
 //! The job that keeps the last days of prices complete. It can run at any time and as often as you like: the evening
 //! run adds today from Yahoo, the morning run settles the days before, and either repairs what an earlier one missed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use tracing::{info, warn};
@@ -21,6 +21,8 @@ const EVENING: jiff::civil::Time = jiff::civil::time(18, 15, 0, 0);
 /// Less than this share of the symbols fails the run. A few are always late, such as mutual funds.
 const ENOUGH: f64 = 0.95;
 const FOLDER: &str = "prices";
+/// For so many days, a day that isn't complete is asked for again.
+const PATIENCE: i64 = 30;
 
 pub struct Prices<'a> {
     pub ask: &'a dyn Ask,
@@ -61,7 +63,7 @@ struct Draft {
     day: Date,
     held: Option<PriceFile>,
     bars: Bars,
-    disputed: Vec<String>,
+    disputed: BTreeSet<String>,
     /// A source has a price for it, even one that we can't use.
     open: bool,
 }
@@ -72,7 +74,12 @@ impl Prices<'_> {
     pub fn collect(&self, days: usize) -> Result<(), String> {
         let mut problems = Vec::new();
         let mut drafts = Vec::new();
-        for day in self.days(days) {
+        let recent = self.days(days);
+        let older = match recent.last() {
+            Some(first) => self.unfinished(*first)?,
+            None => Vec::new(),
+        };
+        for day in recent.into_iter().chain(older) {
             match self.settle(day, &mut problems) {
                 Ok(draft) => drafts.push(draft),
                 Err(problem) => problems.push(format!("{day}: {problem}")),
@@ -109,24 +116,57 @@ impl Prices<'_> {
             .collect()
     }
 
+    /// The weekdays before `end`, newest first, that Polygon or Yahoo may still complete. A symbol that never has a
+    /// settled price, such as a fund that only Yahoo knows, is no reason to ask again.
+    fn unfinished(&self, end: Date) -> Result<Vec<Date>, String> {
+        let since = self.now.date().saturating_sub(PATIENCE.days());
+        let mut files = BTreeMap::new();
+        for day in end.series(-1.day()).skip(1).take_while(|day| *day >= since) {
+            if let Some(file) = self.held(day)? {
+                files.insert(day, file);
+            }
+        }
+        let settled = |file: &PriceFile, symbol: &String, day: Date| {
+            let bar = file.rows.get(&(day, symbol.clone()));
+            bar.is_some_and(|bar| bar.source.settled())
+        };
+        let known: BTreeSet<&String> = self
+            .wanted()
+            .filter(|symbol| files.iter().any(|(day, file)| settled(file, symbol, *day)))
+            .collect();
+        let Some(first) = files.keys().next().copied() else {
+            return Ok(Vec::new());
+        };
+        let unfinished = |day: &Date| match files.get(day) {
+            Some(file) => known.iter().any(|symbol| !settled(file, symbol, *day)),
+            // A holiday, or a day that every run missed.
+            None => day.weekday().to_monday_one_offset() < 6,
+        };
+        let days = end.series(-1.day()).skip(1).take_while(|day| *day >= first);
+        Ok(days.filter(unfinished).collect())
+    }
+
+    fn held(&self, day: Date) -> Result<Option<PriceFile>, String> {
+        let name = file_name(day);
+        let file = self.store.read(&name)?;
+        file.map(|file| PriceFile::from_parquet(file).map_err(|e| format!("can't read {name}: {e}")))
+            .transpose()
+    }
+
     fn wanted(&self) -> impl Iterator<Item = &String> {
         self.symbols.listed.iter().chain(self.levels.keys())
     }
 
     /// What we hold of that day, and what Polygon says once the day has ended.
     fn settle(&self, day: Date, problems: &mut Vec<String>) -> Result<Draft, String> {
-        let name = file_name(day);
-        let held = match self.store.read(&name)? {
-            Some(file) => Some(PriceFile::from_parquet(file).map_err(|e| format!("can't read {name}: {e}"))?),
-            None => None,
-        };
+        let held = self.held(day)?;
         let rows = held.iter().flat_map(|file| &file.rows);
         let bars = rows.map(|((_, symbol), bar)| (symbol.clone(), bar.clone())).collect();
         let mut draft = Draft {
             day,
             bars,
             open: held.is_some(),
-            disputed: Vec::new(),
+            disputed: held.iter().flat_map(|file| file.about.disputed.clone()).collect(),
             held,
         };
         if let Some(key) = self.polygon_key.as_ref().filter(|_| day < self.now.date()) {
@@ -239,6 +279,7 @@ impl Prices<'_> {
             info!(%day, "no source has a price, so the exchange was closed");
             return Ok(());
         }
+        let disputed: Vec<String> = disputed.into_iter().collect();
         let missing: Vec<String> = self
             .wanted()
             .filter(|symbol| !bars.contains_key(*symbol))
@@ -395,6 +436,41 @@ mod tests {
             .collect();
         assert_eq!(held, [("AAA", 5.0, Source::Yahoo), ("BRK-B", 7.0, Source::Polygon)]);
         assert_eq!(desk.day(THURSDAY), None);
+    }
+
+    #[test]
+    fn a_price_that_comes_after_a_week_is_never_seen() {
+        let desk = Desk::new();
+        let later = |days: i64| FRIDAY.saturating_add(days.days()).at(6, 0, 0, 0);
+        let answers = |late: bool| {
+            move |url: &str| {
+                if url.contains("dividends") {
+                    return Ok(json!({}));
+                }
+                if !url.contains("polygon") {
+                    return Ok(yahoo_answer(&[(FRIDAY, 5.0)], json!({})));
+                }
+                let all: &[(&str, f64)] = &[("AAA", 5.5), ("BBB", 1.0)];
+                Ok(polygon_answer(if url.contains(&format!("/{FRIDAY}")) && !late {
+                    &all[1..]
+                } else {
+                    all
+                }))
+            }
+        };
+        for days in [1, 5, 10] {
+            desk.run(&["AAA", "BBB"], later(days), true, &answers(false)).unwrap();
+        }
+        let price = |desk: &Desk| desk.day(FRIDAY).unwrap().rows[&(FRIDAY, "AAA".to_owned())].close;
+        assert_eq!(price(&desk), 5.0);
+        desk.run(&["AAA", "BBB"], later(12), true, &answers(true)).unwrap();
+        assert_eq!(price(&desk), 5.5);
+        // Now that the day is complete, nobody asks for it again.
+        let answers = move |url: &str| {
+            assert!(!url.contains(&format!("stocks/{FRIDAY}")));
+            answers(true)(url)
+        };
+        desk.run(&["AAA", "BBB"], later(13), true, &answers).unwrap();
     }
 
     #[test]

@@ -88,7 +88,7 @@ pub struct About {
     pub written_at: Timestamp,
     /// Wanted, but no source had it.
     pub missing: Vec<String>,
-    /// A source named a price too far from the one we hold, so ours was kept.
+    /// Two sources, or two answers of one, were more than 5% apart. The first settled price is in here.
     pub disputed: Vec<String>,
     /// The day whose shares all prices are counted in. Without it, each is as it was traded on its own day.
     #[serde(default, skip_serializing_if = "Option::is_none")]

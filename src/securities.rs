@@ -57,8 +57,8 @@ impl Securities {
         store.write(FILE, serde_json::to_vec(&self.0).map_err(|e| e.to_string())?.into())
     }
 
-    /// Finds the security that a list names today, or adds it. `stayed` says that its ticker was on the list before,
-    /// and then it is the same security even if a registrar gave it a new identifier.
+    /// Finds the security that a list names today, or adds it. `stayed` says that the same ticker and
+    /// company were on the list before, and then it is the same security even if a registrar gave it a new identifier.
     pub fn see(&mut self, ticker: &str, identifiers: &[String], stayed: bool, today: Date) -> Result<(), String> {
         let known = |security: &Security| identifiers.iter().any(|id| security.identifiers.contains_key(id));
         let mut found: Vec<usize> = (0..self.0.len()).filter(|at| known(&self.0[*at])).collect();

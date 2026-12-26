@@ -1,7 +1,7 @@
 //! Where the files are: a folder or an S3 bucket. A file is replaced whole or not at all, and only
 //! by a run that has read what it replaces. So two runs at once can't erase each other's work.
 
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{collections::BTreeMap, fs::File, path::PathBuf, sync::Mutex};
 
 use bytes::Bytes;
 use object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
@@ -9,6 +9,8 @@ use tokio::runtime::{Builder, Runtime};
 use url::Url;
 
 pub struct Store {
+    /// Only if it is a folder on this machine.
+    folder: Option<PathBuf>,
     files: Box<dyn ObjectStore>,
     root: Path,
     runtime: Runtime,
@@ -29,6 +31,7 @@ impl Store {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
+            folder: url.to_file_path().ok(),
             files,
             root,
             runtime,
@@ -90,6 +93,10 @@ impl Store {
             .ok()
             .and_then(|versions| versions.get(name).cloned());
         let path = self.path(name);
+        // A folder can't compare and write in one step, so runs on this machine take turns.
+        let folder = self.folder.as_ref().filter(|folder| folder.exists());
+        let turn = folder.map(|folder| File::open(folder).and_then(|folder| folder.lock().map(|()| folder)));
+        let _turn = turn.transpose().map_err(|e| format!("can't lock the store: {e}"))?;
         let write = async {
             let Some(read) = read else {
                 return self.files.put_opts(&path, file.into(), PutMode::Create.into()).await;
@@ -99,7 +106,6 @@ impl Store {
                 .put_opts(&path, file.clone().into(), PutMode::Update(read.clone()).into())
                 .await
             {
-                // A folder can't do both in one step, but it has one user.
                 Err(Error::NotImplemented { .. }) if self.files.head(&path).await?.e_tag == read.e_tag => {
                     self.files.put(&path, file.into()).await
                 }

@@ -14,6 +14,7 @@ One row per module. A new module adds its row.
 | `src/splits.rs` | The list of splits, and whether one really happened |
 | `src/levels.rs` | The long series of index levels and rates |
 | `src/panel.rs` | The table that readers use: splits and dividends taken out, what looks wrong in it, and whether it is good enough to publish |
+| `src/checks/` | What no single run can see, such as a job that stopped. One file per check |
 | `src/bar.rs` | One symbol's day, and the file that holds many of them |
 | `src/sources/` | One file per vendor: its address, and its answer as what we keep |
 | `src/raw.rs` | Keeping every vendor's answer as it came |
