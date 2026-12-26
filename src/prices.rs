@@ -116,8 +116,8 @@ impl Prices<'_> {
             .collect()
     }
 
-    /// The weekdays before `end`, newest first, that Polygon or Yahoo may still complete. A symbol that never has a
-    /// settled price, such as a fund that only Yahoo knows, is no reason to ask again.
+    /// The weekdays before `end`, newest first, that Polygon or Yahoo may still complete: those on which a symbol lacks
+    /// what it has on another day, a price or a settled one. A fund that only Yahoo knows is no reason to ask again.
     fn unfinished(&self, end: Date) -> Result<Vec<Date>, String> {
         let since = self.now.date().saturating_sub(PATIENCE.days());
         let mut files = BTreeMap::new();
@@ -126,21 +126,21 @@ impl Prices<'_> {
                 files.insert(day, file);
             }
         }
-        let settled = |file: &PriceFile, symbol: &String, day: Date| {
-            let bar = file.rows.get(&(day, symbol.clone()));
-            bar.is_some_and(|bar| bar.source.settled())
+        // 0 is no price, 1 one from Yahoo, 2 a settled one.
+        let state = |day: Date, symbol: &String| {
+            let bar = files.get(&day).and_then(|file| file.rows.get(&(day, symbol.clone())));
+            bar.map_or(0, |bar| 1 + u8::from(bar.source.settled()))
         };
-        let known: BTreeSet<&String> = self
+        let best: Vec<(&String, u8)> = self
             .wanted()
-            .filter(|symbol| files.iter().any(|(day, file)| settled(file, symbol, *day)))
+            .map(|symbol| (symbol, files.keys().map(|day| state(*day, symbol)).max().unwrap_or(0)))
             .collect();
         let Some(first) = files.keys().next().copied() else {
             return Ok(Vec::new());
         };
-        let unfinished = |day: &Date| match files.get(day) {
-            Some(file) => known.iter().any(|symbol| !settled(file, symbol, *day)),
-            // A holiday, or a day that every run missed.
-            None => day.weekday().to_monday_one_offset() < 6,
+        // A weekday without a file is a holiday, or a day that every run missed.
+        let unfinished = |day: &Date| {
+            day.weekday().to_monday_one_offset() < 6 && best.iter().any(|(symbol, best)| state(*day, symbol) < *best)
         };
         let days = end.series(-1.day()).skip(1).take_while(|day| *day >= first);
         Ok(days.filter(unfinished).collect())
@@ -199,6 +199,8 @@ impl Prices<'_> {
                 Ok(mut found) => {
                     for draft in &mut *drafts {
                         let new = found.remove(&draft.day).map(|bar| (name.clone(), bar));
+                        // Some rates also come out on the holidays of the exchange, so they count only without stocks.
+                        draft.open |= new.is_some() && self.symbols.listed.is_empty();
                         draft.disputed.extend(merge(&mut draft.bars, new.into_iter().collect()));
                     }
                 }
@@ -471,6 +473,29 @@ mod tests {
             answers(true)(url)
         };
         desk.run(&["AAA", "BBB"], later(13), true, &answers).unwrap();
+    }
+
+    #[test]
+    fn a_stock_that_yahoo_lacked_for_a_week_stays_without_a_price() {
+        let desk = Desk::new();
+        let names: Vec<String> = (0..40).map(|n| format!("S{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).chain(["LATE"]).collect();
+        let answers = |late: bool| {
+            move |url: &str| {
+                let monday = FRIDAY.saturating_add(3.days());
+                let next = FRIDAY.saturating_add(10.days());
+                let days = [(FRIDAY, 5.0), (monday, 5.0), (next, 5.0)];
+                let lacks = url.contains("/LATE") && !late;
+                Ok(yahoo_answer(&days[usize::from(lacks)..], json!({})))
+            }
+        };
+        let evening = |days: i64| FRIDAY.saturating_add(days.days()).at(19, 0, 0, 0);
+        for days in [0, 3] {
+            desk.run(&names, evening(days), false, &answers(false)).unwrap();
+        }
+        assert_eq!(desk.day(FRIDAY).unwrap().about.missing, ["LATE"]);
+        desk.run(&names, evening(10), false, &answers(true)).unwrap();
+        assert!(desk.day(FRIDAY).unwrap().about.missing.is_empty());
     }
 
     #[test]

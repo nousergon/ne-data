@@ -109,7 +109,6 @@ pub fn collect(
     store: &Store,
     indexes: &BTreeMap<String, Index>,
     now: Timestamp,
-    today: Date,
     run: &str,
 ) -> Result<(), String> {
     let before = newest(store)?;
@@ -164,7 +163,7 @@ pub fn collect(
             "members"
         );
         let mut register = Securities::read(store)?;
-        problems.extend(add_to_register(&mut register, &before, &file.members, today));
+        problems.extend(add_to_register(&mut register, &before, &file.members));
         register.write(store)?;
         // The time is part of the name, so a list is never written over and the newest is the last.
         let name = format!("{FOLDER}/{}.json", now.strftime("%Y-%m-%dT%H%M%SZ"));
@@ -178,12 +177,13 @@ pub fn collect(
 }
 
 /// Returns the members that can't be told apart.
-fn add_to_register(register: &mut Securities, before: &[Member], members: &[Member], today: Date) -> Vec<String> {
+fn add_to_register(register: &mut Securities, before: &[Member], members: &[Member]) -> Vec<String> {
     let see = |member: &Member| {
         // A new identifier alone, such as after a move to another state, doesn't make another company.
         let same = |old: &Member| old.symbol == member.symbol && old.name == member.name;
         let stayed = before.iter().any(same);
-        register.see(&member.symbol, &member.ids, stayed, today).err()
+        // The list can be a day old, and its tickers are those of its own day.
+        register.see(&member.symbol, &member.ids, stayed, member.as_of).err()
     };
     members.iter().filter_map(see).collect()
 }
@@ -240,11 +240,16 @@ mod tests {
             named("NEW", "One Inc", "1"),
             named("OLD", "Three Inc", "3"),
             named("SAME", "Two Inc", "4"),
-        ];
-        assert!(add_to_register(&mut register, &[], &first, FRIDAY).is_empty());
-        assert!(add_to_register(&mut register, &first, &second, MONDAY).is_empty());
-        let ids = ["NEW", "OLD", "SAME"].map(|ticker| register.id(ticker, MONDAY));
-        assert_eq!(ids, ["OLD", "OLD.2", "SAME"]);
+        ]
+        .map(|member| Member {
+            as_of: FRIDAY,
+            ..member
+        });
+        assert!(add_to_register(&mut register, &[], &first).is_empty());
+        assert!(add_to_register(&mut register, &first, &second).is_empty());
+        let ids = |day| ["NEW", "OLD", "SAME"].map(|ticker| register.id(ticker, day));
+        assert_eq!(ids(FRIDAY), ["OLD", "OLD.2", "SAME"]);
+        assert_eq!(register.id("OLD", THURSDAY), "OLD");
     }
 
     #[test]
@@ -281,7 +286,7 @@ mod tests {
                 sectors: None,
             },
         )]);
-        collect(&Fake(&down), &store, &indexes, Timestamp::UNIX_EPOCH, MONDAY, "test").unwrap_err();
+        collect(&Fake(&down), &store, &indexes, Timestamp::UNIX_EPOCH, "test").unwrap_err();
 
         let symbols = Symbols::read(&store, ["ETF".to_owned()].into(), MONDAY).unwrap();
         assert_eq!(symbols.listed, ["AAA".to_owned(), "ETF".to_owned()].into());

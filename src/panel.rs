@@ -72,7 +72,7 @@ struct About<'a> {
 pub struct Published {
     version: u32,
     /// Its last day.
-    day: Date,
+    pub day: Date,
     run: String,
     pub published_at: Timestamp,
     prices: String,
@@ -320,12 +320,19 @@ fn in_last_shares(
         let before = series.range(..on).next_back().and_then(traded);
         let after = series.range(on..).next().and_then(traded);
         // Without a price as traded on both sides, the older one is already in later shares.
-        let seen = match (&before, after) {
+        let seen = match (before, after) {
             (Some(before), Some(after)) => split.seen_between(before.close, after.open.unwrap_or(after.close)),
             _ => true,
         };
-        if let (true, Some(before), Some((bar, _))) = (seen, before, same.get_mut(&on)) {
-            bar.dividend = split.only_cash(before.close, bar.dividend);
+        // The price of the day before, in the shares of that day also when it is already in later ones.
+        let close = same.range(..on).next_back().map(|(_, (bar, shares_of))| {
+            let later = *shares_of >= on;
+            bar.close * if later { split.ratio() } else { 1.0 }
+        });
+        let paid = same.get_mut(&on).filter(|(_, shares_of)| *shares_of == on);
+        // A history has this done already.
+        if let (true, Some(close), Some((bar, _))) = (seen, close, paid) {
+            bar.dividend = split.only_cash(close, bar.dividend);
         }
         let state = if seen { State::Applied } else { State::Unseen };
         adjustments.push(adjustment(symbol, on, split, state));
@@ -707,6 +714,13 @@ mod tests {
             (FRIDAY, (bar(20.0, Some(1.0)), FRIDAY)),
         ]);
         let splits = BTreeMap::from([(FRIDAY, Split { from: 1.0, to: 1.05 })]);
+        let same = in_last_shares("AAA", &series, &splits, FRIDAY, &mut Vec::new());
+        assert_eq!((same[&THURSDAY].close, same[&FRIDAY].dividend), (20.0, None));
+        // The same when the day before comes from a history that is already in the new shares.
+        let series = Series::from([
+            (THURSDAY, (bar(20.0, None), FRIDAY)),
+            (FRIDAY, (bar(20.0, Some(1.0)), FRIDAY)),
+        ]);
         let same = in_last_shares("AAA", &series, &splits, FRIDAY, &mut Vec::new());
         assert_eq!((same[&THURSDAY].close, same[&FRIDAY].dividend), (20.0, None));
     }

@@ -34,7 +34,7 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 
 `cargo run --release -- check` looks for what no single run can see, and exits with 1 if it finds something. It only reads:
 
-- `freshness`: the newest table is older than the last weekday.
+- `freshness`: the newest table is older than the last weekday, or its last day is older than the last two.
 - `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.
 - `missing`: a symbol on your list has had no price for three days.
 
