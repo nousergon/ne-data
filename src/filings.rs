@@ -267,7 +267,7 @@ impl Filings<'_> {
         older.extend(waiting.clone());
         let receipts = sec.receipts(company, &older).map_err(|fault| fault.to_string())?;
         let known: BTreeSet<String> = known.into_iter().map(str::to_owned).collect();
-        let (more, failed) = self.left_out(sec, company, &receipts, &known, &found);
+        let (more, empty, failed) = self.left_out(sec, company, &receipts, &known, &found);
         found.extend(more);
         let now = (self.clock)();
         let new = facts.add(found, &receipts, now);
@@ -287,7 +287,7 @@ impl Filings<'_> {
         let have = facts.accessions();
         let arrived = |(accession, listed): (&String, &Date)| {
             let done = match receipts.get(accession) {
-                Some(receipt) => have.contains(accession.as_str()) || !receipt.has_facts,
+                Some(receipt) => have.contains(accession.as_str()) || !receipt.has_facts || empty.contains(accession),
                 None => *listed < self.today.saturating_sub(TAKEN_BACK.days()),
             };
             done.then(|| accession.clone())
@@ -302,8 +302,8 @@ impl Filings<'_> {
         })
     }
 
-    /// The numbers of the reports that the SEC's collection lacks, and the reports whose numbers couldn't be had. It can
-    /// lack the newest ones for months.
+    /// The numbers of the reports that the SEC's collection lacks, the reports that have none after all, and those whose
+    /// numbers couldn't be had. The collection can lack the newest ones for months.
     fn left_out(
         &self,
         sec: &Sec,
@@ -311,14 +311,16 @@ impl Filings<'_> {
         receipts: &BTreeMap<String, Receipt>,
         known: &BTreeSet<String>,
         found: &[Fact],
-    ) -> (Vec<Fact>, BTreeMap<String, Receipt>) {
+    ) -> (Vec<Fact>, BTreeSet<String>, BTreeMap<String, Receipt>) {
         let there: BTreeSet<&str> = found.iter().map(|fact| fact.accession.as_str()).collect();
         let mut facts = Vec::new();
+        let mut empty = BTreeSet::new();
         let mut failed = BTreeMap::new();
         for (accession, receipt) in receipts {
             let lacks = !there.contains(accession.as_str()) && !known.contains(accession);
             if lacks && receipt.has_facts && receipt.file.is_some() && is_report(&receipt.form) {
                 match sec.filing(company, accession, receipt) {
+                    Ok(more) if more.is_empty() => _ = empty.insert(accession.clone()),
                     Ok(more) => facts.extend(more),
                     Err(fault) => {
                         warn!(company, accession, %fault, "a report without numbers");
@@ -327,7 +329,7 @@ impl Filings<'_> {
                 }
             }
         }
-        (facts, failed)
+        (facts, empty, failed)
     }
 }
 
@@ -390,6 +392,9 @@ mod tests {
                 _ if url.ends_with("tickers.json") => json!({"0": {"cik_str": 7, "ticker": "AAA"},
                     "1": {"cik_str": 8, "ticker": "OWN"}}),
                 _ if url.ends_with("tickers_mf.json") => json!({"data": [[9, "S1", "C1", "FUND"]]}),
+                _ if url.contains("/data/") && url.ends_with("index.json") => {
+                    json!({"directory": {"item": [{"name": "report.xsd"}]}})
+                }
                 _ if url.ends_with("index.json") => {
                     let days = self
                         .filed
@@ -515,6 +520,20 @@ mod tests {
         assert_eq!(progress(&desk.store).unwrap().unread, [FRIDAY].into());
         desk.run(FRIDAY.saturating_add(60.days())).unwrap();
         assert_eq!(desk.seen().len(), 2);
+    }
+
+    #[test]
+    fn a_report_that_never_had_numbers_is_waited_for_for_ever() {
+        for (file, waiting) in [("report.xsd", 1), ("photo.jpg", 0)] {
+            let mut desk = Desk::new();
+            desk.filed = vec![("a", THURSDAY, false)];
+            let answers = |url: &str| match url {
+                _ if url.ends_with("/a/index.json") => Ok(json!({"directory": {"item": [{"name": file}]}})),
+                _ => desk.answer(url),
+            };
+            desk.run_against(&Fake(&answers), FRIDAY).unwrap();
+            assert_eq!(progress(&desk.store).unwrap().waiting.len(), waiting);
+        }
     }
 
     #[test]

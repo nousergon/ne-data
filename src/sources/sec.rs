@@ -328,11 +328,25 @@ impl<'a> Sec<'a> {
         Ok(receipts)
     }
 
-    /// The numbers of one filing, from the filing itself.
+    /// The numbers of one filing, from the filing itself. The SEC marks a few as having numbers although whoever filed
+    /// them sent none. Only a folder without the description that numbers always come with proves that.
     pub fn filing(&self, company: Company, accession: &str, receipt: &Receipt) -> Result<Vec<Fact>, Fault> {
         let folder = "https://www.sec.gov/Archives/edgar/data";
         let file = receipt.file.as_deref().ok_or(Fault::Unknown(NAME))?;
-        let file = self.get(&format!("{folder}/{company}/{}/{file}", accession.replace('-', "")))?;
+        let folder = format!("{folder}/{company}/{}", accession.replace('-', ""));
+        let file = match self.get(&format!("{folder}/{file}")) {
+            Err(Fault::Unknown(_)) => {
+                let files: Folder = self.json(&format!("{folder}/index.json"))?;
+                let files = files.directory.item;
+                let sent_none = !files.is_empty() && !files.iter().any(|file| file.name.ends_with(".xsd"));
+                return if sent_none {
+                    Ok(Vec::new())
+                } else {
+                    Err(Fault::Unknown(NAME))
+                };
+            }
+            answer => answer?,
+        };
         let facts = str::from_utf8(&file).ok();
         let facts = facts.and_then(|file| xbrl::facts(file, accession, &receipt.form, receipt.filed));
         facts.ok_or_else(|| Fault::Failed(NAME, "sent a filing that we can't read".into()))
