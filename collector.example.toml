@@ -1,0 +1,14 @@
+# Where the files go: a folder, or s3://bucket/folder. S3 takes its credentials from the environment or the machine.
+store = "file:///tmp/ne-data"
+
+# A file in the store with one symbol per line, as Yahoo writes them.
+symbols = "symbols.txt"
+
+# The variables that hold the keys. Leave a line out to do without that source.
+polygon_key_env = "POLYGON_API_KEY"
+fred_key_env = "FRED_API_KEY"
+
+# Indexes and rates: Yahoo's name for the evening, FRED's for the settled number.
+[levels]
+VIX = { yahoo = "^VIX", fred = "VIXCLS" }
+TNX = { yahoo = "^TNX", fred = "DGS10" }

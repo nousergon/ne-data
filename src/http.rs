@@ -1,0 +1,129 @@
+//! Asks an outside service for JSON, tries again when that can help, and never repeats its address or its words in
+//! an error, because either can hold a key.
+
+use std::{thread, time::Duration};
+
+use serde_json::Value;
+use ureq::{Agent, http::StatusCode};
+
+const TRIES: u32 = 4;
+const LONGEST_WAIT: Duration = Duration::from_secs(65);
+
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum Fault {
+    /// The service works and doesn't know what we asked for.
+    #[error("{0} doesn't know it")]
+    Unknown(&'static str),
+    #[error("{0} {1}")]
+    Failed(&'static str, String),
+}
+
+/// What the sources need, so that a test can answer in place of the internet.
+pub trait Ask: Sync {
+    fn json(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Value, Fault>;
+}
+
+pub struct Http(Agent);
+
+impl Http {
+    pub fn new() -> Self {
+        let config = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            // Yahoo refuses a client without a browser's name.
+            .user_agent("Mozilla/5.0")
+            .build();
+        Self(config.into())
+    }
+}
+
+impl Ask for Http {
+    fn json(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Value, Fault> {
+        let mut problem = String::new();
+        for attempt in 0..TRIES {
+            let mut request = self.0.get(url);
+            if let Some(key) = bearer {
+                request = request.header("Authorization", format!("Bearer {key}"));
+            }
+            let mut wait = Duration::from_secs(1 << attempt);
+            match request.call() {
+                Ok(mut answer) => {
+                    let status = answer.status();
+                    if status == StatusCode::NOT_FOUND {
+                        return Err(Fault::Unknown(service));
+                    }
+                    if status.is_success() {
+                        match answer.body_mut().with_config().limit(64 << 20).read_json() {
+                            Ok(value) => return Ok(value),
+                            Err(_) => problem = "sent something that isn't JSON".into(),
+                        }
+                    } else {
+                        problem = format!("answered {}", status.as_u16());
+                        if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+                            break;
+                        }
+                        let asked = answer
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok()?.parse().ok());
+                        // Polygon's free plan counts calls per minute and doesn't say how long to wait.
+                        wait = match asked {
+                            Some(seconds) => Duration::from_secs(seconds),
+                            None if status == StatusCode::TOO_MANY_REQUESTS => wait * 15,
+                            None => wait,
+                        };
+                    }
+                }
+                Err(ureq::Error::Timeout(_)) => problem = "didn't answer in time".into(),
+                Err(_) => problem = "can't be reached".into(),
+            }
+            if attempt + 1 < TRIES {
+                thread::sleep(wait.min(LONGEST_WAIT));
+            }
+        }
+        Err(Fault::Failed(service, problem))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    fn serve(answers: Vec<&'static str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn one_bad_answer_fails_the_run() {
+        let address = serve(vec![
+            "HTTP/1.1 503 x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        ]);
+        assert_eq!(Http::new().json("test", &address, None), Ok(serde_json::json!({})));
+    }
+
+    #[test]
+    fn a_key_reaches_the_log() {
+        let address = serve(vec![
+            "HTTP/1.1 403 x\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
+        ]);
+        let fault = Http::new()
+            .json("test", &format!("{address}/?api_key=secret"), None)
+            .unwrap_err();
+        assert_eq!(fault.to_string(), "test answered 403");
+    }
+}

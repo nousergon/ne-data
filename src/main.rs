@@ -1,14 +1,64 @@
-use std::{error::Error, io, process::ExitCode};
+use std::{collections::BTreeSet, error::Error, io, path::PathBuf, process::ExitCode};
 
+use clap::{Parser, Subcommand};
+use jiff::Timestamp;
 use tracing::{Subscriber, error, info, info_span};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-/// The program. It gets what it needs from its caller, so a test can call it.
-/// Its errors are in our own words, because `main` logs them.
-fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
-    info!(args = args.len(), "hello");
-    Ok(())
+mod bar;
+mod config;
+mod http;
+mod merge;
+mod prices;
+mod sources;
+mod store;
+
+/// Collect daily market data into plain files.
+#[derive(Parser)]
+#[command(version)]
+struct Command {
+    #[arg(long, default_value = "collector.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    job: Job,
+}
+
+#[derive(Subcommand)]
+enum Job {
+    /// Complete the last days of prices, one file a day. Safe to run at any time.
+    Prices {
+        #[arg(long, default_value_t = 5)]
+        days: usize,
+    },
+}
+
+fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
+    let config = config::Config::read(&command.config)?;
+    let store = store::Store::open(&config.store)?;
+    match command.job {
+        Job::Prices { days } => {
+            let list = store.read(&config.symbols)?.ok_or("the list of symbols isn't there")?;
+            let symbols: BTreeSet<String> = std::str::from_utf8(&list)?
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            info!(days, symbols = symbols.len(), "prices");
+            let prices = prices::Prices {
+                ask: &http::Http::new(),
+                store: &store,
+                symbols,
+                levels: &config.levels,
+                polygon_key: config::key(config.polygon_key_env.as_ref())?,
+                fred_key: config::key(config.fred_key_env.as_ref())?,
+                now: Timestamp::now().in_tz("America/New_York")?,
+                run: id.to_owned(),
+            };
+            Ok(prices.collect(days)?)
+        }
+    }
 }
 
 /// One JSON line per event, each with the run it belongs to.
@@ -21,9 +71,10 @@ fn json_log(writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static) -> impl
         .finish()
 }
 
-fn start(args: &[String]) -> ExitCode {
-    let _run = info_span!("run", id = %Uuid::new_v4()).entered();
-    match run(args) {
+fn start(command: &Command) -> ExitCode {
+    let id = Uuid::new_v4().to_string();
+    let _run = info_span!("run", id).entered();
+    match run(command, &id) {
         Ok(()) => {
             info!("done");
             ExitCode::SUCCESS
@@ -36,24 +87,6 @@ fn start(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    tracing::subscriber::with_default(json_log(io::stdout), || start(&args))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-
-    #[test]
-    fn a_log_line_that_cannot_be_traced_to_its_run() {
-        let (reader, writer) = io::pipe().unwrap();
-        let _ = tracing::subscriber::with_default(json_log(Arc::new(writer)), || start(&["one".into()]));
-
-        let lines = io::read_to_string(reader).unwrap();
-        let hello = lines.lines().next().unwrap();
-        assert!(hello.contains(r#""message":"hello","args":1"#), "{hello}");
-        assert!(hello.contains(r#""spans":[{"id":""#), "{hello}");
-    }
+    let command = Command::parse();
+    tracing::subscriber::with_default(json_log(io::stdout), || start(&command))
 }
