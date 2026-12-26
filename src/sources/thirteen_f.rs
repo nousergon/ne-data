@@ -109,7 +109,10 @@ pub fn report(text: &str) -> Option<Report> {
                 // Some leave out the zeros in front.
                 cusip: format!("{:0>9}", line.cusip.trim().to_uppercase()),
                 kind: line.shrs_or_prn_amt.ssh_prnamt_type.trim().to_uppercase(),
-                option: line.put_call.filter(|option| !option.trim().is_empty()),
+                option: line
+                    .put_call
+                    .map(|option| option.trim().to_owned())
+                    .filter(|option| !option.is_empty()),
             };
             let sum = held.entry(paper).or_default();
             sum.amount += line.shrs_or_prn_amt.ssh_prnamt;
@@ -149,7 +152,8 @@ mod tests {
         let lines = [
             ("037833100", 1.0, ""),
             ("37833100", 2.0, ""),
-            ("037833100", 4.0, "<n:putCall>Put</n:putCall>"),
+            ("037833100", 3.0, "<n:putCall>Put</n:putCall>"),
+            ("037833100", 1.0, "<n:putCall> Put</n:putCall>"),
         ];
         let sums = |filed| {
             let report = report(&text(filed, &lines)).unwrap();
@@ -159,8 +163,8 @@ mod tests {
                 .map(|held| (held.amount, held.value))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(sums("20260309"), [(3.0, 14.0), (4.0, 7.0)]);
-        assert_eq!(sums("20221230"), [(3.0, 14000.0), (4.0, 7000.0)]);
+        assert_eq!(sums("20260309"), [(3.0, 14.0), (4.0, 14.0)]);
+        assert_eq!(sums("20221230"), [(3.0, 14000.0), (4.0, 14000.0)]);
     }
 
     #[test]

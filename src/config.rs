@@ -6,6 +6,8 @@ use jiff::civil::Date;
 use serde::Deserialize;
 use url::Url;
 
+use crate::news::Topics;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -13,10 +15,14 @@ pub struct Config {
     pub store: String,
     /// The file in the store with one symbol per line, for those that are in no index.
     pub symbols: String,
+    /// The file in the store with one symbol per line, for those whose whole past a reader wants as it was traded.
+    pub portfolio: Option<String>,
     #[serde(default)]
     pub indexes: BTreeMap<String, Index>,
     #[serde(default)]
     pub levels: BTreeMap<String, Level>,
+    #[serde(default)]
+    pub news: Topics,
     /// How far back a new symbol's history goes.
     pub history_start: Date,
     pub polygon_key_env: Option<String>,

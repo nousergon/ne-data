@@ -270,7 +270,7 @@ impl Prices<'_> {
                     for draft in &mut *drafts {
                         draft.open |= found.bars.contains_key(&draft.day);
                     }
-                    let last_split = found.splits.last().copied();
+                    let last_split = found.splits.last_key_value().map(|(day, _)| *day);
                     // What Yahoo has from before a split may not be as traded, so it stays a gap.
                     for draft in drafts.iter_mut().filter(|draft| Some(draft.day) >= last_split) {
                         if let Some(bar) = found.bars.remove(&draft.day) {
@@ -345,7 +345,7 @@ impl Prices<'_> {
                 disputed,
                 answered,
                 joined: None,
-                yahoo_splits: BTreeSet::new(),
+                yahoo_splits: BTreeMap::new(),
             };
             let name = file_name(day);
             let file = PriceFile { rows, about }
@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn yahoos_price_from_before_a_split_passes_as_traded() {
         let desk = Desk::new();
-        let split = json!({"1": {"date": opening(MONDAY), "splitRatio": "3:1"}});
+        let split = json!({"1": {"date": opening(MONDAY), "numerator": 3, "denominator": 1}});
         let answers = move |_: &str| Ok(yahoo_answer(&[(FRIDAY, 5.0), (MONDAY, 5.0)], split.clone()));
         // Friday was no holiday, so the run says that it is missing.
         desk.run(&["AAA"], MONDAY.at(19, 0, 0, 0), false, &answers).unwrap_err();
@@ -470,7 +470,7 @@ mod tests {
         // The next morning Polygon has one of the two, and Yahoo fills in the other.
         let answers = |url: &str| {
             let friday = url.contains(&format!("/{FRIDAY}"));
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 return Ok(polygon_answer(if friday {
                     &[("BRK.B", 7.0), ("OTHER", 1.0)]
                 } else {
@@ -507,7 +507,7 @@ mod tests {
                     *asked.lock().unwrap() += 1;
                     Ok(polygon_answer(&[("AAA", 5.0)]))
                 }
-                _ if url.contains("polygon") => Ok(json!({})),
+                _ if url.contains("massive") => Ok(json!({})),
                 _ if yahoo => Ok(yahoo_answer(&[(FRIDAY, 7.0)], json!({}))),
                 _ => Err(Fault::Failed("test", "is down".into())),
             };
@@ -532,7 +532,7 @@ mod tests {
                 if url.contains("dividends") || url.contains("splits") {
                     return Ok(json!({}));
                 }
-                if !url.contains("polygon") {
+                if !url.contains("massive") {
                     return Ok(yahoo_answer(&[(FRIDAY, 5.0)], json!({})));
                 }
                 let all: &[(&str, f64)] = &[("AAA", 5.5), ("BBB", 1.0)];
@@ -596,7 +596,7 @@ mod tests {
             if url.contains("splits") {
                 return Ok(json!({}));
             }
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 return Ok(polygon_answer(&[("AAA", 5.0), ("BF.B", 7.0)]));
             }
             let mut answer = yahoo_answer(&[(FRIDAY, 7.1)], json!({}));
@@ -626,7 +626,7 @@ mod tests {
     fn a_source_that_is_down_looks_like_success() {
         let desk = Desk::new();
         let answers = |url: &str| {
-            if url.contains("polygon") {
+            if url.contains("massive") {
                 Err(Fault::Failed("polygon", "answered 403".into()))
             } else {
                 Ok(yahoo_answer(&[(FRIDAY, 5.0)], json!({})))

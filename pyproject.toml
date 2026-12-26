@@ -1,0 +1,43 @@
+# Packs the program so that pip, uv and pipx can install it. There is no Python in it.
+[build-system]
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
+
+[project]
+# The repository's own name, because the installer looks for the release and for the package under one name.
+name = "ne-data"
+description = "Collects daily market data into plain files"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dynamic = ["version"]
+urls = { Source = "https://github.com/nousergon/ne-data" }
+
+[tool.maturin]
+bindings = "bin"
+strip = true
+locked = true
+
+# Our own server installs a release from one file that locks everything by hash.
+[dependency-groups]
+release = ["nousergon-lib[github-app]==0.124.351"]
+release-build = [{ include-group = "release" }, "maturin[zig]>=1.10,<2", "setuptools-scm>=9.2,<10", "uv==0.13.17"]
+
+# Every commit on main is a release. `ne-data-version/X.Y.Z` anchors the version, and each commit after it adds `.postN`.
+[tool.setuptools_scm]
+tag_regex = "^ne-data-version/(?P<version>[0-9]+[.][0-9]+[.][0-9]+)$"
+version_scheme = "post-release"
+local_scheme = "no-local-version"
+fallback_version = "0.0.0"
+
+[tool.setuptools_scm.scm.git]
+describe_command = ["git", "describe", "--tags", "--long", "--match", "ne-data-version/*"]
+
+[tool.nousergon-release]
+package = "ne-data"
+manifest = "ne-data-wheel.json"
+host-lock = "ne-data-host.lock"
+tag-prefix = "ne-data-version"
+first-anchor = "0.0.1"
+first-anchor-commit = "ad9bd0fea04b9f66748c54cf2a04ae8564106126"

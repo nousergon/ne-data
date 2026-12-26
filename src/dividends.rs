@@ -1,5 +1,5 @@
-//! The dividends of share classes, such as BF-B. Polygon has their prices and lists none of their dividends, so they
-//! come from Yahoo. We keep what Yahoo said. Some of it can be shares written as cash, and that is worked out anew
+//! The dividends that Polygon lacks: those of share classes, such as BF-B, though it has their prices, and those of
+//! mutual funds, which it doesn't know at all. They come from Yahoo. We keep what Yahoo said. Some of it can be shares written as cash, and that is worked out anew
 //! for each table, with the splits known by then.
 
 use std::collections::BTreeMap;
@@ -7,7 +7,13 @@ use std::collections::BTreeMap;
 use jiff::{ToSpan, civil::Date};
 use serde::{Deserialize, Serialize};
 
-use crate::{bar::Bar, http::Ask, sources::yahoo, splits::Split, store::Store};
+use crate::{
+    bar::{Bar, Source},
+    http::Ask,
+    sources::yahoo,
+    splits::Split,
+    store::Store,
+};
 
 const FILE: &str = "dividends.json";
 /// No exchange is closed for so many days in a row, so the answer has the price of the day before the first one.
@@ -15,8 +21,8 @@ const EARLIER: i64 = 7;
 /// Two vendors' closing prices differ by less, if they are in the same shares.
 const NEAR: f64 = 0.1;
 
-pub fn is_share_class(ticker: &str) -> bool {
-    ticker.contains('-')
+pub fn polygon_lacks(ticker: &str, days: &BTreeMap<Date, Bar>) -> bool {
+    ticker.contains('-') || days.values().all(|bar| bar.source != Source::Polygon)
 }
 
 /// All in Yahoo's words and shares.
@@ -52,9 +58,9 @@ impl Paid {
 
 /// By our id and day.
 #[derive(Default, Deserialize, Serialize)]
-pub struct ShareClasses(BTreeMap<String, BTreeMap<Date, Paid>>);
+pub struct Dividends(BTreeMap<String, BTreeMap<Date, Paid>>);
 
-impl ShareClasses {
+impl Dividends {
     pub fn read(store: &Store) -> Result<Self, String> {
         match store.read(FILE)? {
             Some(file) => serde_json::from_slice(&file).map_err(|e| format!("can't read {FILE}: {e}")),

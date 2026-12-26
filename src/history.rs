@@ -128,6 +128,8 @@ fn corrected(id: &str, held: PriceFile, days: &BTreeMap<Date, Bar>, splits: &BTr
     let mut found = yahoo::Found {
         bars: held.rows.into_iter().map(|((day, _), bar)| (day, bar)).collect(),
         splits: held.about.yahoo_splits,
+        currency: None,
+        newest: None,
     };
     let joined = held.about.joined?;
     let measured = days.get(&joined)?.close / found.bars.get(&joined)?.close;

@@ -10,6 +10,8 @@ mod freshness;
 mod holdings;
 mod members;
 mod missing;
+mod news;
+mod portfolio;
 
 pub struct Stored<'a> {
     pub store: &'a Store,
@@ -27,6 +29,8 @@ const CHECKS: &[(&str, Check)] = &[
     ("holdings", holdings::check),
     ("members", members::check),
     ("missing", missing::check),
+    ("news", news::check),
+    ("portfolio", portfolio::check),
 ];
 
 /// Fails if any check found a problem. One that can't be done counts as a problem, and the others go on.
@@ -78,8 +82,10 @@ mod tests {
                 config: Config {
                     store: String::new(),
                     symbols: String::new(),
+                    portfolio: None,
                     indexes: BTreeMap::new(),
                     levels: BTreeMap::new(),
+                    news: BTreeMap::new(),
                     history_start: crate::fake::WEDNESDAY,
                     polygon_key_env: None,
                     fred_key_env: None,

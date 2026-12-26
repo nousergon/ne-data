@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, error::Error, io, path::PathBuf, process::ExitCode};
+use std::{error::Error, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 use jiff::Timestamp;
@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 mod bar;
 mod checks;
+mod compare;
 mod config;
+mod contributions;
 mod dividends;
 mod facts;
 #[cfg(test)]
@@ -20,8 +22,12 @@ mod http;
 mod levels;
 mod members;
 mod merge;
+mod news;
 mod panel;
+mod past;
+mod portfolio;
 mod prices;
+mod quotes;
 mod raw;
 mod securities;
 mod sources;
@@ -55,6 +61,12 @@ enum Job {
         #[arg(long, default_value_t = 600)]
         days: i64,
     },
+    /// Write the whole past of everything that somebody holds or watches, one file each. It needs the daily prices.
+    Portfolio,
+    /// Read the newest price of the same symbols.
+    Quotes,
+    /// Read the news of the last 24 hours, about the same symbols and by topic.
+    News,
     /// Collect the numbers in the companies' filings, for those that filed something new.
     Filings,
     /// Collect what big holders reported to have at the end of a quarter, one file for each day of filings.
@@ -63,6 +75,11 @@ enum Job {
         #[arg(long, default_value_t = 30)]
         days: i64,
     },
+    /// Say what differs between the newest table and another one with the same columns. It only reads.
+    Compare {
+        /// A Parquet file on this machine.
+        table: PathBuf,
+    },
     /// Look for what no single run can see, such as a job that stopped. It only reads.
     Check,
 }
@@ -70,12 +87,9 @@ enum Job {
 fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     let config = config::Config::read(&command.config)?;
     let store = store::Store::open(&config.store)?;
-    let list = store.read(&config.symbols)?.ok_or("the list of symbols isn't there")?;
-    let list = std::str::from_utf8(&list)?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let others: BTreeSet<String> = list.map(str::to_owned).collect();
+    let portfolio = portfolio::Portfolio::read(&store, config.portfolio.as_ref())?;
+    let mut others = portfolio::symbols(&store, &config.symbols)?;
+    others.extend(portfolio.home.iter().cloned());
     let now = Timestamp::now().in_tz("America/New_York")?;
     let symbols = members::Symbols::read(&store, others, now.date())?;
     info!(symbols = symbols.listed.len(), "start");
@@ -83,7 +97,17 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     let contact = || -> Result<String, String> {
         config::key(config.sec_contact_env.as_ref())?.ok_or("the settings name no contact for the SEC".into())
     };
-    let done = match command.job {
+    let pasts = || past::Pasts {
+        ask: &ask,
+        store: &store,
+        symbols: &symbols,
+        levels: config.levels.keys().collect(),
+        history_start: config.history_start,
+        now: now.timestamp(),
+        today: now.date(),
+        run: id,
+    };
+    let done = match &command.job {
         Job::Members => members::collect(&ask, &store, &config.indexes, now.timestamp(), id),
         Job::Prices { days } => {
             let prices = prices::Prices {
@@ -97,7 +121,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
                 now: now.clone(),
                 run: id,
             };
-            prices.collect(days)
+            prices.collect(*days)
         }
         Job::Levels => {
             let levels = levels::Levels {
@@ -114,17 +138,30 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         }
         Job::Panel { days } => {
             let panel = panel::Panel {
-                ask: &ask,
-                store: &store,
-                symbols: &symbols,
-                levels: config.levels.keys().collect(),
-                history_start: config.history_start,
-                days,
-                now: now.timestamp(),
-                today: now.date(),
-                run: id,
+                past: pasts(),
+                days: *days,
             };
             panel.build()
+        }
+        Job::Portfolio => {
+            let job = portfolio::Job {
+                past: pasts(),
+                portfolio: &portfolio,
+            };
+            job.collect()
+        }
+        Job::Quotes => quotes::collect(&ask, &store, &portfolio, now.timestamp(), now.date(), id),
+        Job::News => {
+            let key = config::key(config.polygon_key_env.as_ref())?;
+            news::collect(
+                &ask,
+                &store,
+                &portfolio,
+                &config.news,
+                key.as_deref(),
+                now.timestamp(),
+                id,
+            )
         }
         Job::Filings => {
             let filings = filings::Filings {
@@ -147,8 +184,9 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
                 today: now.date(),
                 run: id,
             };
-            holdings.collect(days)
+            holdings.collect(*days)
         }
+        Job::Compare { table } => compare::run(&store, table),
         Job::Check => checks::run(&checks::Stored {
             store: &store,
             config: &config,
@@ -156,7 +194,11 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             today: now.date(),
         }),
     };
-    let kept = ask.save(&store, now.date(), id);
+    // A quote is replaced within minutes, and the evening has the day's prices.
+    let kept = match command.job {
+        Job::Quotes => Ok(()),
+        _ => ask.save(&store, now.date(), id),
+    };
     done?;
     Ok(kept?)
 }

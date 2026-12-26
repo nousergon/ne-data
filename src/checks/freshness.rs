@@ -32,7 +32,7 @@ mod tests {
         assert_eq!(desk.check(check, MONDAY), ["no table was ever published"]);
         let evening = THURSDAY.at(23, 0, 0, 0).in_tz("America/New_York").unwrap().timestamp();
         let record = json!({"version": 1, "day": THURSDAY, "run": "", "published_at": evening,
-            "prices": "", "adjustments": "", "members": null, "rows": 1});
+            "prices": "", "adjustments": "", "contributions": "", "members": null, "rows": 1});
         desk.store
             .write("panel/published/00000001.json", record.to_string().into())
             .unwrap();
@@ -43,7 +43,7 @@ mod tests {
         );
         // The table is made anew each day, but the prices stopped.
         let record = json!({"version": 1, "day": WEDNESDAY, "run": "", "published_at": "2026-03-09T12:00:00Z",
-            "prices": "", "adjustments": "", "members": null, "rows": 1});
+            "prices": "", "adjustments": "", "contributions": "", "members": null, "rows": 1});
         desk.store
             .write("panel/published/00000002.json", record.to_string().into())
             .unwrap();

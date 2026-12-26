@@ -11,10 +11,11 @@ arrow = { version = "60", default-features = false }
 bytes = "1"
 calamine = "0.41"
 clap = { version = "4", features = ["derive"] }
+feed-rs = "3"
 jiff = { version = "1", features = ["serde"] }
 object_store = { version = "0.14", features = ["aws"] }
-parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
-quick-xml = { version = "0.42", features = ["serialize"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
+quick-xml = { version = "0.42", features = ["escape-html", "serialize"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
