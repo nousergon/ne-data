@@ -1,0 +1,102 @@
+//! Small checks over the store, for what no single run can see. Each is one file here. They only read.
+
+use jiff::{ToSpan, civil::Date};
+use tracing::{info, warn};
+
+use crate::{config::Config, members::Symbols, store::Store};
+
+mod freshness;
+mod members;
+mod missing;
+
+pub struct Stored<'a> {
+    pub store: &'a Store,
+    pub config: &'a Config,
+    pub symbols: &'a Symbols,
+    pub today: Date,
+}
+
+/// Returns its problems, each as one short sentence.
+type Check = fn(&Stored) -> Result<Vec<String>, String>;
+
+const CHECKS: &[(&str, Check)] = &[
+    ("freshness", freshness::check),
+    ("members", members::check),
+    ("missing", missing::check),
+];
+
+/// Fails if any check found a problem. One that can't be done counts as a problem, and the others go on.
+pub fn run(stored: &Stored) -> Result<(), String> {
+    let mut failed = Vec::new();
+    for (name, check) in CHECKS {
+        let problems = check(stored).unwrap_or_else(|problem| vec![problem]);
+        for problem in &problems {
+            warn!(check = name, problem);
+        }
+        info!(check = name, problems = problems.len(), "checked");
+        if !problems.is_empty() {
+            failed.push(*name);
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("found a problem: {}", failed.join(" ")))
+    }
+}
+
+/// The weekday that is so many weekdays before this day.
+fn weekdays_before(day: Date, count: usize) -> Date {
+    let days = day.series((-1).day()).skip(1);
+    let mut weekdays = days.filter(|day| day.weekday().to_monday_one_offset() < 6);
+    weekdays.nth(count - 1).unwrap_or(day)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::*;
+
+    /// A store and settings for one check.
+    pub struct Desk {
+        pub store: Store,
+        pub config: Config,
+        pub symbols: Symbols,
+        _folder: tempfile::TempDir,
+    }
+
+    impl Desk {
+        pub fn new(listed: &[&str]) -> Self {
+            let folder = tempfile::tempdir().unwrap();
+            Self {
+                store: Store::open(&format!("file://{}", folder.path().display())).unwrap(),
+                config: Config {
+                    store: String::new(),
+                    symbols: String::new(),
+                    indexes: BTreeMap::new(),
+                    levels: BTreeMap::new(),
+                    history_start: crate::fake::WEDNESDAY,
+                    polygon_key_env: None,
+                    fred_key_env: None,
+                },
+                symbols: Symbols {
+                    listed: listed.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>(),
+                    ..Symbols::default()
+                },
+                _folder: folder,
+            }
+        }
+
+        pub fn check(&self, check: Check, today: Date) -> Vec<String> {
+            let (store, config, symbols) = (&self.store, &self.config, &self.symbols);
+            check(&Stored {
+                store,
+                config,
+                symbols,
+                today,
+            })
+            .unwrap()
+        }
+    }
+}

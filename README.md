@@ -1,28 +1,68 @@
-# template-rust
+# ne-data
 
-The starting point for a new Rust repository: no unsafe code, no warnings, one check command, one CI job.
+Collects daily market data into plain [Parquet](https://parquet.apache.org) files, in a folder or an S3 bucket. Any tool can read them.
 
-## Start a repository from it
+**Status: being built.** It collects index members and daily prices, and computes one table from them. Company filings and news come next.
 
-Use the command in [template-typescript](https://github.com/nousergon/template-typescript#start-a-repository-from-it), which also sets what GitHub does not copy: description, topics, labels, merge rules and required checks. Its last line becomes:
+## How it works
 
-```
-setup template-rust NAME 'What it does, in one sentence' '["rust","TOPIC"]' )
-```
-
-Then put its name in `Cargo.toml`, run `cargo build`, and replace this file, `ARCHITECTURE.md` and `src/main.rs`.
+- **Who is in an index**: `members/2026-03-06T221500Z.json`, read anew every day, with sector, industry and weight. Prices follow it: a new member has its whole past the same day, and one that left keeps its files. No list is ever written over.
+- **A stock is more than its ticker.** Tickers change, and are used again by other companies. `securities.json` gives each stock an id of our own, with the dates of its tickers and of its outside identifiers.
+- **One file per day**: `prices/2026-03-06.parquet`, one row per symbol. It holds the prices as they were traded that day. A later split changes nothing in it.
+- **Each file says what is wrong with it.** The metadata entry `collector` names the symbols that are missing and those on which two sources disagree. Nothing is ever filled in with another day's number.
+- **A new symbol gets its past once**: `history/{id}/{day}.parquet`, from Yahoo. A day that we had is never lost to a newer answer. When a symbol leaves your list, all its files stay.
+- **One list of splits**: `splits.json`. A split that the prices don't show is named and not applied.
+- **Dividends** are Polygon's, on each day. It lists none for share classes such as `BF-B`: theirs come from Yahoo and are in `dividends.json`.
+- **Readers get a computed table**: every symbol over the last 600 days, with splits and dividends taken out. It is made anew each time, so there is nothing to repair. A second file lists each adjustment.
+- **Only good tables are published.** A finished table gets the next numbered record in `panel/published/`. The record with the highest number names the files to read. If too much is missing there is no new record, and readers keep the last good table. Tables and records are never changed, so you can always see what was in use at some moment.
+- **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when.
+- **Two runs at once are safe.** A file is saved only if nobody changed it since it was read.
+- **Index levels and rates**, such as the VIX: `levels.parquet`, each as one long series.
+- **One command, at any time.** `prices` completes the last five weekdays, and for 30 days every day that still lacks something. In the evening it adds today from Yahoo. The next morning it replaces that with the settled prices from Polygon and FRED, which always win. If neither has a price, there is no row, and the file names the symbol. A run that failed is repaired by the next one.
+- **One symbol can't stop the others.** A stock can join or leave the list at any time. What was collected stays.
 
 ## Use
 
-Needs [rustup](https://rustup.rs) and `make`. The first `cargo` command installs the Rust version named in `rust-toolchain.toml`.
+Needs [rustup](https://rustup.rs) and `make`.
 
-| Command      | What it does                                             |
-| ------------ | -------------------------------------------------------- |
-| `cargo run`  | Run the program                                          |
-| `make check` | Format, lint, types and tests. CI runs the same command. |
-| `make fix`   | Fix format and simple lint findings                      |
+1. Copy `collector.example.toml` to `collector.toml`, and set the folder.
+2. Put symbols that are in no index in `symbols.txt` in that folder.
+3. `cargo run --release -- members`, then `cargo run --release -- prices`, then `cargo run --release -- panel` and `cargo run --release -- levels`
 
-## What is not here
+They log one JSON line per step, and exit with 1 if a source is down or more than 5% of the symbols have no price or no history. If the list of an index can't be had, its last one stays in use.
 
-- Release files are added when a program needs them. The standard tool is [dist](https://github.com/axodotdev/cargo-dist).
-- License checks on dependencies, with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), are added with the first release. GitHub's alerts cover known vulnerabilities until then.
+One folder is for one exchange calendar: a day without any price counts as a holiday for all symbols.
+
+`cargo run --release -- check` looks for what no single run can see, and exits with 1 if it finds something. It only reads:
+
+- `freshness`: the newest table is older than the last weekday, or its last day is older than the last two.
+- `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.
+- `missing`: a symbol on your list has had no price for three days.
+
+Daily files, histories and levels:
+
+| Column | |
+| --- | --- |
+| `day`, `symbol` | |
+| `open`, `high`, `low`, `close`, `vwap` | As traded, in the currency of the exchange |
+| `volume` | Shares |
+| `dividend` | By Polygon's list. Paid on each share. Who buys on this day or later doesn't get it |
+| `source` | `yahoo` is an evening price, `polygon` and `fred` are settled |
+
+A history holds what Yahoo said. The table corrects it with the splits that are known by then.
+
+The table:
+
+| Column | |
+| --- | --- |
+| `trading_day`, `id` | |
+| `ticker` | Its newest one, on all days |
+| `open_raw`, `high_raw`, `low_raw`, `close_raw` | In the shares of the last day, as if each dividend had been invested in the same stock |
+| `volume_raw` | In the shares of the last day |
+| `dividends` | Divide a price by it to put the dividends back |
+| `source` | `yahoo` is an evening price or from the past, `polygon` is settled |
+| `listed` | Whether the symbol is on your list today |
+
+Yahoo offers no official service, and an index's list belongs to its owner. Check each vendor's terms before you use or publish its data.
+
+`make check` runs what CI runs. [ARCHITECTURE.md](ARCHITECTURE.md) says what each module owns.

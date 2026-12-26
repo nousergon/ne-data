@@ -1,0 +1,230 @@
+//! One symbol's prices on one day, and the file that holds many of them.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use arrow::{
+    array::{Array, AsArray, Date32Array, Float64Array, RecordBatch, StringArray},
+    datatypes::{DataType, Date32Type, Field, Float64Type, Schema},
+    error::ArrowError,
+};
+use bytes::Bytes;
+use jiff::{Timestamp, ToSpan, civil::Date};
+use parquet::{
+    arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+    basic::{Compression, ZstdLevel},
+    file::{
+        metadata::KeyValue,
+        properties::{WriterProperties, WriterPropertiesBuilder},
+    },
+};
+use serde::{Deserialize, Serialize};
+
+const ABOUT: &str = "collector";
+const NUMBERS: [&str; 7] = ["open", "high", "low", "close", "volume", "vwap", "dividend"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Fred,
+    Polygon,
+    Yahoo,
+}
+
+impl Source {
+    /// Yahoo corrects its prices after the evening. The other two publish once the day is settled.
+    pub fn settled(self) -> bool {
+        self != Self::Yahoo
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fred => "fred",
+            Self::Polygon => "polygon",
+            Self::Yahoo => "yahoo",
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        [Self::Fred, Self::Polygon, Self::Yahoo]
+            .into_iter()
+            .find(|source| source.name() == name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bar {
+    pub open: Option<f64>,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
+    pub close: f64,
+    pub volume: Option<f64>,
+    pub vwap: Option<f64>,
+    /// Paid on each share, and no longer to those who buy from this day on.
+    pub dividend: Option<f64>,
+    pub source: Source,
+}
+
+impl Bar {
+    /// `price` and `shares` are how many times as much one share was worth, and how many times fewer there were.
+    pub fn in_other_shares(&self, price: f64, shares: f64) -> Self {
+        Self {
+            open: self.open.map(|n| n * price),
+            high: self.high.map(|n| n * price),
+            low: self.low.map(|n| n * price),
+            close: self.close * price,
+            volume: self.volume.map(|n| n / shares),
+            vwap: self.vwap.map(|n| n * price),
+            dividend: self.dividend.map(|n| n * price),
+            source: self.source,
+        }
+    }
+}
+
+pub type Bars = BTreeMap<String, Bar>;
+
+/// What a reader needs to decide whether the day is good enough. It is inside the file, so the two can't disagree.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct About {
+    pub run: String,
+    pub written_at: Timestamp,
+    /// Wanted, but no source had it.
+    pub missing: Vec<String>,
+    /// Two sources, or two answers of one, were more than 5% apart. The first settled price is in here.
+    pub disputed: Vec<String>,
+    /// Only a history has this and the next one. The day on which its prices meet those that we collected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined: Option<Date>,
+    /// The days of the splits that Yahoo named.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub yahoo_splits: BTreeSet<Date>,
+}
+
+pub type Rows = BTreeMap<(Date, String), Bar>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriceFile {
+    pub rows: Rows,
+    pub about: About,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FileError {
+    #[error("{0}")]
+    Arrow(#[from] ArrowError),
+    #[error("{0}")]
+    Parquet(#[from] parquet::errors::ParquetError),
+    #[error("{0}")]
+    About(#[from] serde_json::Error),
+    #[error("the file has no usable {0}")]
+    Column(&'static str),
+}
+
+const FIRST: Date = jiff::civil::date(1970, 1, 1);
+
+pub fn day_number(day: Date) -> i32 {
+    (day.duration_since(FIRST).as_hours() / 24) as i32
+}
+
+pub fn compressed() -> WriterPropertiesBuilder {
+    WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::default()))
+}
+
+/// A file that says what it is in the metadata entry `collector`.
+pub fn parquet(rows: &RecordBatch, about: &str) -> Result<Bytes, FileError> {
+    let properties = compressed()
+        .set_key_value_metadata(Some(vec![KeyValue::new(ABOUT.into(), about.to_owned())]))
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), rows.schema(), Some(properties))?;
+    writer.write(rows)?;
+    Ok(writer.into_inner()?.into())
+}
+
+impl PriceFile {
+    pub fn to_parquet(&self) -> Result<Bytes, FileError> {
+        let number = |pick: fn(&Bar) -> Option<f64>| -> Arc<dyn Array> {
+            Arc::new(self.rows.values().map(pick).collect::<Float64Array>())
+        };
+        let picks: [fn(&Bar) -> Option<f64>; 7] = [
+            |b| b.open,
+            |b| b.high,
+            |b| b.low,
+            |b| Some(b.close),
+            |b| b.volume,
+            |b| b.vwap,
+            |b| b.dividend,
+        ];
+        let mut fields = vec![
+            Field::new("day", DataType::Date32, false),
+            Field::new("symbol", DataType::Utf8, false),
+        ];
+        fields.extend(NUMBERS.map(|name| Field::new(name, DataType::Float64, name != "close")));
+        fields.push(Field::new("source", DataType::Utf8, false));
+        let mut columns: Vec<Arc<dyn Array>> = vec![
+            Arc::new(Date32Array::from_iter_values(
+                self.rows.keys().map(|key| day_number(key.0)),
+            )),
+            Arc::new(StringArray::from_iter_values(self.rows.keys().map(|key| &key.1))),
+        ];
+        columns.extend(picks.map(number));
+        columns.push(Arc::new(StringArray::from_iter_values(
+            self.rows.values().map(|b| b.source.name()),
+        )));
+
+        let schema = Arc::new(Schema::new(fields));
+        parquet(
+            &RecordBatch::try_new(schema, columns)?,
+            &serde_json::to_string(&self.about)?,
+        )
+    }
+
+    pub fn from_parquet(file: Bytes) -> Result<Self, FileError> {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        let about = reader
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .and_then(|all| all.iter().find(|entry| entry.key == ABOUT)?.value.clone())
+            .ok_or(FileError::Column("description"))?;
+        let about = serde_json::from_str(&about)?;
+        let mut rows = Rows::new();
+        for batch in reader.build()? {
+            let batch = batch?;
+            let days = batch
+                .column_by_name("day")
+                .and_then(|c| c.as_primitive_opt::<Date32Type>());
+            let days = days.ok_or(FileError::Column("day"))?;
+            let text = |name| {
+                let column = batch.column_by_name(name).and_then(|c| c.as_string_opt::<i32>());
+                column.ok_or(FileError::Column(name))
+            };
+            let mut numbers = Vec::new();
+            for name in NUMBERS {
+                let column = batch
+                    .column_by_name(name)
+                    .and_then(|c| c.as_primitive_opt::<Float64Type>());
+                numbers.push(column.ok_or(FileError::Column(name))?);
+            }
+            let (symbols, sources) = (text("symbol")?, text("source")?);
+            for row in 0..batch.num_rows() {
+                let number = |column: usize| numbers[column].is_valid(row).then(|| numbers[column].value(row));
+                let bar = Bar {
+                    open: number(0),
+                    high: number(1),
+                    low: number(2),
+                    close: number(3).ok_or(FileError::Column("close"))?,
+                    volume: number(4),
+                    vwap: number(5),
+                    dividend: number(6),
+                    source: Source::named(sources.value(row)).ok_or(FileError::Column("source"))?,
+                };
+                let day = FIRST
+                    .checked_add(days.value(row).days())
+                    .map_err(|_| FileError::Column("day"))?;
+                rows.insert((day, symbols.value(row).to_owned()), bar);
+            }
+        }
+        Ok(Self { rows, about })
+    }
+}

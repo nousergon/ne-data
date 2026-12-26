@@ -1,0 +1,46 @@
+//! Stands in for the internet in tests.
+
+use bytes::Bytes;
+use jiff::civil::Date;
+use serde_json::{Value, json};
+
+use crate::http::{Ask, Fault, Key};
+
+/// Four trading days in a row, with a weekend before the last.
+pub const WEDNESDAY: Date = jiff::civil::date(2026, 3, 4);
+pub const THURSDAY: Date = jiff::civil::date(2026, 3, 5);
+pub const FRIDAY: Date = jiff::civil::date(2026, 3, 6);
+pub const MONDAY: Date = jiff::civil::date(2026, 3, 9);
+
+pub type Answers = dyn Fn(&str) -> Result<Value, Fault> + Sync;
+
+pub struct Fake<'a>(pub &'a Answers);
+
+impl Ask for Fake<'_> {
+    fn get(&self, _: &'static str, url: &str, _: Key) -> Result<Bytes, Fault> {
+        Ok((self.0)(url)?.to_string().into())
+    }
+}
+
+pub fn yahoo_answer(bars: &[(Date, f64)], splits: Value) -> Value {
+    let closes: Vec<f64> = bars.iter().map(|bar| bar.1).collect();
+    let opened: Vec<i64> = bars.iter().map(|bar| opening(bar.0)).collect();
+    json!({"chart": {"result": [{
+        "meta": {"gmtoffset": -18000}, "timestamp": opened, "events": {"splits": splits},
+        "indicators": {"quote": [{"close": closes, "open": closes, "high": closes, "low": closes,
+                                  "volume": vec![600; closes.len()]}]}
+    }]}})
+}
+
+pub fn opening(day: Date) -> i64 {
+    day.at(9, 30, 0, 0)
+        .in_tz("America/New_York")
+        .unwrap()
+        .timestamp()
+        .as_second()
+}
+
+pub fn polygon_answer(bars: &[(&str, f64)]) -> Value {
+    let row = |(name, close): &(&str, f64)| json!({"T": name, "o": close, "h": close, "l": close, "c": close, "v": 1, "vw": close});
+    json!({"results": bars.iter().map(row).collect::<Vec<_>>()})
+}
