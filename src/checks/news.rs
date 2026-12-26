@@ -1,21 +1,28 @@
-//! Does the news still come? There is some on every day, also on a Sunday.
+//! Does the news still come, and from every source? There is some on every day, also on a Sunday.
 
 use jiff::ToSpan;
 
 use super::Stored;
 use crate::news;
 
+/// How long a source may be down, in days.
+const PATIENCE: i64 = 2;
+
 pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     if stored.config.news.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(match news::newest(stored.store)? {
-        None => vec!["no news was ever collected".into()],
-        Some(news) if news.date < stored.today.saturating_sub(1.day()) => {
-            vec![format!("the newest news is from {}", news.date)]
-        }
-        Some(_) => Vec::new(),
-    })
+    let Some(news) = news::newest(stored.store)? else {
+        return Ok(vec!["no news was ever collected".into()]);
+    };
+    let mut problems = Vec::new();
+    if news.date < stored.today.saturating_sub(1.day()) {
+        problems.push(format!("the newest news is from {}", news.date));
+    }
+    let since = stored.today.saturating_sub(PATIENCE.days());
+    let failing = news.failing.iter().filter(|(_, first)| **first < since);
+    problems.extend(failing.map(|(source, first)| format!("no news from {source} since {first}")));
+    Ok(problems)
 }
 
 #[cfg(test)]
@@ -33,8 +40,15 @@ mod tests {
         assert!(desk.check(check, MONDAY).is_empty());
         desk.config.news.insert("tech".into(), BTreeMap::new());
         assert_eq!(desk.check(check, MONDAY), ["no news was ever collected"]);
-        let news = json!({"schema_version": 1, "run": "", "date": FRIDAY, "generated_at": "2026-03-06T12:00:00Z", "sections": {}});
+        let news = json!({"schema_version": 1, "run": "", "date": FRIDAY, "generated_at": "2026-03-06T12:00:00Z",
+            "failing": {"One": FRIDAY, "Two": MONDAY}, "sections": {}});
         desk.store.write("news.json", news.to_string().into()).unwrap();
-        assert_eq!(desk.check(check, MONDAY), ["the newest news is from 2026-03-06"]);
+        assert_eq!(
+            desk.check(check, MONDAY),
+            [
+                "the newest news is from 2026-03-06",
+                "no news from One since 2026-03-06"
+            ]
+        );
     }
 }

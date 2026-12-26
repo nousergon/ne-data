@@ -64,8 +64,10 @@ pub struct Entry {
     /// `None` if we never had a price.
     pub currency: Option<String>,
     pub last: Option<Date>,
-    /// Why there was nothing new in the last run.
+    /// Why the last run couldn't bring everything up to date.
     pub problem: Option<String>,
+    /// Since when there is one in every run.
+    pub failing: Option<Date>,
     #[serde(flatten)]
     pub details: Details,
     /// When we asked for the details.
@@ -126,6 +128,9 @@ impl Job<'_> {
         let mut lasts = BTreeMap::new();
         match self.past.read(Some(&self.portfolio.home)) {
             Ok(whole) => {
+                for symbol in &whole.unpaid {
+                    note(&mut failed, symbol, "no new dividends".into());
+                }
                 for past in whole.symbols {
                     let done = match &past.problem {
                         Some(problem) => Err(problem.clone()),
@@ -155,6 +160,10 @@ impl Job<'_> {
                 Some((currency, last)) => (entry.currency, entry.last) = (Some(currency), Some(last)),
                 None => _ = entry.problem.get_or_insert("no source has a price".into()),
             }
+            entry.failing = entry
+                .problem
+                .is_some()
+                .then(|| entry.failing.unwrap_or(self.past.today));
         }
         let currencies = overview.symbols.values().filter_map(|entry| entry.currency.clone());
         let currencies: BTreeSet<String> = currencies.filter(|currency| currency != DOLLAR).collect();

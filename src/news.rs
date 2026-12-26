@@ -65,6 +65,9 @@ pub struct News {
     /// The day in UTC.
     pub date: Date,
     generated_at: Timestamp,
+    /// The sources that didn't answer, since when.
+    #[serde(default)]
+    pub failing: BTreeMap<String, Date>,
     sections: BTreeMap<String, Vec<Story>>,
 }
 
@@ -83,8 +86,12 @@ pub fn collect(
     now: Timestamp,
     run: &str,
 ) -> Result<(), String> {
-    newest(store)?;
+    let failing = newest(store)?.map(|news| news.failing).unwrap_or_default();
+    let date = TimeZone::UTC.to_datetime(now).date();
+    let first = |source: String| (source.clone(), failing.get(&source).copied().unwrap_or(date));
+    let mut failing = BTreeMap::new();
     let since = now - HOURS.hours();
+    let is_new = |article: &Article| (since..=now).contains(&article.published) && !article.title.is_empty();
     let mut problems = Vec::new();
     let mut sections = BTreeMap::new();
 
@@ -93,7 +100,10 @@ pub fn collect(
     if let Some(key) = polygon_key {
         match polygon::news(ask, key, since) {
             Ok(found) => articles.extend(found),
-            Err(fault) => problems.push(fault.to_string()),
+            Err(fault) => {
+                failing.extend([first("Polygon".into())]);
+                problems.push(fault.to_string());
+            }
         }
     }
     let mut failed = 0;
@@ -107,9 +117,10 @@ pub fn collect(
         }
     }
     if failed as f64 > stocks.len() as f64 * TOLERATED {
+        failing.extend([first("Yahoo".into())]);
         problems.push(format!("{failed} of {} symbols have no feed", stocks.len()));
     }
-    articles.retain(|article| (since..=now).contains(&article.published));
+    articles.retain(is_new);
     let wanted: BTreeSet<&String> = stocks.iter().collect();
     sections.insert(PORTFOLIO.to_owned(), about(merged(articles), &wanted));
 
@@ -125,6 +136,7 @@ pub fn collect(
                 Ok(found) => articles.extend(found),
                 Err(fault) => {
                     warn!(topic, source, %address, %fault, "no news");
+                    failing.extend([first(format!("{source} about {topic}"))]);
                     failed += 1;
                 }
             }
@@ -132,7 +144,7 @@ pub fn collect(
         if failed == feeds.len() {
             problems.push(format!("no feed about {topic} answered"));
         }
-        articles.retain(|article| (since..=now).contains(&article.published));
+        articles.retain(is_new);
         let mut articles = merged(articles);
         articles.sort_by_key(|article| Reverse(article.published));
         let stories = articles.into_iter().take(TOPIC).map(|article| (None, article));
@@ -147,8 +159,9 @@ pub fn collect(
         let news = News {
             schema_version: VERSION,
             run: run.into(),
-            date: TimeZone::UTC.to_datetime(now).date(),
+            date,
             generated_at: now,
+            failing,
             sections,
         };
         let file = serde_json::to_vec(&news).map_err(|e| e.to_string())?;
@@ -316,6 +329,7 @@ mod tests {
         collect(&Fake(&answers), &store, &portfolio, &topics, None, now, "test").unwrap();
         let news = newest(&store).unwrap().unwrap();
         assert_eq!((news.date, news.sections["tech"].len()), (FRIDAY, 0));
+        assert_eq!(news.failing, [("Two about tech".to_owned(), FRIDAY)].into());
         let story = &news.sections[PORTFOLIO][0];
         assert_eq!(
             (story.title.as_str(), story.excerpt.as_str()),
