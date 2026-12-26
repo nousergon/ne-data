@@ -48,8 +48,6 @@ struct Events {
 #[derive(Deserialize)]
 struct Split {
     date: i64,
-    numerator: f64,
-    denominator: f64,
 }
 
 #[derive(Deserialize)]
@@ -67,9 +65,15 @@ struct Quote {
     volume: Vec<Option<f64>>,
 }
 
-/// Every day from `from` to today that Yahoo has, each under its own date. Empty if it doesn't know the symbol.
-/// It must reach today, because Yahoo rewrites old prices after a split, and we undo every split since then.
-pub fn bars(ask: &dyn Ask, symbol: &str, from: Date, today: Date) -> Result<BTreeMap<Date, Bar>, Fault> {
+pub struct Found {
+    /// Each under its own date. Yahoo means to count all of them in the shares of its last split, but it can name a
+    /// split that its prices don't show, and miss one that they need.
+    pub bars: BTreeMap<Date, Bar>,
+    pub last_split: Option<Date>,
+}
+
+/// Every day from `from` to today that Yahoo has. Empty if it doesn't know the symbol.
+pub fn bars(ask: &dyn Ask, symbol: &str, from: Date, today: Date) -> Result<Found, Fault> {
     let unreadable = || Fault::Failed(NAME, "sent something we can't read".into());
     let second = |day: Date| Offset::UTC.to_timestamp(day.at(0, 0, 0, 0)).map(Timestamp::as_second);
     // An exchange east of us begins its day before midnight UTC.
@@ -82,15 +86,22 @@ pub fn bars(ask: &dyn Ask, symbol: &str, from: Date, today: Date) -> Result<BTre
         .push(symbol);
     url.set_query(Some(&format!("period1={start}&period2={end}&interval=1d&events=split")));
     let answer = match ask.json(NAME, url.as_str(), None) {
-        Err(Fault::Unknown(_)) => return Ok(BTreeMap::new()),
+        Err(Fault::Unknown(_)) => {
+            return Ok(Found {
+                bars: BTreeMap::new(),
+                last_split: None,
+            });
+        }
         other => Answer::deserialize(other?).map_err(|_| unreadable())?,
     };
-    let Some(series) = answer.chart.result.into_iter().flatten().next() else {
-        return Ok(BTreeMap::new());
-    };
-    let Some(quote) = series.indicators.quote.first() else {
-        return Ok(BTreeMap::new());
-    };
+    let series = answer
+        .chart
+        .result
+        .into_iter()
+        .flatten()
+        .next()
+        .ok_or_else(unreadable)?;
+    let quote = series.indicators.quote.first().ok_or_else(unreadable)?;
     let offset = Offset::from_seconds(series.meta.gmtoffset).map_err(|_| unreadable())?;
     let local = |second: i64| {
         Timestamp::from_second(second)
@@ -101,23 +112,24 @@ pub fn bars(ask: &dyn Ask, symbol: &str, from: Date, today: Date) -> Result<BTre
     let bar = |(at, second): (usize, &i64)| {
         let day = local(*second).filter(|day| *day >= from)?;
         let number = |column: &[Option<f64>]| column.get(at).copied().flatten().filter(|n| n.is_finite());
-        let later = series
-            .events
-            .splits
-            .values()
-            .filter(|split| local(split.date) > Some(day));
-        let shares: f64 = later.map(|split| split.numerator / split.denominator).product();
-        let traded = |column| number(column).map(|n| price(price(n) * shares));
         let bar = Bar {
-            open: traded(&quote.open),
-            high: traded(&quote.high),
-            low: traded(&quote.low),
-            close: traded(&quote.close).filter(|close| *close > 0.0)?,
-            volume: number(&quote.volume).map(|n| (n / shares).round()),
+            open: number(&quote.open).map(price),
+            high: number(&quote.high).map(price),
+            low: number(&quote.low).map(price),
+            close: number(&quote.close).map(price).filter(|close| *close > 0.0)?,
+            volume: number(&quote.volume),
             vwap: None,
             source: Source::Yahoo,
         };
         Some((day, bar))
     };
-    Ok(series.timestamp.iter().enumerate().filter_map(bar).collect())
+    Ok(Found {
+        bars: series.timestamp.iter().enumerate().filter_map(bar).collect(),
+        last_split: series
+            .events
+            .splits
+            .values()
+            .filter_map(|split| local(split.date))
+            .max(),
+    })
 }

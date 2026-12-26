@@ -171,8 +171,12 @@ impl Prices<'_> {
                         match yahoo::bars(self.ask, name, *from, self.now.date()) {
                             Ok(mut found) => {
                                 let Ok(mut drafts) = drafts.lock() else { return };
-                                for draft in &mut **drafts {
-                                    let new = found.remove(&draft.day).filter(|_| !draft.bars.contains_key(symbol));
+                                // What Yahoo has from before a split may not be as traded, so it stays a gap.
+                                for draft in drafts.iter_mut().filter(|draft| Some(draft.day) >= found.last_split) {
+                                    let new = found
+                                        .bars
+                                        .remove(&draft.day)
+                                        .filter(|_| !draft.bars.contains_key(symbol));
                                     draft.bars.extend(new.map(|bar| (symbol.clone(), bar)));
                                 }
                             }
@@ -345,13 +349,12 @@ mod tests {
     }
 
     #[test]
-    fn a_split_changes_the_price_that_was_traded_before_it() {
+    fn yahoos_price_from_before_a_split_passes_as_traded() {
         let desk = Desk::new();
-        let split = json!({"1": {"date": opening(MONDAY), "numerator": 3.0, "denominator": 1.0}});
+        let split = json!({"1": {"date": opening(MONDAY), "splitRatio": "3:1"}});
         let answers = move |_: &str| Ok(yahoo_answer(&[(FRIDAY, 5.0), (MONDAY, 5.0)], split.clone()));
         desk.run(&["AAA"], MONDAY.at(19, 0, 0, 0), false, &answers).unwrap();
-        let friday = &desk.day(FRIDAY).unwrap().bars["AAA"];
-        assert_eq!((friday.close, friday.volume), (15.0, Some(200.0)));
+        assert_eq!(desk.day(FRIDAY), None);
         assert_eq!(desk.day(MONDAY).unwrap().bars["AAA"].close, 5.0);
     }
 
