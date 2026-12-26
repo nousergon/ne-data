@@ -21,6 +21,7 @@ mod http;
 mod levels;
 mod members;
 mod merge;
+mod news;
 mod panel;
 mod past;
 mod portfolio;
@@ -63,6 +64,8 @@ enum Job {
     Portfolio,
     /// Read the newest price of the same symbols.
     Quotes,
+    /// Read the news of the last 24 hours, about the same symbols and by topic.
+    News,
     /// Collect the numbers in the companies' filings, for those that filed something new.
     Filings,
     /// Collect what big holders reported to have at the end of a quarter, one file for each day of filings.
@@ -139,6 +142,18 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             job.collect()
         }
         Job::Quotes => quotes::collect(&ask, &store, &portfolio, now.timestamp(), now.date(), id),
+        Job::News => {
+            let key = config::key(config.polygon_key_env.as_ref())?;
+            news::collect(
+                &ask,
+                &store,
+                &portfolio,
+                &config.news,
+                key.as_deref(),
+                now.timestamp(),
+                id,
+            )
+        }
         Job::Filings => {
             let filings = filings::Filings {
                 ask: &ask,

@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use jiff::civil::Date;
+use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use super::{ours, price};
 use crate::{
     bar::{Bar, Bars, Source},
     http::{Ask, Fault, Key},
+    news::Article,
     splits::Split,
 };
 
@@ -76,6 +77,22 @@ struct DividendRow {
     currency: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct NewsRow {
+    title: String,
+    publisher: Publisher,
+    published_utc: Timestamp,
+    article_url: String,
+    description: Option<String>,
+    #[serde(default)]
+    tickers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Publisher {
+    name: String,
+}
+
 /// Every split on the market that took effect in those days.
 pub fn splits(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<(String, Date, Split)>, Fault> {
     let mut rows: Vec<SplitRow> = pages(ask, key, "splits", "execution_date", from, to)?;
@@ -106,6 +123,24 @@ pub fn dividends(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<BTree
     Ok(found)
 }
 
+/// Everything that was published since then, about any stock.
+pub fn news(ask: &dyn Ask, key: &str, since: Timestamp) -> Result<Vec<Article>, Fault> {
+    let rows: Vec<NewsRow> = all(
+        ask,
+        key,
+        format!("{HOST}v2/reference/news?published_utc.gte={since:.0}&sort=published_utc&order=desc&limit=1000"),
+    )?;
+    let article = |row: NewsRow| Article {
+        title: row.title,
+        source: row.publisher.name,
+        published: row.published_utc,
+        excerpt: row.description.unwrap_or_default(),
+        url: row.article_url,
+        tickers: row.tickers.into_iter().map(ours).collect(),
+    };
+    Ok(rows.into_iter().map(article).collect())
+}
+
 fn pages<T: DeserializeOwned>(
     ask: &dyn Ask,
     key: &str,
@@ -114,10 +149,17 @@ fn pages<T: DeserializeOwned>(
     from: Date,
     to: Date,
 ) -> Result<Vec<T>, Fault> {
+    all(
+        ask,
+        key,
+        format!("{HOST}v3/reference/{list}?{by}.gte={from}&{by}.lte={to}&sort={by}&order=asc&limit=1000"),
+    )
+}
+
+/// The rows of a page and of all that follow it.
+fn all<T: DeserializeOwned>(ask: &dyn Ask, key: &str, first: String) -> Result<Vec<T>, Fault> {
     let mut found = Vec::new();
-    let mut next = Some(format!(
-        "{HOST}v3/reference/{list}?{by}.gte={from}&{by}.lte={to}&sort={by}&order=asc&limit=1000"
-    ));
+    let mut next = Some(first);
     // The key goes only to Polygon, wherever its answer points.
     while let Some(url) = next {
         if !url.starts_with(HOST) {

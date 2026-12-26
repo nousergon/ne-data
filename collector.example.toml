@@ -26,3 +26,8 @@ TNX = { yahoo = "^TNX", fred = "DGS10" }
 [indexes.sp500]
 fund = "https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-spy.xlsx"
 sectors = "https://en.wikipedia.org/w/index.php?title=List_of_S%26P_500_companies&action=raw"
+
+# News by topic: the RSS or Atom feeds of each source. The news of the portfolio needs no feeds here.
+[news.tech]
+"Ars Technica" = ["https://feeds.arstechnica.com/arstechnica/index"]
+TechCrunch = ["https://techcrunch.com/feed/"]

@@ -2,7 +2,7 @@
 
 Collects daily market data into plain [Parquet](https://parquet.apache.org) files, in a folder or an S3 bucket. Any tool can read them.
 
-**Status: being built.** It collects index members, daily prices, company filings and the reports of big holders, and computes one table from the prices. News comes next.
+**Status: being built.** It collects index members, daily prices, company filings, the reports of big holders and news, and computes one table from the prices.
 
 ## How it works
 
@@ -19,6 +19,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 - **Two runs at once are safe.** A file is saved only if nobody changed it since it was read.
 - **Index levels and rates**, such as the VIX: `levels.parquet`, each as one long series.
 - **For those who hold a stock**: name a list of symbols as `portfolio`, and each gets a file with its whole past as it was traded, with splits and dividends beside it. Exchange rates are kept the same way. Symbols from other countries are welcome here, such as `NESN.SW`. `quotes` reads the newest price of each.
+- **News** of the last 24 hours: `news.json`. Up to 30 stories about the stocks of the portfolio, taking turns so that one stock can't crowd out the others, and up to 15 for each topic whose feeds you name. No model chooses.
 - **Company filings**: `filings/{company}.parquet` has every number that a company filed with the SEC. Each has the time at which the SEC took it in, and the time at which we first saw it. A correction is a new row, so you can always ask what was known at some moment. If the SEC's own collection lacks a report, its numbers come from the report itself.
 - **Big holders** (form 13F): `holdings/{day}.parquet` has all reports of a day, with all holders and all papers.
 - **One command, at any time.** `prices` completes the last five weekdays, and for 30 days every day that still lacks something. In the evening it adds today from Yahoo. The next morning it replaces that with the settled prices from Polygon and FRED, which always win. If neither has a price, there is no row, and the file names the symbol. A run that failed is repaired by the next one.
@@ -32,7 +33,8 @@ Needs [rustup](https://rustup.rs) and `make`.
 2. Put symbols that are in no index in `symbols.txt` in that folder.
 3. `cargo run --release -- members`, then `cargo run --release -- prices`, then `cargo run --release -- panel` and `cargo run --release -- levels`
 4. For a portfolio: name the list in the settings, then `cargo run --release -- portfolio` after `prices`, and `cargo run --release -- quotes` as often as you like.
-5. For the SEC: `cargo run --release -- filings` and `cargo run --release -- holdings`. The first run of each takes some minutes. The SEC wants your name and address with each request, so set `sec_contact_env`.
+5. For the news: name some feeds in the settings, then `cargo run --release -- news`.
+6. For the SEC: `cargo run --release -- filings` and `cargo run --release -- holdings`. The first run of each takes some minutes. The SEC wants your name and address with each request, so set `sec_contact_env`.
 
 They log one JSON line per step, and exit with 1 if a source is down or more than 5% of the symbols have no price or no history. If the list of an index can't be had, its last one stays in use.
 
@@ -45,6 +47,7 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `freshness`: the newest table is older than the last weekday, or its last day is older than the last two.
 - `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.
 - `portfolio`: something on your list has had no price for seven days, or the job stopped.
+- `news`: there is none from today or yesterday.
 - `missing`: a symbol on your list has had no price for three days.
 
 Daily files, histories and levels:
@@ -71,7 +74,7 @@ The table:
 | `source` | `yahoo` is an evening price or from the past, `polygon` is settled |
 | `listed` | Whether the symbol is on your list today |
 
-`{run}-contributions.parquet` beside it says how much each member moved its index on the last day: `weight` at the close before, `return` and `contribution`, all as fractions.
+`{run}-contributions.parquet` beside it says how much each member moved its index on the last day: `weight` at the close before, `return` without dividends, and `contribution`, all as fractions.
 
 Portfolio, one file for each symbol in `portfolio/` and for each currency in `rates/`:
 
@@ -84,7 +87,9 @@ Portfolio, one file for each symbol in `portfolio/` and for each currency in `ra
 | `spin_off` | A part of the company went its own way that day, and the price fell by so many times. The number of shares stayed |
 | `source` | `polygon` is settled |
 
-To compare prices from before a split with those after it, divide them by all later `split` and `spin_off`. `portfolio.json` has the name, kind, sector, currency and last day of each symbol. In `quotes.json`, `at` is the time of the price: compare it with your clock, because an exchange can be closed.
+What one day brought, with dividends, is `(close + dividend) × split × spin_off ÷ the close before − 1`, where an empty field counts as nothing or as 1. A dividend is for each share of its own day, so after a split on that day. An invented example: a stock closes at 100. The next day one share becomes two, each pays 0.50, and it closes at 51. That is `(51 + 0.50) × 2 ÷ 100 − 1`, or 3%.
+
+If a symbol got nothing new, its `problem` in `portfolio.json` says why. A day without a price has no row, and one that comes late is added to its own day. `portfolio.json` has the name, kind, sector, currency and last day of each symbol. In `quotes.json`, `previous` is the close of `previous_day` in the shares of today, and `at` is the time of the price: compare it with your clock, because an exchange can be closed.
 
 Company filings, one row for each number in each filing:
 

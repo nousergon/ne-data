@@ -10,6 +10,7 @@ mod freshness;
 mod holdings;
 mod members;
 mod missing;
+mod news;
 mod portfolio;
 
 pub struct Stored<'a> {
@@ -28,6 +29,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("holdings", holdings::check),
     ("members", members::check),
     ("missing", missing::check),
+    ("news", news::check),
     ("portfolio", portfolio::check),
 ];
 
@@ -83,6 +85,7 @@ mod tests {
                     portfolio: None,
                     indexes: BTreeMap::new(),
                     levels: BTreeMap::new(),
+                    news: BTreeMap::new(),
                     history_start: crate::fake::WEDNESDAY,
                     polygon_key_env: None,
                     fred_key_env: None,

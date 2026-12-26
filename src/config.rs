@@ -6,6 +6,8 @@ use jiff::civil::Date;
 use serde::Deserialize;
 use url::Url;
 
+use crate::news::Topics;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -19,6 +21,8 @@ pub struct Config {
     pub indexes: BTreeMap<String, Index>,
     #[serde(default)]
     pub levels: BTreeMap<String, Level>,
+    #[serde(default)]
+    pub news: Topics,
     /// How far back a new symbol's history goes.
     pub history_start: Date,
     pub polygon_key_env: Option<String>,

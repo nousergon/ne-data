@@ -1,5 +1,6 @@
 //! Where the data comes from. Each source turns its own answer into what we keep, and names only days it really has.
 
+pub mod feed;
 pub mod fred;
 pub mod fund;
 pub mod polygon;

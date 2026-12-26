@@ -64,6 +64,8 @@ pub struct Entry {
     /// `None` if we never had a price.
     pub currency: Option<String>,
     pub last: Option<Date>,
+    /// Why there was nothing new in the last run.
+    pub problem: Option<String>,
     #[serde(flatten)]
     pub details: Details,
     /// When we asked for the details.
@@ -119,11 +121,7 @@ impl Job<'_> {
         let store = self.past.store;
         let mut overview = overview(store)?.unwrap_or_default();
         let mut problems = Vec::new();
-        let mut failed = BTreeSet::new();
-        let mut note = |symbol: &str, problem: String| {
-            warn!(symbol, problem, "nothing new");
-            failed.insert(symbol.to_owned());
-        };
+        let mut failed = BTreeMap::new();
 
         let mut lasts = BTreeMap::new();
         match self.past.read(Some(&self.portfolio.home)) {
@@ -135,7 +133,7 @@ impl Job<'_> {
                     };
                     match done {
                         Ok(last) => _ = lasts.insert(past.ticker, (DOLLAR.to_owned(), last)),
-                        Err(problem) => note(&past.ticker, problem),
+                        Err(problem) => note(&mut failed, &past.ticker, problem),
                     }
                 }
             }
@@ -144,7 +142,7 @@ impl Job<'_> {
         for (symbol, result) in self.yahoo(&self.portfolio.abroad, FOLDER, |symbol| symbol.to_owned()) {
             match result {
                 Ok(found) => _ = lasts.insert(symbol, found),
-                Err(problem) => note(&symbol, problem),
+                Err(problem) => note(&mut failed, &symbol, problem),
             }
         }
 
@@ -152,8 +150,10 @@ impl Job<'_> {
         overview.symbols.retain(|symbol, _| wanted.contains(symbol));
         for symbol in &wanted {
             let entry = overview.symbols.entry((*symbol).clone()).or_default();
-            if let Some((currency, last)) = lasts.remove(*symbol) {
-                (entry.currency, entry.last) = (Some(currency), Some(last));
+            entry.problem = failed.get(*symbol).cloned();
+            match lasts.remove(*symbol) {
+                Some((currency, last)) => (entry.currency, entry.last) = (Some(currency), Some(last)),
+                None => _ = entry.problem.get_or_insert("no source has a price".into()),
             }
         }
         let currencies = overview.symbols.values().filter_map(|entry| entry.currency.clone());
@@ -163,7 +163,7 @@ impl Job<'_> {
             let last = overview.rates.entry(currency.clone()).or_default();
             match result {
                 Ok(found) => *last = Some(found.1),
-                Err(problem) => note(&currency, problem),
+                Err(problem) => note(&mut failed, &currency, problem),
             }
         }
         self.add_details(&mut overview)?;
@@ -265,6 +265,11 @@ impl Job<'_> {
         }
         Ok(())
     }
+}
+
+fn note(failed: &mut BTreeMap<String, String>, symbol: &str, problem: String) {
+    warn!(symbol, problem, "nothing new");
+    failed.insert(symbol.to_owned(), problem);
 }
 
 /// Takes the splits out again that a past has in it.
