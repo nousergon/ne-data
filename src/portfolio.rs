@@ -333,11 +333,11 @@ impl Traded {
     /// Everything as it was traded, with the days that only `held` has.
     fn rows(self, held: Rows) -> Rows {
         let mut rows = held;
-        // The new answer says nothing about the splits from before it begins.
-        let first = self.bars.keys().next().copied();
-        let is_older = |day: Date| first.is_none_or(|first| day <= first);
-        let older = rows.iter().filter(|(day, _)| is_older(**day));
-        let older: Vec<_> = older.map(|(day, row)| (*day, row.split, row.spin_off)).collect();
+        // The new answer says nothing about the splits from before it begins or after it ends.
+        let ends = self.bars.keys().next().zip(self.bars.keys().next_back());
+        let is_outside = |day: &Date| ends.is_none_or(|(first, last)| day <= first || day > last);
+        let outside = rows.iter().filter(|(day, _)| is_outside(day));
+        let outside: Vec<_> = outside.map(|(day, row)| (*day, row.split, row.spin_off)).collect();
         for row in rows.values_mut() {
             (row.split, row.spin_off) = (None, None);
         }
@@ -369,7 +369,7 @@ impl Traded {
                 }
             }
         }
-        for (day, split, spin_off) in older {
+        for (day, split, spin_off) in outside {
             if let Some(row) = rows
                 .get_mut(&day)
                 .filter(|row| row.split.is_none() && row.spin_off.is_none())
@@ -523,7 +523,14 @@ mod tests {
                 bars: [(MONDAY, bar(51.0))].into(),
                 events: BTreeMap::new(),
             };
-            assert_eq!(seen(&later.rows(rows)), split);
+            let rows = later.rows(rows);
+            assert_eq!(seen(&rows), split);
+            // And one ends before it.
+            let earlier = Traded {
+                bars: [(THURSDAY, bar(100.0))].into(),
+                events: BTreeMap::new(),
+            };
+            assert_eq!(seen(&earlier.rows(rows)), split);
         }
     }
 
