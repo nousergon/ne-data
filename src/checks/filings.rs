@@ -24,6 +24,8 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
         Some(day) if *day < since => problems.push(format!("the newest list of filings is from {day}")),
         Some(_) => {}
     }
+    let unread = progress.unread.range(..since);
+    problems.extend(unread.map(|day| format!("the list of filings of {day} can't be had")));
     let late = progress.waiting.iter().filter(|(_, filing)| filing.listed < since);
     problems.extend(late.map(|(accession, filing)| {
         format!(
@@ -82,11 +84,12 @@ mod tests {
         let waiting = json!({"a": {"company": 1, "form": "10-Q", "listed": "2026-02-27"}});
         let progress = json!({"run": "", "written_at": "2026-03-09T12:00:00Z", "read": [FRIDAY], "waiting": waiting,
             "newest": {"1": old, "2": abroad}, "without_company": ["CCC"],
-            "failing": {"3": "2026-02-27", "4": FRIDAY}});
+            "unread": ["2026-02-26", FRIDAY], "failing": {"3": "2026-02-27", "4": FRIDAY}});
         desk.store.write("filings.json", progress.to_string().into()).unwrap();
         assert_eq!(
             desk.check(check, MONDAY),
             [
+                "the list of filings of 2026-02-26 can't be had",
                 "the numbers of 10-Q a of company 1 are late",
                 "the SEC names no company for CCC",
                 "the filings of company 3 can't be had since 2026-02-27",

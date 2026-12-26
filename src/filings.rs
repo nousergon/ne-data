@@ -18,8 +18,8 @@ use crate::{
 
 const FILE: &str = "filings.json";
 const FOLDER: &str = "filings";
-/// How long a list that isn't there yet is asked for again, in days.
-const PATIENCE: i64 = 30;
+/// How far back a first run reads the lists, in days. Each company's whole past comes with the company.
+const FIRST: i64 = 30;
 /// A filing that the SEC no longer names after so many days was taken back.
 const TAKEN_BACK: i64 = 4;
 /// Reports for a year or a quarter, at home and from abroad. An amendment has `/A` behind it.
@@ -55,8 +55,11 @@ struct Answer {
 pub struct Progress {
     pub run: String,
     pub written_at: Timestamp,
-    /// The days of the last month whose lists we have read.
+    /// The days whose lists we have read. Every run reads those that are missing since the first.
     pub read: BTreeSet<Date>,
+    /// The days whose lists couldn't be had.
+    #[serde(default)]
+    pub unread: BTreeSet<Date>,
     /// The filings whose numbers we don't have yet.
     pub waiting: BTreeMap<String, Waiting>,
     /// The newest report of each company that we have numbers of.
@@ -214,12 +217,13 @@ impl Filings<'_> {
         progress: &mut Progress,
         problems: &mut Vec<String>,
     ) {
-        let since = self.today.saturating_sub(PATIENCE.days());
-        progress.read.retain(|day| *day >= since);
+        let first = self.today.saturating_sub(FIRST.days());
+        let since = progress.read.first().map_or(first, |read| first.min(*read));
         let lists = match sec.lists(since, self.today) {
             Ok(lists) => lists,
             Err(fault) => return problems.push(format!("the lists of filings: {fault}")),
         };
+        progress.unread.clear();
         for (day, list) in &lists {
             if progress.read.contains(day) {
                 continue;
@@ -239,7 +243,10 @@ impl Filings<'_> {
                     }));
                     progress.read.insert(*day);
                 }
-                Err(fault) => problems.push(format!("the list of {day}: {fault}")),
+                Err(fault) => {
+                    progress.unread.insert(*day);
+                    problems.push(format!("the list of {day}: {fault}"));
+                }
             }
         }
     }
@@ -492,6 +499,22 @@ mod tests {
         desk.filed[0].2 = true;
         desk.run(FRIDAY).unwrap();
         assert!(progress(&desk.store).unwrap().waiting.is_empty());
+    }
+
+    #[test]
+    fn a_list_that_failed_for_a_month_is_never_read() {
+        let mut desk = Desk::new();
+        desk.filed = vec![("a", THURSDAY, true)];
+        desk.run(THURSDAY).unwrap();
+        desk.filed.push(("b", FRIDAY, true));
+        let answers = |url: &str| match url {
+            _ if url.ends_with("20260306.idx") => Err(Fault::Failed("test", "is down".into())),
+            _ => desk.answer(url),
+        };
+        desk.run_against(&Fake(&answers), MONDAY).unwrap_err();
+        assert_eq!(progress(&desk.store).unwrap().unread, [FRIDAY].into());
+        desk.run(FRIDAY.saturating_add(60.days())).unwrap();
+        assert_eq!(desk.seen().len(), 2);
     }
 
     #[test]

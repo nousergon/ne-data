@@ -45,7 +45,7 @@ pub struct Holdings<'a> {
     pub run: &'a str,
 }
 
-/// Which days we have. A day that isn't in here is fetched if it is asked for.
+/// Which days we have. Every run fetches those that are missing since the first.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
     run: String,
@@ -58,6 +58,9 @@ pub struct Day {
     pub reports: usize,
     /// Reports that are on the SEC's list, and that we couldn't get or read. Every run tries them again.
     pub missing: BTreeSet<String>,
+    /// The day's list couldn't be had, or its file couldn't be written. Every run tries it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
     /// Reports that the SEC took back.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub taken_back: BTreeSet<String>,
@@ -88,34 +91,28 @@ impl Holdings<'_> {
     pub fn collect(&self, days: i64) -> Result<(), String> {
         let sec = Sec::new(self.ask, &self.contact);
         let mut progress = progress(self.store)?;
-        let unfinished = progress.days.iter().filter(|(_, day)| !day.missing.is_empty());
-        let unfinished: BTreeSet<Date> = unfinished.map(|(day, _)| *day).collect();
         let asked = self.today.saturating_sub(days.days());
-        let since = unfinished.first().map_or(asked, |first| asked.min(*first));
+        let since = progress.days.keys().next().map_or(asked, |first| asked.min(*first));
         let lists = sec
             .lists(since, self.today)
             .map_err(|fault| format!("the lists of filings: {fault}"))?;
         let mut problems = Vec::new();
         for (day, list) in lists {
-            if !(unfinished.contains(&day) || day >= asked && !progress.days.contains_key(&day)) {
+            let whole = |day: &Day| day.missing.is_empty() && !day.failed;
+            if progress.days.get(&day).is_some_and(whole) {
                 continue;
             }
             let state = progress.days.entry(day).or_default();
-            match self.day(&sec, day, &list, state) {
-                Ok(()) => {
-                    progress.run = self.run.into();
-                    progress.written_at = self.now;
-                    let file = serde_json::to_vec(&progress).map_err(|e| e.to_string())?;
-                    self.store.write(FILE, file.into())?;
-                }
-                Err(problem) => {
-                    // It may be in the file and not in here. The next run sees that.
-                    if state.reports == 0 && state.missing.is_empty() {
-                        progress.days.remove(&day);
-                    }
-                    problems.push(format!("{day}: {problem}"));
-                    continue;
-                }
+            // A report may be in the day's file and not in here. The next run sees that.
+            let result = self.day(&sec, day, &list, state);
+            state.failed = result.is_err();
+            progress.run = self.run.into();
+            progress.written_at = self.now;
+            let file = serde_json::to_vec(&progress).map_err(|e| e.to_string())?;
+            self.store.write(FILE, file.into())?;
+            if let Err(problem) = result {
+                problems.push(format!("{day}: {problem}"));
+                continue;
             }
             let Some(state) = progress.days.get(&day) else { continue };
             let all = state.reports + state.missing.len();
@@ -349,6 +346,30 @@ mod tests {
             .iter()
             .map(|all| all.unwrap().as_primitive::<UInt64Type>().values().to_vec());
         assert_eq!(holders.collect::<Vec<_>>(), [vec![7], vec![8, 9]]);
+    }
+
+    #[test]
+    fn a_day_whose_list_failed_is_skipped_for_ever() {
+        let desk = Desk::new();
+        let job = |ask: &dyn Ask, today: Date| {
+            let job = Holdings {
+                ask,
+                store: &desk.store,
+                contact: String::new(),
+                now: Timestamp::UNIX_EPOCH,
+                today,
+                run: "test",
+            };
+            job.collect(30)
+        };
+        let answers = |url: &str| match url {
+            _ if url.ends_with("index.json") => Ok(json!({"directory": {"item": [{"name": "master.20260305.idx"}]}})),
+            _ => Err(Fault::Failed("test", "is down".into())),
+        };
+        job(&Fake(&answers), FRIDAY).unwrap_err();
+        assert!(progress(&desk.store).unwrap().days[&THURSDAY].failed);
+        let (fine, day) = desk.run(FRIDAY.saturating_add(20.weeks()), Ok(()));
+        assert_eq!((fine, day.reports, day.failed), (true, 2, false));
     }
 
     #[test]
