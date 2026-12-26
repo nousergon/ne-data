@@ -114,6 +114,14 @@ impl Filings<'_> {
         let companies = self.companies(&sec, &mut progress, &mut problems)?;
         // One that left the person's own list. Should it come back, it is asked for anew.
         progress.companies.retain(|company, _| companies.contains(company));
+        if companies
+            .iter()
+            .any(|company| !progress.companies.contains_key(company))
+        {
+            // The newest lists can name a report of a new company that the SEC has nowhere else yet.
+            let since = self.today.saturating_sub(TAKEN_BACK.days());
+            progress.read.retain(|day| *day < since);
+        }
         for company in &companies {
             progress.companies.entry(*company).or_insert_with(|| State {
                 failing: Some(self.today),
@@ -557,18 +565,29 @@ mod tests {
 
     #[test]
     fn a_report_on_the_list_of_a_companys_first_day_is_forgotten() {
-        let mut desk = Desk::new();
-        desk.filed = vec![("a", THURSDAY, true)];
-        // It is on the list of the day, and nowhere else yet.
-        let empty = Desk::new();
-        let answers = |url: &str| match url {
-            _ if url.contains("companyfacts") || url.contains("submissions") => empty.answer(url),
-            _ => desk.answer(url),
-        };
-        desk.run_against(&Fake(&answers), THURSDAY).unwrap();
-        assert_eq!(desk.waiting(), ["a"]);
-        desk.run(FRIDAY).unwrap();
-        assert_eq!((desk.waiting().len(), desk.seen().len()), (0, 1));
+        for listed_before in [false, true] {
+            let mut desk = Desk::new();
+            desk.filed = vec![("a", THURSDAY, true)];
+            desk.run(THURSDAY).unwrap();
+            // The company is new, and the list of the day may have been read before.
+            let mut before = progress(&desk.store).unwrap();
+            before.companies.clear();
+            if !listed_before {
+                before.read.clear();
+            }
+            let before = serde_json::to_vec(&before).unwrap();
+            desk.store.write(FILE, before.into()).unwrap();
+            // The report is on that list, and nowhere else yet.
+            let empty = Desk::new();
+            let answers = |url: &str| match url {
+                _ if url.contains("companyfacts") || url.contains("submissions") => empty.answer(url),
+                _ => desk.answer(url),
+            };
+            desk.run_against(&Fake(&answers), FRIDAY).unwrap();
+            assert_eq!(desk.waiting(), ["a"]);
+            desk.run(FRIDAY).unwrap();
+            assert_eq!((desk.waiting().len(), desk.seen().len()), (0, 1));
+        }
     }
 
     #[test]
