@@ -416,6 +416,31 @@ mod tests {
             prices.collect(days)
         }
 
+        fn run_with_levels(
+            &self,
+            symbols: &[&str],
+            at: jiff::civil::DateTime,
+            answers: &Answers,
+            days: usize,
+            levels: &BTreeMap<String, Level>,
+        ) -> Result<(), String> {
+            let prices = Prices {
+                ask: &Fake(answers),
+                store: &self.store,
+                symbols: &Symbols {
+                    listed: symbols.iter().map(|s| (*s).to_owned()).collect(),
+                    ..Symbols::default()
+                },
+                levels,
+                polygon_key: None,
+                fred_key: Some(String::new()),
+                start: WEDNESDAY,
+                now: at.in_tz("America/New_York").unwrap(),
+                run: "test",
+            };
+            prices.collect(days)
+        }
+
         fn day(&self, day: Date) -> Option<PriceFile> {
             let file = self.store.read(&file_name(day)).unwrap()?;
             Some(PriceFile::from_parquet(file).unwrap())
@@ -634,6 +659,91 @@ mod tests {
         };
         let problem = desk.run(&["AAA"], MONDAY.at(6, 0, 0, 0), true, &answers).unwrap_err();
         assert!(problem.contains("2026-03-06: polygon answered 403"), "{problem}");
+        assert_eq!(desk.day(FRIDAY).unwrap().rows[&(FRIDAY, "AAA".to_owned())].close, 5.0);
+    }
+
+    fn fred_level(series: &str) -> Level {
+        serde_json::from_value(json!({ "fred": series })).unwrap()
+    }
+
+    fn fred_answer(days: &[(Date, f64)]) -> serde_json::Value {
+        let observations: Vec<_> = days
+            .iter()
+            .map(|(day, value)| json!({ "date": day.to_string(), "value": value.to_string() }))
+            .collect();
+        json!({ "observations": observations })
+    }
+
+    fn rates(levels: &[(&str, &str)]) -> BTreeMap<String, Level> {
+        levels.iter().map(|(name, series)| ((*name).to_owned(), fred_level(series))).collect()
+    }
+
+    #[test]
+    fn a_fred_rate_lands_beside_the_stock() {
+        let desk = Desk::new();
+        let levels = rates(&[("RATE", "TEST")]);
+        let answers = |url: &str| {
+            if url.contains("fred") {
+                Ok(fred_answer(&[(FRIDAY, 5.25)]))
+            } else {
+                Ok(yahoo_answer(&[(FRIDAY, 5.0)], json!({})))
+            }
+        };
+        desk.run_with_levels(&["AAA"], FRIDAY.at(19, 0, 0, 0), &answers, 1, &levels).unwrap();
+        let day = desk.day(FRIDAY).unwrap();
+        assert_eq!(day.rows[&(FRIDAY, "AAA".to_owned())].close, 5.0);
+        assert_eq!(day.rows[&(FRIDAY, "RATE".to_owned())].close, 5.25);
+    }
+
+    #[test]
+    fn a_rate_on_a_closed_day_alone_makes_no_trading_day() {
+        let desk = Desk::new();
+        let levels = rates(&[("RATE", "TEST")]);
+        let answers = |url: &str| {
+            if url.contains("fred") {
+                Ok(fred_answer(&[(THURSDAY, 5.25), (FRIDAY, 5.25)]))
+            } else {
+                // The exchange was closed on Friday, so Yahoo has only Thursday.
+                Ok(yahoo_answer(&[(THURSDAY, 5.0)], json!({})))
+            }
+        };
+        desk.run_with_levels(&["AAA"], FRIDAY.at(19, 0, 0, 0), &answers, 2, &levels).unwrap();
+        assert_eq!(desk.day(FRIDAY), None);
+        assert_eq!(desk.day(THURSDAY).unwrap().rows[&(THURSDAY, "AAA".to_owned())].close, 5.0);
+    }
+
+    #[test]
+    fn a_rate_on_a_closed_day_makes_a_day_without_a_stock() {
+        let desk = Desk::new();
+        let levels = rates(&[("RATE", "TEST")]);
+        let answers = |url: &str| {
+            if url.contains("fred") {
+                Ok(fred_answer(&[(FRIDAY, 5.25)]))
+            } else {
+                Ok(yahoo_answer(&[], json!({})))
+            }
+        };
+        desk.run_with_levels(&[], FRIDAY.at(19, 0, 0, 0), &answers, 1, &levels).unwrap();
+        let day = desk.day(FRIDAY).unwrap();
+        assert_eq!(day.rows.len(), 1);
+        assert_eq!(day.rows[&(FRIDAY, "RATE".to_owned())].close, 5.25);
+    }
+
+    #[test]
+    fn a_failed_rate_still_saves_the_stock_and_names_the_level() {
+        let desk = Desk::new();
+        let levels = rates(&[("RATE", "TEST")]);
+        let answers = |url: &str| {
+            if url.contains("fred") {
+                Err(Fault::Failed("fred", "answered 503".into()))
+            } else {
+                Ok(yahoo_answer(&[(FRIDAY, 5.0)], json!({})))
+            }
+        };
+        let problem = desk
+            .run_with_levels(&["AAA"], FRIDAY.at(19, 0, 0, 0), &answers, 1, &levels)
+            .unwrap_err();
+        assert!(problem.contains("RATE: fred answered 503"), "{problem}");
         assert_eq!(desk.day(FRIDAY).unwrap().rows[&(FRIDAY, "AAA".to_owned())].close, 5.0);
     }
 }
