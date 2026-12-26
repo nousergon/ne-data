@@ -9,7 +9,7 @@ use url::Url;
 use super::price;
 use crate::{
     bar::{Bar, Source},
-    http::{Ask, Fault},
+    http::{Ask, Fault, Key},
 };
 
 const NAME: &str = "yahoo";
@@ -95,7 +95,7 @@ pub fn bars(ask: &dyn Ask, symbol: &str, from: Date, today: Date) -> Result<Foun
     url.set_query(Some(&format!(
         "period1={start}&period2={end}&interval=1d&events=div%2Csplit"
     )));
-    let answer = match ask.json(NAME, url.as_str(), None) {
+    let answer = match ask.json(NAME, url.as_str(), Key::None) {
         Err(Fault::Unknown(_)) => {
             return Ok(Found {
                 bars: BTreeMap::new(),

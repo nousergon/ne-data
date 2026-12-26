@@ -62,6 +62,8 @@ struct Draft {
     held: Option<PriceFile>,
     bars: Bars,
     disputed: Vec<String>,
+    /// A source has a price for it, even one that we can't use.
+    open: bool,
 }
 
 impl Prices<'_> {
@@ -72,8 +74,7 @@ impl Prices<'_> {
         let mut drafts = Vec::new();
         for day in self.days(days) {
             match self.settle(day, &mut problems) {
-                Ok(Some(draft)) => drafts.push(draft),
-                Ok(None) => info!(%day, "the exchange was closed"),
+                Ok(draft) => drafts.push(draft),
                 Err(problem) => problems.push(format!("{day}: {problem}")),
             }
         }
@@ -112,8 +113,8 @@ impl Prices<'_> {
         self.symbols.listed.iter().chain(self.levels.keys())
     }
 
-    /// What we hold of that day, and what Polygon says once the day has ended. `None` if the exchange was closed.
-    fn settle(&self, day: Date, problems: &mut Vec<String>) -> Result<Option<Draft>, String> {
+    /// What we hold of that day, and what Polygon says once the day has ended.
+    fn settle(&self, day: Date, problems: &mut Vec<String>) -> Result<Draft, String> {
         let name = file_name(day);
         let held = match self.store.read(&name)? {
             Some(file) => Some(PriceFile::from_parquet(file).map_err(|e| format!("can't read {name}: {e}"))?),
@@ -123,14 +124,15 @@ impl Prices<'_> {
         let bars = rows.map(|((_, symbol), bar)| (symbol.clone(), bar.clone())).collect();
         let mut draft = Draft {
             day,
-            held,
             bars,
+            open: held.is_some(),
             disputed: Vec::new(),
+            held,
         };
         if let Some(key) = self.polygon_key.as_ref().filter(|_| day < self.now.date()) {
             match polygon::day(self.ask, key, day) {
-                Ok(all) if all.is_empty() => return Ok(None),
                 Ok(mut all) => {
+                    draft.open = !all.is_empty();
                     all.retain(|symbol, _| {
                         self.symbols.listed.contains(symbol) || self.symbols.departed.contains(symbol)
                     });
@@ -140,7 +142,7 @@ impl Prices<'_> {
                 Err(fault) => problems.push(format!("{day}: {fault}")),
             }
         }
-        Ok(Some(draft))
+        Ok(draft)
     }
 
     fn settle_levels(&self, drafts: &mut [Draft], problems: &mut Vec<String>) {
@@ -185,6 +187,9 @@ impl Prices<'_> {
         for (symbol, answer) in answers {
             match answer {
                 Ok(mut found) => {
+                    for draft in &mut *drafts {
+                        draft.open |= found.bars.contains_key(&draft.day);
+                    }
                     let last_split = found.splits.last().copied();
                     // What Yahoo has from before a split may not be as traded, so it stays a gap.
                     for draft in drafts.iter_mut().filter(|draft| Some(draft.day) >= last_split) {
@@ -227,9 +232,10 @@ impl Prices<'_> {
             held,
             bars,
             disputed,
+            open,
         } = draft;
         let wanted = self.wanted().count().max(1) as f64;
-        if bars.is_empty() && 1.0 - unanswered.len() as f64 / wanted >= ENOUGH {
+        if !open && 1.0 - unanswered.len() as f64 / wanted >= ENOUGH {
             info!(%day, "no source has a price, so the exchange was closed");
             return Ok(());
         }
@@ -348,7 +354,8 @@ mod tests {
         let desk = Desk::new();
         let split = json!({"1": {"date": opening(MONDAY), "splitRatio": "3:1"}});
         let answers = move |_: &str| Ok(yahoo_answer(&[(FRIDAY, 5.0), (MONDAY, 5.0)], split.clone()));
-        desk.run(&["AAA"], MONDAY.at(19, 0, 0, 0), false, &answers).unwrap();
+        // Friday was no holiday, so the run says that it is missing.
+        desk.run(&["AAA"], MONDAY.at(19, 0, 0, 0), false, &answers).unwrap_err();
         assert_eq!(desk.day(FRIDAY), None);
         assert_eq!(desk.day(MONDAY).unwrap().rows[&(MONDAY, "AAA".to_owned())].close, 5.0);
     }

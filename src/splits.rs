@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use jiff::{ToSpan, civil::Date};
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     http::{Ask, Fault},
+    securities::Name,
     sources::polygon,
     store::Store,
 };
@@ -15,6 +16,8 @@ use crate::{
 const FILE: &str = "splits.json";
 /// Vendors correct and complete the last days.
 const AGAIN: i64 = 30;
+/// Splits are announced ahead, so a day on which the vendor is down does no harm.
+const AHEAD: i64 = 14;
 /// Below this a split can't be told from an ordinary day.
 const VISIBLE: f64 = 0.15;
 
@@ -67,6 +70,8 @@ pub struct Splits {
     /// We have asked for every split up to this day.
     through: Option<Date>,
     by_symbol: BTreeMap<String, BTreeMap<Date, Split>>,
+    /// The vendor named them once and no longer does.
+    withdrawn: BTreeMap<String, BTreeMap<Date, Split>>,
 }
 
 impl Splits {
@@ -80,11 +85,16 @@ impl Splits {
     /// Asks for what is new, and saves it.
     pub fn update(&mut self, ask: &dyn Ask, key: &str, store: &Store, start: Date, today: Date) -> Result<(), String> {
         let from = self.through.map_or(start, |day| day.saturating_sub(AGAIN.days()));
-        let found = polygon::splits(ask, key, from, today).map_err(|fault: Fault| fault.to_string())?;
+        let found = polygon::splits(ask, key, from, today.saturating_add(AHEAD.days()))
+            .map_err(|fault: Fault| fault.to_string())?;
         info!(%from, found = found.len(), "splits");
-        // What the vendor took back is gone.
-        for days in self.by_symbol.values_mut() {
-            days.retain(|day, _| *day < from);
+        for (symbol, days) in &mut self.by_symbol {
+            let asked = days.split_off(&from);
+            let still = |day: &Date| found.iter().any(|(name, on, _)| name == symbol && on == day);
+            for (day, split) in asked.into_iter().filter(|(day, _)| !still(day)) {
+                warn!(symbol, %day, "the vendor took a split back");
+                self.withdrawn.entry(symbol.clone()).or_default().insert(day, split);
+            }
         }
         for (symbol, day, split) in found {
             self.by_symbol.entry(symbol).or_default().insert(day, split);
@@ -95,12 +105,15 @@ impl Splits {
         store.write(FILE, file.into())
     }
 
-    pub fn of(&self, symbol: &str) -> impl DoubleEndedIterator<Item = (Date, Split)> {
-        self.by_symbol
-            .get(symbol)
-            .into_iter()
-            .flatten()
-            .map(|(day, split)| (*day, *split))
+    /// The splits of one security under each of its names, and those that the vendor took back.
+    pub fn of(&self, names: &[Name]) -> [BTreeMap<Date, Split>; 2] {
+        [&self.by_symbol, &self.withdrawn].map(|list| {
+            let days = names.iter().flat_map(|name| {
+                let days = list.get(&name.ticker).into_iter().flatten();
+                days.filter(|(day, _)| name.on(**day))
+            });
+            days.map(|(day, split)| (*day, *split)).collect()
+        })
     }
 }
 

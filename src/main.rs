@@ -17,6 +17,8 @@ mod members;
 mod merge;
 mod panel;
 mod prices;
+mod raw;
+mod securities;
 mod sources;
 mod splits;
 mod store;
@@ -63,34 +65,28 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     let now = Timestamp::now().in_tz("America/New_York")?;
     let symbols = members::Symbols::read(&store, others, now.date())?;
     info!(symbols = symbols.listed.len(), "start");
-    match command.job {
+    let ask = raw::Recorder::new(http::Http::new())?;
+    let done = match command.job {
         Job::Members => {
             let ask = &http::Http::new();
-            Ok(members::collect(
-                ask,
-                &store,
-                &config.indexes,
-                now.timestamp(),
-                now.date(),
-                id,
-            )?)
+            members::collect(ask, &store, &config.indexes, now.timestamp(), now.date(), id)
         }
         Job::Prices { days } => {
             let prices = prices::Prices {
-                ask: &http::Http::new(),
+                ask: &ask,
                 store: &store,
                 symbols: &symbols,
                 levels: &config.levels,
                 polygon_key,
                 fred_key: config::key(config.fred_key_env.as_ref())?,
-                now,
+                now: now.clone(),
                 run: id,
             };
-            Ok(prices.collect(days)?)
+            prices.collect(days)
         }
         Job::Levels => {
             let levels = levels::Levels {
-                ask: &http::Http::new(),
+                ask: &ask,
                 store: &store,
                 levels: &config.levels,
                 fred_key: config::key(config.fred_key_env.as_ref())?,
@@ -99,11 +95,11 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
                 today: now.date(),
                 run: id,
             };
-            Ok(levels.build()?)
+            levels.build()
         }
         Job::Panel { days } => {
             let panel = panel::Panel {
-                ask: &http::Http::new(),
+                ask: &ask,
                 store: &store,
                 symbols: &symbols,
                 levels: config.levels.keys().collect(),
@@ -114,9 +110,12 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
                 today: now.date(),
                 run: id,
             };
-            Ok(panel.build()?)
+            panel.build()
         }
-    }
+    };
+    let kept = ask.save(&store, now.date(), id);
+    done?;
+    Ok(kept?)
 }
 
 /// One JSON line per event, each with the run it belongs to.

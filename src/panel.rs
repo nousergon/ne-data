@@ -1,4 +1,8 @@
-//! What readers use: every symbol's prices over a long window in the shares of its last day and with
+//! What readers use, published in three steps: new files that nobody reads yet, the checks, and only then a numbered
+//! record in `panel/published/` that names them. Readers take the newest record. Nothing is ever written over, so a
+//! reader's view at any moment is the newest record of that moment. Delta Lake commits a table the same way.
+//!
+//! The table has every symbol's prices over a long window in the shares of its last day and with
 //! dividends taken out, computed anew each time from the daily files, the histories and the splits.
 
 use std::{
@@ -8,19 +12,20 @@ use std::{
 
 use arrow::{
     array::{Array, BooleanArray, Date32Array, Float64Array, RecordBatch, StringArray},
-    datatypes::{DataType, Field, Schema},
+    datatypes::{Field, Schema},
 };
+use bytes::Bytes;
 use jiff::{Timestamp, ToSpan, civil::Date};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::{
-    bar::{Bar, day_number, parquet},
+    bar::{Bar, FileError, day_number, parquet},
     history::{Histories, Series},
     http::{Ask, at_once},
     members::Symbols,
     prices,
-    splits::Splits,
+    splits::{Split, Splits},
     store::Store,
 };
 
@@ -29,6 +34,9 @@ const JUMP: f64 = 1.5;
 /// Only new jumps are news.
 const RECENT: usize = 5;
 const ENOUGH: f64 = 0.95;
+const PUBLISHED: &str = "panel/published";
+/// Changes whenever a column does.
+const VERSION: u32 = 1;
 
 pub struct Panel<'a> {
     pub ask: &'a dyn Ask,
@@ -47,20 +55,55 @@ pub struct Panel<'a> {
 /// Inside the file, for the reader.
 #[derive(Debug, Default, Serialize)]
 struct About<'a> {
+    version: u32,
     run: &'a str,
     written_at: Timestamp,
     /// On our list, but without a price on the last day.
     missing: Vec<String>,
     /// A large move on one of the last days that no split explains.
     jumps: Vec<String>,
-    /// A vendor named a split that the prices don't show, so it isn't applied.
-    unseen_splits: Vec<String>,
     /// Their history could not be completed. The next run tries again.
     incomplete: Vec<String>,
 }
 
+/// A table that passed the checks.
+#[derive(Deserialize, Serialize)]
+struct Published {
+    version: u32,
+    /// Its last day.
+    day: Date,
+    run: String,
+    published_at: Timestamp,
+    prices: String,
+    adjustments: String,
+    /// The index members of that moment.
+    members: Option<String>,
+    rows: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Applied,
+    /// A vendor named a split that the prices don't show, so it isn't applied.
+    Unseen,
+    /// The vendor took it back.
+    Withdrawn,
+}
+
+/// What a split or a dividend does to all prices and volumes from before its day.
+struct Adjustment {
+    symbol: String,
+    day: Date,
+    kind: &'static str,
+    price: f64,
+    volume: f64,
+    state: State,
+}
+
 struct Row {
     day: Date,
+    /// Ours, which stays when the ticker changes.
+    id: String,
     symbol: String,
     bar: Bar,
     /// Dividing a price by it puts back the dividends paid since.
@@ -68,11 +111,12 @@ struct Row {
     listed: bool,
 }
 
-/// By symbol, as they were traded.
+/// By our id, as they were traded.
 type Collected = BTreeMap<String, BTreeMap<Date, Bar>>;
 
 impl Panel<'_> {
     pub fn build(&self) -> Result<(), String> {
+        let held = self.newest()?;
         let mut problem = None;
         let mut splits = Splits::read(self.store)?;
         if let Some(key) = &self.polygon_key {
@@ -86,7 +130,6 @@ impl Panel<'_> {
         let histories = Histories {
             ask: self.ask,
             store: self.store,
-            splits: &splits,
             sessions: &sessions,
             start: self.history_start,
             now: self.now,
@@ -94,29 +137,40 @@ impl Panel<'_> {
             run: self.run,
         };
         let symbols: Vec<_> = collected.iter().collect();
-        let series = at_once(&symbols, |(symbol, days)| {
-            let listed = self.symbols.listed.contains(*symbol);
-            (*symbol, listed, histories.series(symbol, days, listed))
+        let register = &self.symbols.securities;
+        let series = at_once(&symbols, |(id, days)| {
+            let ticker = register.ticker(id, self.today);
+            let listed = self.symbols.listed.contains(&ticker);
+            let [splits, withdrawn] = splits.of(&register.names(id));
+            let found = histories.series(id, listed.then_some(&ticker), days, &splits);
+            (*id, ticker, listed, splits, withdrawn, found)
         });
 
         let mut about = About {
+            version: VERSION,
             run: self.run,
             written_at: self.now,
             ..About::default()
         };
         let mut rows: Vec<Row> = Vec::new();
+        let mut adjustments = Vec::new();
         let from = last.saturating_sub(self.days.days());
         let recent = sessions[sessions.len().saturating_sub(RECENT)..]
             .first()
             .copied()
             .unwrap_or(last);
-        for (symbol, listed, (series, problem)) in series {
+        for (id, ticker, listed, splits, withdrawn, (series, problem)) in series {
+            let symbol = &ticker;
             if let Some(problem) = problem {
                 warn!(symbol, problem, "history incomplete");
                 about.incomplete.push(symbol.clone());
             }
-            let same = in_last_shares(symbol, &series, &splits, last, &mut about.unseen_splits);
-            let same = without_dividends(&same);
+            let same = in_last_shares(symbol, &series, &splits, last, &mut adjustments);
+            let taken_back = withdrawn
+                .into_iter()
+                .map(|(on, split)| adjustment(symbol, on, split, State::Withdrawn));
+            adjustments.extend(taken_back);
+            let same = without_dividends(symbol, &same, &mut adjustments);
             for ((_, (before, _)), (day, (after, _))) in same.range(..).zip(same.range(..).skip(1)) {
                 let times = after.close / before.close;
                 if *day >= recent && !(1.0 / JUMP..JUMP).contains(&times) {
@@ -128,6 +182,7 @@ impl Panel<'_> {
                     .filter(|(day, _)| *day > from)
                     .map(|(day, (bar, dividends))| Row {
                         day,
+                        id: id.clone(),
                         symbol: symbol.clone(),
                         bar,
                         dividends,
@@ -136,7 +191,10 @@ impl Panel<'_> {
             );
         }
         rows.sort_by(|a, b| (a.day, &a.symbol).cmp(&(b.day, &b.symbol)));
-        let priced = |symbol: &&String| collected.get(*symbol).is_some_and(|days| days.contains_key(&last));
+        let priced = |ticker: &&String| {
+            let days = collected.get(&register.id(ticker, self.today));
+            days.is_some_and(|days| days.contains_key(&last))
+        };
         about.missing = self
             .symbols
             .listed
@@ -144,39 +202,90 @@ impl Panel<'_> {
             .filter(|symbol| !priced(symbol))
             .cloned()
             .collect();
-        for list in [&mut about.incomplete, &mut about.jumps, &mut about.unseen_splits] {
-            list.sort();
-        }
+        about.incomplete.sort();
+        about.jumps.sort();
+        adjustments.sort_by(|a, b| (&a.symbol, a.day, a.kind).cmp(&(&b.symbol, b.day, b.kind)));
+        let unseen = adjustments
+            .iter()
+            .filter(|adjustment| adjustment.state == State::Unseen);
+        let unseen: Vec<String> = unseen
+            .map(|adjustment| format!("{} {}", adjustment.symbol, adjustment.day))
+            .collect();
 
         info!(%last, rows = rows.len(), symbols = symbols.len(), missing = about.missing.len(), "panel");
-        if !(about.jumps.is_empty() && about.unseen_splits.is_empty()) {
+        if !(about.jumps.is_empty() && unseen.is_empty()) {
             warn!(
                 jumps = about.jumps.join(", "),
-                unseen_splits = about.unseen_splits.join(", "),
+                unseen_splits = unseen.join(", "),
                 "look at these"
             );
         }
+        let mut new = Published {
+            version: VERSION,
+            day: last,
+            run: self.run.into(),
+            published_at: self.now,
+            prices: format!("panel/{last}/{}.parquet", self.run),
+            adjustments: format!("panel/{last}/{}-adjustments.parquet", self.run),
+            members: self.symbols.file.clone(),
+            rows: rows.len(),
+        };
+        self.store
+            .write(&new.prices, prices_file(&rows, &about).map_err(|e| e.to_string())?)?;
         self.store.write(
-            &format!("panel/{last}.parquet"),
-            file(&rows, &about).map_err(|e| e.to_string())?,
+            &new.adjustments,
+            adjustments_file(&adjustments, &about).map_err(|e| e.to_string())?,
         )?;
-        let incomplete = about.incomplete.len() as f64 / self.symbols.listed.len().max(1) as f64;
-        match problem {
-            Some(problem) => Err(format!("the splits are not up to date: {problem}")),
-            None if incomplete > 1.0 - ENOUGH => Err(format!("{} histories are incomplete", about.incomplete.len())),
-            None => Ok(()),
-        }
+        self.publish(&mut new, held, &about)?;
+        // The splits of the next days were known before, so the table is good, but somebody has to look.
+        problem.map_or(Ok(()), |problem| {
+            Err(format!("the splits are not up to date: {problem}"))
+        })
     }
 
-    fn newest_name(&self, symbol: String, day: Date) -> String {
-        let since = self.symbols.renames.iter().filter(|rename| rename.on > day);
-        since.fold(symbol, |symbol, rename| {
-            if rename.from == symbol {
-                rename.to.clone()
-            } else {
-                symbol
+    /// The number of the newest record, and the record.
+    fn newest(&self) -> Result<Option<(u32, Published)>, String> {
+        let Some(name) = self.store.list(PUBLISHED)?.pop() else {
+            return Ok(None);
+        };
+        let number = name.strip_suffix(".json").and_then(|number| number.parse().ok());
+        let number = number.ok_or_else(|| format!("{PUBLISHED}/{name} has no number"))?;
+        let file = self
+            .store
+            .read(&format!("{PUBLISHED}/{name}"))?
+            .ok_or_else(|| format!("{name} is gone"))?;
+        let record = serde_json::from_slice(&file).map_err(|e| format!("can't read {PUBLISHED}/{name}: {e}"))?;
+        Ok(Some((number, record)))
+    }
+
+    fn publish(&self, new: &mut Published, held: Option<(u32, Published)>, about: &About) -> Result<(), String> {
+        let too_many = |count: usize| count as f64 > self.symbols.listed.len() as f64 * (1.0 - ENOUGH);
+        let mut problems = Vec::new();
+        if too_many(about.missing.len()) {
+            problems.push(format!("{} symbols have no price on {}", about.missing.len(), new.day));
+        }
+        if too_many(about.incomplete.len()) {
+            problems.push(format!("{} histories are incomplete", about.incomplete.len()));
+        }
+        let number = held.as_ref().map_or(1, |(number, _)| number + 1);
+        if let Some((_, held)) = held {
+            if (new.rows as f64) < held.rows as f64 * ENOUGH {
+                problems.push(format!("it has {} rows and the last one has {}", new.rows, held.rows));
             }
-        })
+            if new.day < held.day {
+                problems.push(format!("it ends on {} and the last one on {}", new.day, held.day));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(format!("the new table isn't published: {}", problems.join("; ")));
+        }
+        new.published_at = Timestamp::now();
+        // If another run published since we began, the number is taken and this fails.
+        let record = serde_json::to_vec(new).map_err(|e| e.to_string())?;
+        self.store
+            .write(&format!("{PUBLISHED}/{number:08}.json"), record.into())?;
+        info!(day = %new.day, number, "published");
+        Ok(())
     }
 
     /// Every day we have, and every price on them.
@@ -186,9 +295,9 @@ impl Panel<'_> {
         for (day, file) in prices::files(self.store)? {
             sessions.push(day);
             for ((day, symbol), bar) in file.rows {
-                let symbol = self.newest_name(symbol, day);
                 if !self.levels.contains(&symbol) {
-                    collected.entry(symbol).or_default().insert(day, bar);
+                    let id = self.symbols.securities.id(&symbol, day);
+                    collected.entry(id).or_default().insert(day, bar);
                 }
             }
         }
@@ -200,86 +309,130 @@ impl Panel<'_> {
 fn in_last_shares(
     symbol: &str,
     series: &Series,
-    splits: &Splits,
+    splits: &BTreeMap<Date, Split>,
     last: Date,
-    unseen: &mut Vec<String>,
+    adjustments: &mut Vec<Adjustment>,
 ) -> BTreeMap<Date, Bar> {
     let mut same: BTreeMap<Date, (Bar, Date)> = series.clone();
-    for (on, split) in splits.of(symbol).filter(|(on, _)| *on <= last) {
+    for (&on, &split) in splits.range(..=last) {
         let traded = |(day, (bar, shares_of)): (&Date, &(Bar, Date))| (day == shares_of).then_some(bar.clone());
         let before = series.range(..on).next_back().and_then(traded);
         let after = series.range(on..).next().and_then(traded);
         // Without a price as traded on both sides, the older one is already in later shares.
-        let (Some(before), Some(after)) = (before, after) else {
-            continue;
+        let seen = match (before, after) {
+            (Some(before), Some(after)) => split.seen_between(before.close, after.open.unwrap_or(after.close)),
+            _ => true,
         };
-        if !split.seen_between(before.close, after.open.unwrap_or(after.close)) {
-            unseen.push(format!("{symbol} {on} {}:{}", split.to, split.from));
-            continue;
-        }
+        let state = if seen { State::Applied } else { State::Unseen };
+        adjustments.push(adjustment(symbol, on, split, state));
         let (price, shares) = split.factors();
-        for (bar, shares_of) in same.values_mut() {
-            if *shares_of < on {
-                *bar = bar.in_other_shares(price, shares);
-            }
+        for (bar, _) in same.values_mut().filter(|(_, shares_of)| seen && *shares_of < on) {
+            *bar = bar.in_other_shares(price, shares);
         }
     }
     same.into_iter().map(|(day, (bar, _))| (day, bar)).collect()
 }
 
+fn adjustment(symbol: &str, day: Date, split: Split, state: State) -> Adjustment {
+    let (price, shares) = split.factors();
+    Adjustment {
+        symbol: symbol.into(),
+        day,
+        kind: "split",
+        price,
+        volume: 1.0 / shares,
+        state,
+    }
+}
+
 /// Takes each dividend out of the prices before it, as if it had been invested in the same stock.
-fn without_dividends(series: &BTreeMap<Date, Bar>) -> BTreeMap<Date, (Bar, f64)> {
+fn without_dividends(
+    symbol: &str,
+    series: &BTreeMap<Date, Bar>,
+    adjustments: &mut Vec<Adjustment>,
+) -> BTreeMap<Date, (Bar, f64)> {
     let mut kept = 1.0;
-    let mut later: Option<&Bar> = None;
+    let mut later: Option<(Date, &Bar)> = None;
     let mut without = BTreeMap::new();
     for (day, bar) in series.iter().rev() {
-        let paid = later.and_then(|later| later.dividend).unwrap_or(0.0);
-        if paid < bar.close {
-            kept *= 1.0 - paid / bar.close;
+        if let Some((on, paid)) = later.and_then(|(on, later)| Some((on, later.dividend?)))
+            && paid < bar.close
+        {
+            let price = 1.0 - paid / bar.close;
+            kept *= price;
+            let symbol = symbol.to_owned();
+            adjustments.push(Adjustment {
+                symbol,
+                day: on,
+                kind: "dividend",
+                price,
+                volume: 1.0,
+                state: State::Applied,
+            });
         }
         without.insert(*day, (bar.in_other_shares(kept, 1.0), kept));
-        later = Some(bar);
+        later = Some((*day, bar));
     }
     without
 }
 
-fn file(rows: &[Row], about: &About) -> Result<bytes::Bytes, crate::bar::FileError> {
+/// The name, whether it can be empty, and the values.
+type Column = (&'static str, bool, Arc<dyn Array>);
+
+fn prices_file(rows: &[Row], about: &About) -> Result<Bytes, FileError> {
     let number = |pick: fn(&Bar) -> Option<f64>| -> Arc<dyn Array> {
         Arc::new(rows.iter().map(|row| pick(&row.bar)).collect::<Float64Array>())
     };
-    let columns: Vec<(&str, bool, Arc<dyn Array>)> = vec![
-        (
-            "trading_day",
-            false,
-            Arc::new(Date32Array::from_iter_values(
-                rows.iter().map(|row| day_number(row.day)),
-            )),
-        ),
-        (
-            "ticker",
-            false,
-            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| &row.symbol))),
-        ),
+    let columns = vec![
+        ("trading_day", false, days(rows.iter().map(|row| row.day))),
+        ("id", false, texts(rows.iter().map(|row| row.id.as_str()))),
+        ("ticker", false, texts(rows.iter().map(|row| row.symbol.as_str()))),
         ("open_raw", true, number(|bar| bar.open)),
         ("high_raw", true, number(|bar| bar.high)),
         ("low_raw", true, number(|bar| bar.low)),
         ("close_raw", false, number(|bar| Some(bar.close))),
         ("volume_raw", true, number(|bar| bar.volume)),
-        (
-            "dividends",
-            false,
-            Arc::new(rows.iter().map(|row| Some(row.dividends)).collect::<Float64Array>()),
-        ),
+        ("dividends", false, numbers(rows.iter().map(|row| row.dividends))),
         (
             "listed",
             false,
             Arc::new(rows.iter().map(|row| Some(row.listed)).collect::<BooleanArray>()),
         ),
     ];
-    let field = |(name, empty, column): &(&str, bool, Arc<dyn Array>)| -> Field {
-        let kind: DataType = column.data_type().clone();
-        Field::new(*name, kind, *empty)
+    file(columns, about)
+}
+
+fn adjustments_file(rows: &[Adjustment], about: &About) -> Result<Bytes, FileError> {
+    let state = |row: &Adjustment| match row.state {
+        State::Applied => "applied",
+        State::Unseen => "unseen",
+        State::Withdrawn => "withdrawn",
     };
+    let columns = vec![
+        ("ticker", false, texts(rows.iter().map(|row| row.symbol.as_str()))),
+        ("day", false, days(rows.iter().map(|row| row.day))),
+        ("kind", false, texts(rows.iter().map(|row| row.kind))),
+        ("price", false, numbers(rows.iter().map(|row| row.price))),
+        ("volume", false, numbers(rows.iter().map(|row| row.volume))),
+        ("state", false, texts(rows.iter().map(state))),
+    ];
+    file(columns, about)
+}
+
+fn days(days: impl Iterator<Item = Date>) -> Arc<dyn Array> {
+    Arc::new(Date32Array::from_iter_values(days.map(day_number)))
+}
+
+fn texts<'a>(texts: impl Iterator<Item = &'a str>) -> Arc<dyn Array> {
+    Arc::new(StringArray::from_iter_values(texts))
+}
+
+fn numbers(numbers: impl Iterator<Item = f64>) -> Arc<dyn Array> {
+    Arc::new(Float64Array::from_iter_values(numbers))
+}
+
+fn file(columns: Vec<Column>, about: &About) -> Result<Bytes, FileError> {
+    let field = |(name, empty, values): &Column| Field::new(*name, values.data_type().clone(), *empty);
     let schema = Arc::new(Schema::new(columns.iter().map(field).collect::<Vec<_>>()));
     let batch = RecordBatch::try_new(schema, columns.into_iter().map(|column| column.2).collect())?;
     parquet(&batch, &serde_json::to_string(about)?)
@@ -297,10 +450,8 @@ mod tests {
         bar::{PriceFile, Rows, Source},
         fake::*,
         http::Fault,
-        members::Rename,
+        securities::Securities,
     };
-
-    const WEDNESDAY: Date = jiff::civil::date(2026, 3, 4);
 
     struct Desk {
         _folder: TempDir,
@@ -343,20 +494,18 @@ mod tests {
                 .unwrap();
         }
 
-        /// The closing prices and volumes of one symbol in the newest panel, and what the panel says about itself.
-        fn build(&self, listed: &[&str], symbol: &str, answers: &Answers) -> (Vec<(f64, f64)>, Value) {
-            let renames = vec![Rename {
-                from: "OLD".into(),
-                to: "NEW".into(),
-                on: MONDAY,
-            }];
+        fn run(&self, listed: &[&str], answers: &Answers) -> Result<(), String> {
+            let mut securities = Securities::default();
+            for (ticker, cusip, day) in [("OLD", "1", FRIDAY), ("NEW", "1", MONDAY), ("OLD", "2", MONDAY)] {
+                securities.see(ticker, &[cusip.to_owned()], false, day).unwrap();
+            }
             let panel = Panel {
                 ask: &Fake(answers),
                 store: &self.store,
                 symbols: &Symbols {
                     listed: listed.iter().map(|s| (*s).to_owned()).collect(),
-                    departed: BTreeSet::new(),
-                    renames,
+                    securities,
+                    ..Symbols::default()
                 },
                 levels: BTreeSet::new(),
                 polygon_key: Some(String::new()),
@@ -364,17 +513,36 @@ mod tests {
                 days: 600,
                 now: Timestamp::UNIX_EPOCH,
                 today: MONDAY,
-                run: "test",
+                run: &uuid::Uuid::new_v4().to_string(),
             };
-            panel.build().unwrap();
-            let name = self.store.list("panel").unwrap().pop().unwrap();
-            let file = self.store.read(&format!("panel/{name}")).unwrap().unwrap();
+            panel.build()
+        }
+
+        /// The closing prices and volumes of one symbol in the newest panel, and what the panel says about itself.
+        fn build(&self, listed: &[&str], symbol: &str, answers: &Answers) -> (Vec<(f64, f64)>, Value) {
+            self.run(listed, answers).unwrap();
+            let name = self.store.list(PUBLISHED).unwrap().pop().unwrap();
+            let newest = self.store.read(&format!("{PUBLISHED}/{name}")).unwrap().unwrap();
+            let newest: Published = serde_json::from_slice(&newest).unwrap();
+            let file = self.store.read(&newest.prices).unwrap().unwrap();
             let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
             let about = reader.metadata().file_metadata().key_value_metadata().unwrap()[0]
                 .value
                 .clone()
                 .unwrap();
             let batch = reader.build().unwrap().next().unwrap().unwrap();
+            let mut about: Value = serde_json::from_str(&about).unwrap();
+            let file = self.store.read(&newest.adjustments).unwrap().unwrap();
+            let states = ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .build()
+                .unwrap()
+                .flat_map(|rows| {
+                    let rows = rows.unwrap();
+                    let states = rows.column_by_name("state").unwrap().as_string::<i32>();
+                    states.iter().map(|state| state.unwrap().to_owned()).collect::<Vec<_>>()
+                });
+            about["states"] = states.collect();
             let number = |name| {
                 batch
                     .column_by_name(name)
@@ -387,7 +555,7 @@ mod tests {
             let rows = rows
                 .map(|row| (number("close_raw")[row], number("volume_raw")[row]))
                 .collect();
-            (rows, serde_json::from_str(&about).unwrap())
+            (rows, about)
         }
     }
 
@@ -526,11 +694,15 @@ mod tests {
             };
             (day, empty)
         };
-        let paid = without_dividends(&BTreeMap::from([
-            day(THURSDAY, 8.0, Some(1.0)),
-            day(FRIDAY, 10.0, None),
-            day(MONDAY, 9.0, Some(1.0)),
-        ]));
+        let paid = without_dividends(
+            "AAA",
+            &BTreeMap::from([
+                day(THURSDAY, 8.0, Some(1.0)),
+                day(FRIDAY, 10.0, None),
+                day(MONDAY, 9.0, Some(1.0)),
+            ]),
+            &mut Vec::new(),
+        );
         let paid: Vec<_> = paid.values().map(|(bar, kept)| (bar.close, *kept)).collect();
         assert_eq!(paid, [(7.2, 0.9), (9.0, 0.9), (9.0, 1.0)]);
     }
@@ -548,37 +720,55 @@ mod tests {
         };
         let (prices, about) = desk.build(&["AAA", "BBB"], "AAA", &answers);
         assert_eq!(prices[0].0, 30.0);
-        assert_eq!(about["unseen_splits"], json!(["AAA 2026-03-09 2:1"]));
+        assert_eq!(about["states"], json!(["unseen"]));
         assert_eq!(about["jumps"], json!(["BBB 2026-03-09 x2.80"]));
     }
 
     #[test]
-    fn a_short_answer_replaces_a_long_history() {
+    fn a_new_answer_without_a_day_that_we_had_loses_it() {
         let desk = Desk::new(&[(FRIDAY, &[("AAA", 9.0)])]);
-        let long = |url: &str| {
-            let bars = [(WEDNESDAY, 7.0), (THURSDAY, 8.0), (FRIDAY, 9.0)];
+        let first = [(WEDNESDAY, 7.0), (THURSDAY, 8.0), (FRIDAY, 9.0)];
+        let answers = move |url: &str| {
             if url.contains("polygon") {
                 Ok(json!({}))
             } else {
-                Ok(yahoo_answer(&bars, json!({})))
+                Ok(yahoo_answer(&first, json!({})))
             }
         };
-        desk.build(&["AAA"], "AAA", &long);
-        // It was gone for a day, so the history is asked for again.
+        desk.build(&["AAA"], "AAA", &answers);
+        // It was gone for a day, so the history is asked for again. There was a split since, and Yahoo lacks Thursday.
         desk.add(FRIDAY, &[("BBB", 1.0)]);
-        desk.add(MONDAY, &[("AAA", 9.5)]);
-        let short = |url: &str| {
+        desk.add(MONDAY, &[("AAA", 4.5)]);
+        let second = [(WEDNESDAY, 3.5), (MONDAY, 4.5)];
+        let answers = move |url: &str| {
             if url.contains("polygon") {
                 Ok(json!({}))
             } else {
-                Ok(yahoo_answer(&[(MONDAY, 9.5)], json!({})))
+                Ok(yahoo_answer(&second, json!({})))
             }
         };
-        let listed: Vec<String> = (0..30).map(|n| format!("S{n}")).collect();
-        let listed: Vec<&str> = listed.iter().map(String::as_str).chain(["AAA"]).collect();
-        let (prices, about) = desk.build(&listed, "AAA", &short);
-        assert_eq!(prices.iter().map(|row| row.0).collect::<Vec<_>>(), [7.0, 8.0, 9.5]);
-        assert_eq!(about["incomplete"], json!(["AAA"]));
+        let prices = desk.build(&["AAA"], "AAA", &answers).0;
+        assert_eq!(prices.iter().map(|row| row.0).collect::<Vec<_>>(), [3.5, 4.0, 4.5]);
+    }
+
+    #[test]
+    fn a_poor_table_reaches_the_readers() {
+        let desk = Desk::new(&[(FRIDAY, &[("AAA", 9.0), ("BBB", 5.0)])]);
+        let answers = |url: &str| {
+            if url.contains("polygon") {
+                Ok(json!({}))
+            } else {
+                Ok(yahoo_answer(&[(FRIDAY, 9.0)], json!({})))
+            }
+        };
+        desk.run(&["AAA", "BBB"], &answers).unwrap();
+        desk.add(MONDAY, &[("AAA", 9.0)]);
+        let problem = desk.run(&["AAA", "BBB"], &answers).unwrap_err();
+        assert!(
+            problem.contains("isn't published: 1 symbols have no price"),
+            "{problem}"
+        );
+        assert_eq!(desk.store.list(PUBLISHED).unwrap(), ["00000001.json"]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::{
     bar::{About, Bar, PriceFile, Rows},
     http::Ask,
     sources::yahoo,
-    splits::{Split, Splits},
+    splits::Split,
     store::Store,
 };
 
@@ -21,7 +21,6 @@ const NEAR: i64 = 7;
 pub struct Histories<'a> {
     pub ask: &'a dyn Ask,
     pub store: &'a Store,
-    pub splits: &'a Splits,
     /// Every day that we have a file for.
     pub sessions: &'a [Date],
     pub start: Date,
@@ -35,14 +34,21 @@ pub type Series = BTreeMap<Date, (Bar, Date)>;
 
 impl Histories<'_> {
     /// Everything known about a symbol: the days we collected, and its history for those before.
-    pub fn series(&self, symbol: &str, days: &BTreeMap<Date, Bar>, listed: bool) -> (Series, Option<String>) {
-        let name = format!("history/{symbol}.parquet");
+    /// It is kept by our id, and asked for by today's ticker, which is `None` if the stock isn't on our list.
+    pub fn series(
+        &self,
+        id: &str,
+        ticker: Option<&str>,
+        days: &BTreeMap<Date, Bar>,
+        splits: &BTreeMap<Date, Split>,
+    ) -> (Series, Option<String>) {
+        let name = format!("history/{id}.parquet");
         let (held, problem) = match self.held(&name) {
-            Ok(held) if listed => match self.complete(symbol, &name, days, held.as_ref()) {
-                Ok(new) => (new.or(held), None),
-                Err(problem) => (held, Some(problem)),
+            Ok(held) => match ticker.map(|ticker| self.complete(ticker, &name, days, splits, held.as_ref())) {
+                Some(Ok(new)) => (new.or(held), None),
+                Some(Err(problem)) => (held, Some(problem)),
+                None => (held, None),
             },
-            Ok(held) => (held, None),
             Err(problem) => (None, Some(problem)),
         };
         let mut series = Series::new();
@@ -71,6 +77,7 @@ impl Histories<'_> {
         symbol: &str,
         name: &str,
         days: &BTreeMap<Date, Bar>,
+        splits: &BTreeMap<Date, Split>,
         held: Option<&PriceFile>,
     ) -> Result<Option<PriceFile>, String> {
         let Some(joined) = self.joined(days) else {
@@ -80,24 +87,27 @@ impl Histories<'_> {
             return Ok(None);
         }
         let mut found = yahoo::bars(self.ask, symbol, self.start, self.today).map_err(|fault| fault.to_string())?;
-        self.add_missed_splits(symbol, joined, &mut found);
+        add_missed_splits(symbol, splits.range(..=joined), &mut found);
         let found = found.bars;
         let both = days
             .range(joined..)
             .find_map(|(day, bar)| Some((*day, bar.close / found.get(day)?.close)));
         let (joined, times) = both.ok_or("no day that both we and Yahoo have")?;
-        let times = self.shares(symbol, joined, times);
-        let rows: Rows = found
-            .range(..joined)
-            .map(|(day, bar)| ((*day, symbol.to_owned()), bar.in_other_shares(times, times)))
-            .collect();
-        if let Some(held) = held.filter(|held| held.rows.len() * 95 > rows.len() * 100) {
-            return Err(format!(
-                "Yahoo sent {} days and we have {}, so ours stay",
-                rows.len(),
-                held.rows.len()
-            ));
+        let since = splits
+            .range(joined..)
+            .filter(|(on, _)| **on > joined)
+            .map(|(_, split)| split.ratio())
+            .product();
+        let times = shares(times, since);
+        let convert = |(day, bar): (&Date, &Bar)| (*day, bar.in_other_shares(times, times));
+        let mut bars: BTreeMap<Date, Bar> = found.range(..joined).map(convert).collect();
+        if let Some(held) = held {
+            keep_missed_days(&held.rows, joined, &mut bars)?;
         }
+        let rows: Rows = bars
+            .into_iter()
+            .map(|(day, bar)| ((day, symbol.to_owned()), bar))
+            .collect();
         info!(symbol, days = rows.len(), %joined, times, "new history");
         let about = About {
             run: self.run.into(),
@@ -119,51 +129,67 @@ impl Histories<'_> {
             .take_while(|day| days.contains_key(day))
             .last()
     }
+}
 
-    /// Yahoo leaves out some splits. A large one shows as a step in its prices, a small one is not on its list.
-    fn add_missed_splits(&self, symbol: &str, joined: Date, found: &mut yahoo::Found) {
-        for (on, split) in self.splits.of(symbol).filter(|(on, _)| *on <= joined) {
-            let before = found.bars.range(..on).next_back().map(|(_, bar)| bar.close);
-            let after = found
-                .bars
-                .range(on..)
-                .next()
-                .map(|(_, bar)| bar.open.unwrap_or(bar.close));
-            let (Some(before), Some(after)) = (before, after) else {
-                continue;
-            };
-            let near = on.saturating_sub(NEAR.days())..=on.saturating_add(NEAR.days());
-            let listed = found.splits.range(near).next().is_some();
-            // Yahoo writes some stock dividends as cash.
-            let as_cash = found.bars.get(&on).and_then(|bar| bar.dividend).unwrap_or(0.0);
-            let as_cash = as_cash / before >= 1.0 - 1.0 / split.ratio();
-            let missed = if split.visible() {
-                split.seen_between(before, after)
-            } else {
-                !listed && !as_cash
-            };
-            if missed {
-                info!(symbol, %on, from = split.from, to = split.to, "Yahoo missed this split");
-                let (price, shares) = split.factors();
-                for (_, bar) in found.bars.range_mut(..on) {
-                    *bar = bar.in_other_shares(price, shares);
-                }
+/// Yahoo can leave out a day that it had before. The nearest day that both have says how to count ours in the new
+/// shares.
+fn keep_missed_days(ours: &Rows, joined: Date, bars: &mut BTreeMap<Date, Bar>) -> Result<(), String> {
+    let both = |((day, _), old): (&(Date, String), &Bar)| {
+        let new = bars.get(day)?;
+        let volumes = old.volume.zip(new.volume).filter(|(old, new)| *old > 0.0 && *new > 0.0);
+        Some((
+            *day,
+            (new.close / old.close, volumes.map_or(1.0, |(old, new)| old / new)),
+        ))
+    };
+    let both: BTreeMap<Date, (f64, f64)> = ours.iter().filter_map(both).collect();
+    for ((day, _), bar) in ours.range(..(joined, String::new())) {
+        if !bars.contains_key(day) {
+            let nearest = both.range(day..).next().or_else(|| both.range(..day).next_back());
+            let (_, (price, shares)) = nearest.ok_or("the new answer has no day in common with our history")?;
+            bars.insert(*day, bar.in_other_shares(*price, *shares));
+        }
+    }
+    Ok(())
+}
+
+/// Yahoo leaves out some splits. A large one shows as a step in its prices, a small one is not on its list.
+fn add_missed_splits<'a>(symbol: &str, splits: impl Iterator<Item = (&'a Date, &'a Split)>, found: &mut yahoo::Found) {
+    for (on, split) in splits {
+        let before = found.bars.range(..on).next_back().map(|(_, bar)| bar.close);
+        let after = found
+            .bars
+            .range(on..)
+            .next()
+            .map(|(_, bar)| bar.open.unwrap_or(bar.close));
+        let (Some(before), Some(after)) = (before, after) else {
+            continue;
+        };
+        let near = on.saturating_sub(NEAR.days())..=on.saturating_add(NEAR.days());
+        let listed = found.splits.range(near).next().is_some();
+        // Yahoo writes some stock dividends as cash.
+        let as_cash = found.bars.get(on).and_then(|bar| bar.dividend).unwrap_or(0.0);
+        let as_cash = as_cash / before >= 1.0 - 1.0 / split.ratio();
+        let missed = if split.visible() {
+            split.seen_between(before, after)
+        } else {
+            !listed && !as_cash
+        };
+        if missed {
+            info!(symbol, %on, from = split.from, to = split.to, "Yahoo missed this split");
+            let (price, shares) = split.factors();
+            for (_, bar) in found.bars.range_mut(..on) {
+                *bar = bar.in_other_shares(price, shares);
             }
         }
     }
+}
 
-    /// How to turn Yahoo's prices into those that were traded on that day. Yahoo may or may not have applied the
-    /// splits since then, so the price that we have from that day decides.
-    fn shares(&self, symbol: &str, day: Date, measured: f64) -> f64 {
-        let since: f64 = self
-            .splits
-            .of(symbol)
-            .filter(|(on, _)| *on > day)
-            .map(|(_, split)| Split::ratio(split))
-            .product();
-        [1.0, since]
-            .into_iter()
-            .find(|times| (measured / times - 1.0).abs() < SAME)
-            .unwrap_or(measured)
-    }
+/// How to turn Yahoo's prices into those that were traded on a day. Yahoo may or may not have applied the splits since
+/// then, so the price that we have from that day decides.
+fn shares(measured: f64, since: f64) -> f64 {
+    [1.0, since]
+        .into_iter()
+        .find(|times| (measured / times - 1.0).abs() < SAME)
+        .unwrap_or(measured)
 }

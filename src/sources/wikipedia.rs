@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use url::Url;
 
 use super::ours;
-use crate::http::{Ask, Fault};
+use crate::http::{Ask, Fault, Key};
 
 const NAME: &str = "wikipedia";
 /// The sector and the industry within it, by symbol.
@@ -28,7 +28,7 @@ const SECTORS: [&str; 11] = [
 
 /// `url` is the page's source text.
 pub fn sectors(ask: &dyn Ask, url: &Url) -> Result<Sectors, Fault> {
-    let page = ask.get(NAME, url.as_str(), None)?;
+    let page = ask.get(NAME, url.as_str(), Key::None)?;
     let found = read(&String::from_utf8_lossy(&page));
     if found.is_empty() {
         return Err(Fault::Failed(NAME, "has no table of companies there".into()));

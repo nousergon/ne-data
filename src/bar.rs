@@ -12,7 +12,10 @@ use jiff::{Timestamp, ToSpan, civil::Date};
 use parquet::{
     arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
     basic::{Compression, ZstdLevel},
-    file::{metadata::KeyValue, properties::WriterProperties},
+    file::{
+        metadata::KeyValue,
+        properties::{WriterProperties, WriterPropertiesBuilder},
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -118,10 +121,13 @@ pub fn day_number(day: Date) -> i32 {
     (day.duration_since(FIRST).as_hours() / 24) as i32
 }
 
+pub fn compressed() -> WriterPropertiesBuilder {
+    WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::default()))
+}
+
 /// A file that says what it is in the metadata entry `collector`.
 pub fn parquet(rows: &RecordBatch, about: &str) -> Result<Bytes, FileError> {
-    let properties = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+    let properties = compressed()
         .set_key_value_metadata(Some(vec![KeyValue::new(ABOUT.into(), about.to_owned())]))
         .build();
     let mut writer = ArrowWriter::try_new(Vec::new(), rows.schema(), Some(properties))?;

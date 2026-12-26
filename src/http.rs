@@ -20,12 +20,20 @@ pub enum Fault {
     Failed(&'static str, String),
 }
 
+/// Never part of the address, so whoever writes that down doesn't write down a key.
+#[derive(Clone, Copy)]
+pub enum Key<'a> {
+    None,
+    Bearer(&'a str),
+    Parameter(&'static str, &'a str),
+}
+
 /// What the sources need, so that a test can answer in place of the internet.
 pub trait Ask: Sync {
-    fn get(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Bytes, Fault>;
+    fn get(&self, service: &'static str, url: &str, key: Key) -> Result<Bytes, Fault>;
 
-    fn json(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Value, Fault> {
-        let answer = self.get(service, url, bearer)?;
+    fn json(&self, service: &'static str, url: &str, key: Key) -> Result<Value, Fault> {
+        let answer = self.get(service, url, key)?;
         serde_json::from_slice(&answer).map_err(|_| Fault::Failed(service, "sent something that isn't JSON".into()))
     }
 }
@@ -62,13 +70,15 @@ impl Http {
 }
 
 impl Ask for Http {
-    fn get(&self, service: &'static str, url: &str, bearer: Option<&str>) -> Result<Bytes, Fault> {
+    fn get(&self, service: &'static str, url: &str, key: Key) -> Result<Bytes, Fault> {
         let mut problem = String::new();
         for attempt in 0..TRIES {
-            let mut request = self.0.get(url);
-            if let Some(key) = bearer {
-                request = request.header("Authorization", format!("Bearer {key}"));
-            }
+            let request = self.0.get(url);
+            let request = match key {
+                Key::None => request,
+                Key::Bearer(key) => request.header("Authorization", format!("Bearer {key}")),
+                Key::Parameter(name, key) => request.query(name, key),
+            };
             let mut wait = Duration::from_secs(1 << attempt);
             match request.call() {
                 Ok(mut answer) => {
@@ -137,7 +147,7 @@ mod tests {
             "HTTP/1.1 503 x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
         ]);
-        assert_eq!(Http::new().json("test", &address, None), Ok(serde_json::json!({})));
+        assert_eq!(Http::new().json("test", &address, Key::None), Ok(serde_json::json!({})));
     }
 
     #[test]
@@ -146,7 +156,7 @@ mod tests {
             "HTTP/1.1 403 x\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
         ]);
         let fault = Http::new()
-            .json("test", &format!("{address}/?api_key=secret"), None)
+            .json("test", &format!("{address}/?api_key=secret"), Key::None)
             .unwrap_err();
         assert_eq!(fault.to_string(), "test answered 403");
     }

@@ -8,7 +8,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use super::{ours, price};
 use crate::{
     bar::{Bar, Bars, Source},
-    http::{Ask, Fault},
+    http::{Ask, Fault, Key},
     splits::Split,
 };
 
@@ -36,7 +36,7 @@ struct Row {
 /// Empty when the exchange was closed that day.
 pub fn day(ask: &dyn Ask, key: &str, day: Date) -> Result<Bars, Fault> {
     let url = format!("{HOST}v2/aggs/grouped/locale/us/market/stocks/{day}?adjusted=false&include_otc=false");
-    let answer = Answer::deserialize(ask.json(NAME, &url, Some(key))?).map_err(|_| unreadable())?;
+    let answer = Answer::deserialize(ask.json(NAME, &url, Key::Bearer(key))?).map_err(|_| unreadable())?;
     let bar = |row: Row| {
         let bar = Bar {
             open: Some(price(row.o)),
@@ -123,7 +123,7 @@ fn pages<T: DeserializeOwned>(
         if !url.starts_with(HOST) {
             return Err(unreadable());
         }
-        let page: Page<T> = Page::deserialize(ask.json(NAME, &url, Some(key))?).map_err(|_| unreadable())?;
+        let page: Page<T> = Page::deserialize(ask.json(NAME, &url, Key::Bearer(key))?).map_err(|_| unreadable())?;
         found.extend(page.results);
         next = page.next_url;
     }

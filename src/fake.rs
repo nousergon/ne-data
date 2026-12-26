@@ -4,9 +4,10 @@ use bytes::Bytes;
 use jiff::civil::Date;
 use serde_json::{Value, json};
 
-use crate::http::{Ask, Fault};
+use crate::http::{Ask, Fault, Key};
 
-/// Thursday, Friday and Monday, with the weekend between them.
+/// Four trading days in a row, with a weekend before the last.
+pub const WEDNESDAY: Date = jiff::civil::date(2026, 3, 4);
 pub const THURSDAY: Date = jiff::civil::date(2026, 3, 5);
 pub const FRIDAY: Date = jiff::civil::date(2026, 3, 6);
 pub const MONDAY: Date = jiff::civil::date(2026, 3, 9);
@@ -16,7 +17,7 @@ pub type Answers = dyn Fn(&str) -> Result<Value, Fault> + Sync;
 pub struct Fake<'a>(pub &'a Answers);
 
 impl Ask for Fake<'_> {
-    fn get(&self, _: &'static str, url: &str, _: Option<&str>) -> Result<Bytes, Fault> {
+    fn get(&self, _: &'static str, url: &str, _: Key) -> Result<Bytes, Fault> {
         Ok((self.0)(url)?.to_string().into())
     }
 }

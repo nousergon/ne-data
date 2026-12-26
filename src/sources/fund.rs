@@ -9,7 +9,7 @@ use url::Url;
 
 use super::ours;
 use crate::{
-    http::{Ask, Fault},
+    http::{Ask, Fault, Key},
     members::Member,
 };
 
@@ -19,7 +19,7 @@ const COLUMNS: [&str; 6] = ["Name", "Ticker", "Identifier", "SEDOL", "Weight", "
 /// Without cash and other holdings that have no ticker. Those are a fraction of a percent.
 pub fn holdings(ask: &dyn Ask, index: &str, url: &Url) -> Result<Vec<Member>, Fault> {
     let unreadable = |what: &str| Fault::Failed(NAME, format!("sent a file without {what}"));
-    let file = ask.get(NAME, url.as_str(), None)?;
+    let file = ask.get(NAME, url.as_str(), Key::None)?;
     let mut book = Xlsx::new(Cursor::new(file)).map_err(|_| unreadable("a workbook"))?;
     let sheet = book
         .worksheet_range_at(0)
@@ -65,9 +65,9 @@ pub fn holdings(ask: &dyn Ask, index: &str, url: &Url) -> Result<Vec<Member>, Fa
             industry: None,
             weight: row.get(weight)?.as_f64()?,
             as_of,
-            ids: [identifier, sedol]
+            ids: [("CUSIP", identifier), ("SEDOL", sedol)]
                 .into_iter()
-                .filter_map(|at| filled(text(row.get(at))))
+                .filter_map(|(kind, at)| Some(format!("{kind} {}", filled(text(row.get(at)))?)))
                 .collect(),
         })
     };

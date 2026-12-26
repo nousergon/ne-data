@@ -6,12 +6,16 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 
 ## How it works
 
-- **Who is in an index**: `members/2026-03-06.json`, read anew every day, with sector, industry and weight. Prices follow it: a new member has its whole past the same day, and one that left keeps its files. `renames.json` joins the two names of a stock whose ticker changed.
+- **Who is in an index**: `members/2026-03-06T221500Z.json`, read anew every day, with sector, industry and weight. Prices follow it: a new member has its whole past the same day, and one that left keeps its files. No list is ever written over.
+- **A stock is more than its ticker.** Tickers change, and are used again by other companies. `securities.json` gives each stock an id of our own, with the dates of its tickers and of its outside identifiers.
 - **One file per day**: `prices/2026-03-06.parquet`, one row per symbol. It holds the prices as they were traded that day. A later split changes nothing in it.
 - **Each file says what is wrong with it.** The metadata entry `collector` names the symbols that are missing and those on which two sources disagree. Nothing is ever filled in with another day's number.
-- **A new symbol gets its past once**: `history/ABC.parquet`, from Yahoo. When a symbol leaves your list, all its files stay.
+- **A new symbol gets its past once**: `history/{id}.parquet`, from Yahoo. A day that we had is never lost to a newer answer. When a symbol leaves your list, all its files stay.
 - **One list of splits**: `splits.json`. A split that the prices don't show is named and not applied.
-- **Readers get a computed table**: `panel/2026-03-06.parquet`, every symbol over the last 600 days, with splits and dividends taken out. It is made anew each time, so there is nothing to repair.
+- **Readers get a computed table**: every symbol over the last 600 days, with splits and dividends taken out. It is made anew each time, so there is nothing to repair. A second file lists each adjustment.
+- **Only good tables are published.** A finished table gets the next numbered record in `panel/published/`. The record with the highest number names the files to read. If too much is missing there is no new record, and readers keep the last good table. Tables and records are never changed, so you can always see what was in use at some moment.
+- **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when.
+- **Two runs at once are safe.** A file is saved only if nobody changed it since it was read.
 - **Index levels and rates**, such as the VIX: `levels.parquet`, each as one long series.
 - **One command, at any time.** `prices` completes the last five weekdays. In the evening it adds today from Yahoo. The next morning it replaces that with the settled prices from Polygon and FRED. A run that failed is repaired by the next one.
 - **One symbol can't stop the others.** A stock can join or leave the list at any time. What was collected stays.
@@ -25,6 +29,8 @@ Needs [rustup](https://rustup.rs) and `make`.
 3. `cargo run --release -- members`, then `cargo run --release -- prices`, then `cargo run --release -- panel` and `cargo run --release -- levels`
 
 They log one JSON line per step, and exit with 1 if a source is down or more than 5% of the symbols have no price or no history. If the list of an index can't be had, its last one stays in use.
+
+One folder is for one exchange calendar: a day without any price counts as a holiday for all symbols.
 
 Daily files, histories and levels:
 
@@ -42,7 +48,8 @@ The table:
 
 | Column | |
 | --- | --- |
-| `trading_day`, `ticker` | |
+| `trading_day`, `id` | |
+| `ticker` | Its newest one, on all days |
 | `open_raw`, `high_raw`, `low_raw`, `close_raw` | In the shares of the last day, as if each dividend had been invested in the same stock |
 | `volume_raw` | In the shares of the last day |
 | `dividends` | Divide a price by it to put the dividends back |

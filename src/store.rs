@@ -1,7 +1,10 @@
-//! Where the files are: a folder or an S3 bucket. A file is replaced whole or not at all.
+//! Where the files are: a folder or an S3 bucket. A file is replaced whole or not at all, and only
+//! by a run that has read what it replaces. So two runs at once can't erase each other's work.
+
+use std::{collections::BTreeMap, sync::Mutex};
 
 use bytes::Bytes;
-use object_store::{ObjectStore, ObjectStoreExt, path::Path};
+use object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
 use tokio::runtime::{Builder, Runtime};
 use url::Url;
 
@@ -9,6 +12,8 @@ pub struct Store {
     files: Box<dyn ObjectStore>,
     root: Path,
     runtime: Runtime,
+    /// What each file was when we read it.
+    versions: Mutex<BTreeMap<String, UpdateVersion>>,
 }
 
 impl Store {
@@ -23,7 +28,12 @@ impl Store {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { files, root, runtime })
+        Ok(Self {
+            files,
+            root,
+            runtime,
+            versions: Mutex::default(),
+        })
     }
 
     fn path(&self, name: &str) -> Path {
@@ -32,11 +42,27 @@ impl Store {
 
     /// `None` when there is no such file.
     pub fn read(&self, name: &str) -> Result<Option<Bytes>, String> {
-        let read = async { self.files.get(&self.path(name)).await?.bytes().await };
+        let read = async {
+            let found = self.files.get(&self.path(name)).await?;
+            let version = UpdateVersion {
+                e_tag: found.meta.e_tag.clone(),
+                version: found.meta.version.clone(),
+            };
+            Ok((found.bytes().await?, version))
+        };
         match self.runtime.block_on(read) {
-            Ok(file) => Ok(Some(file)),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Ok((file, version)) => {
+                self.remember(name, version);
+                Ok(Some(file))
+            }
+            Err(Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(format!("can't read {name}: {e}")),
+        }
+    }
+
+    fn remember(&self, name: &str, version: UpdateVersion) {
+        if let Ok(mut versions) = self.versions.lock() {
+            versions.insert(name.to_owned(), version);
         }
     }
 
@@ -56,8 +82,61 @@ impl Store {
         Ok(names)
     }
 
+    /// Fails if the file is there and we haven't read it, or if it changed since we did.
     pub fn write(&self, name: &str, file: Bytes) -> Result<(), String> {
-        let write = self.runtime.block_on(self.files.put(&self.path(name), file.into()));
-        write.map(drop).map_err(|e| format!("can't write {name}: {e}"))
+        let read = self
+            .versions
+            .lock()
+            .ok()
+            .and_then(|versions| versions.get(name).cloned());
+        let path = self.path(name);
+        let write = async {
+            let Some(read) = read else {
+                return self.files.put_opts(&path, file.into(), PutMode::Create.into()).await;
+            };
+            match self
+                .files
+                .put_opts(&path, file.clone().into(), PutMode::Update(read.clone()).into())
+                .await
+            {
+                // A folder can't do both in one step, but it has one user.
+                Err(Error::NotImplemented { .. }) if self.files.head(&path).await?.e_tag == read.e_tag => {
+                    self.files.put(&path, file.into()).await
+                }
+                Err(Error::NotImplemented { .. }) => Err(Error::Precondition {
+                    path: name.into(),
+                    source: "changed".into(),
+                }),
+                other => other,
+            }
+        };
+        match self.runtime.block_on(write) {
+            Ok(written) => {
+                self.remember(name, written.into());
+                Ok(())
+            }
+            Err(Error::AlreadyExists { .. } | Error::Precondition { .. }) => {
+                Err(format!("another run changed {name}, so ours isn't saved: run it again"))
+            }
+            Err(e) => Err(format!("can't write {name}: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_runs_at_once_erase_each_others_work() {
+        let folder = tempfile::tempdir().unwrap();
+        let open = || Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let (first, second) = (open(), open());
+        first.write("day", "one".into()).unwrap();
+        second.write("day", "two".into()).unwrap_err();
+        second.read("day").unwrap();
+        first.write("day", "one, longer".into()).unwrap();
+        second.write("day", "two".into()).unwrap_err();
+        assert_eq!(first.read("day").unwrap().unwrap(), "one, longer");
     }
 }

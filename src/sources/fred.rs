@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::{
     bar::{Bar, Source},
-    http::{Ask, Fault},
+    http::{Ask, Fault, Key},
 };
 
 const NAME: &str = "fred";
@@ -27,9 +27,9 @@ struct Row {
 pub fn level(ask: &dyn Ask, key: &str, series: &str, from: Date, to: Date) -> Result<BTreeMap<Date, Bar>, Fault> {
     let url = format!(
         "https://api.stlouisfed.org/fred/series/observations?series_id={series}&observation_start={from}\
-         &observation_end={to}&file_type=json&api_key={key}"
+         &observation_end={to}&file_type=json"
     );
-    let answer = Answer::deserialize(ask.json(NAME, &url, None)?)
+    let answer = Answer::deserialize(ask.json(NAME, &url, Key::Parameter("api_key", key))?)
         .map_err(|_| Fault::Failed(NAME, "sent something we can't read".into()))?;
     let bar = |row: Row| {
         // A holiday is a row with the value ".".

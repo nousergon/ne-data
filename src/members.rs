@@ -10,12 +10,12 @@ use tracing::{info, warn};
 use crate::{
     config::Index,
     http::Ask,
+    securities::Securities,
     sources::{fund, wikipedia},
     store::Store,
 };
 
 const FOLDER: &str = "members";
-const RENAMES: &str = "renames.json";
 /// The prices of a stock that left are collected for so many more days, because somebody may still hold it.
 const FAREWELL: i64 = 60;
 /// An index changes a few members at a time. A list that lost more than this is a broken file.
@@ -47,20 +47,14 @@ struct List {
     members: Vec<Member>,
 }
 
-/// The same security under a new name, from that day on.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Rename {
-    pub from: String,
-    pub to: String,
-    pub on: Date,
-}
-
 #[derive(Default)]
 pub struct Symbols {
     pub listed: BTreeSet<String>,
     /// They left a short while ago. Nobody misses them if they have no price.
     pub departed: BTreeSet<String>,
-    pub renames: Vec<Rename>,
+    pub securities: Securities,
+    /// The list that this comes from.
+    pub file: Option<String>,
 }
 
 impl Symbols {
@@ -69,7 +63,8 @@ impl Symbols {
         let mut symbols = Self {
             listed: others,
             departed: BTreeSet::new(),
-            renames: renames(store)?,
+            securities: Securities::read(store)?,
+            file: None,
         };
         let files = store.list(FOLDER)?;
         let Some((newest, older)) = files.split_last() else {
@@ -78,16 +73,18 @@ impl Symbols {
         symbols
             .listed
             .extend(list(store, newest)?.members.into_iter().map(|member| member.symbol));
-        let since = format!("{}.json", today.saturating_sub(FAREWELL.days()));
+        let since = today.saturating_sub(FAREWELL.days()).to_string();
         for name in older.iter().filter(|name| **name >= since) {
             symbols
                 .departed
                 .extend(list(store, name)?.members.into_iter().map(|member| member.symbol));
         }
-        let renamed = |symbol: &String| symbols.renames.iter().any(|rename| rename.from == *symbol);
-        symbols
-            .departed
-            .retain(|symbol| !symbols.listed.contains(symbol) && !renamed(symbol));
+        // A stock that has a new name isn't gone.
+        let newest = &symbols.securities;
+        symbols.departed.retain(|symbol| {
+            !symbols.listed.contains(symbol) && newest.ticker(&newest.id(symbol, today), today) == *symbol
+        });
+        symbols.file = Some(format!("{FOLDER}/{}", files[files.len() - 1]));
         Ok(symbols)
     }
 }
@@ -96,13 +93,6 @@ fn list(store: &Store, name: &str) -> Result<List, String> {
     let name = format!("{FOLDER}/{name}");
     let file = store.read(&name)?.ok_or_else(|| format!("{name} is gone"))?;
     serde_json::from_slice(&file).map_err(|e| format!("can't read {name}: {e}"))
-}
-
-fn renames(store: &Store) -> Result<Vec<Rename>, String> {
-    match store.read(RENAMES)? {
-        Some(file) => serde_json::from_slice(&file).map_err(|e| format!("can't read {RENAMES}: {e}")),
-        None => Ok(Vec::new()),
-    }
 }
 
 /// Reads the list of each index, and saves today's. An index whose list can't be had keeps its members.
@@ -146,7 +136,6 @@ pub fn collect(
     members.sort_by(|a, b| (&a.symbol, &a.index).cmp(&(&b.symbol, &b.index)));
 
     if !members.is_empty() {
-        let new = renamed(&before, &members, today);
         let names = |members: &[Member]| -> BTreeSet<String> { members.iter().map(|m| m.symbol.clone()).collect() };
         let (old, all) = (names(&before), names(&members));
         let without_sector = members
@@ -166,20 +155,17 @@ pub fn collect(
             members = all.len(),
             joined = file.joined.join(" "),
             left = file.left.join(" "),
-            renamed = new
-                .iter()
-                .map(|r| format!("{} to {}", r.from, r.to))
-                .collect::<Vec<_>>()
-                .join(", "),
             without_sector = file.without_sector.join(" "),
             "members"
         );
-        if !new.is_empty() {
-            let mut all = renames(store)?;
-            all.extend(new);
-            store.write(RENAMES, serde_json::to_vec(&all).map_err(|e| e.to_string())?.into())?;
+        let mut register = Securities::read(store)?;
+        for member in &file.members {
+            let stayed = old.contains(&member.symbol);
+            problems.extend(register.see(&member.symbol, &member.ids, stayed, today).err());
         }
-        let name = format!("{FOLDER}/{today}.json");
+        register.write(store)?;
+        // The time is part of the name, so a list is never written over and the newest is the last.
+        let name = format!("{FOLDER}/{}.json", now.strftime("%Y-%m-%dT%H%M%SZ"));
         store.write(&name, serde_json::to_vec(&file).map_err(|e| e.to_string())?.into())?;
     }
     if problems.is_empty() {
@@ -211,23 +197,6 @@ fn add_sectors(members: &mut [Member], sectors: &wikipedia::Sectors) {
     }
 }
 
-/// A symbol that is gone, and a new one that has the same identifier.
-fn renamed(before: &[Member], now: &[Member], on: Date) -> Vec<Rename> {
-    let is_in = |list: &[Member], symbol: &str| list.iter().any(|member| member.symbol == symbol);
-    let gone = before.iter().filter(|member| !is_in(now, &member.symbol));
-    let to = |old: &Member| {
-        let same = |new: &&Member| !is_in(before, &new.symbol) && new.ids.iter().any(|id| old.ids.contains(id));
-        let new = now.iter().find(same)?;
-        warn!(from = old.symbol, to = new.symbol, "renamed");
-        Some(Rename {
-            from: old.symbol.clone(),
-            to: new.symbol.clone(),
-            on,
-        })
-    };
-    gone.filter_map(to).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,20 +213,6 @@ mod tests {
             as_of: THURSDAY,
             ids: vec![id.into()],
         }
-    }
-
-    #[test]
-    fn a_new_ticker_counts_as_another_company() {
-        let before = [member("OLD", "1"), member("SAME", "2"), member("GONE", "3")];
-        let now = [member("NEW", "1"), member("SAME", "2"), member("OTHER", "4")];
-        assert_eq!(
-            renamed(&before, &now, FRIDAY),
-            [Rename {
-                from: "OLD".into(),
-                to: "NEW".into(),
-                on: FRIDAY
-            }]
-        );
     }
 
     #[test]
