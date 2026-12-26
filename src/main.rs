@@ -10,9 +10,12 @@ mod bar;
 mod checks;
 mod config;
 mod dividends;
+mod facts;
 #[cfg(test)]
 mod fake;
+mod filings;
 mod history;
+mod holdings;
 mod http;
 mod levels;
 mod members;
@@ -52,6 +55,14 @@ enum Job {
         #[arg(long, default_value_t = 600)]
         days: i64,
     },
+    /// Collect the numbers in the companies' filings, for those that filed something new.
+    Filings,
+    /// Collect what big holders reported to have at the end of a quarter, one file for each day of filings.
+    Holdings {
+        /// How far back it looks for days that we lack, in calendar days.
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+    },
     /// Look for what no single run can see, such as a job that stopped. It only reads.
     Check,
 }
@@ -69,6 +80,9 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     let symbols = members::Symbols::read(&store, others, now.date())?;
     info!(symbols = symbols.listed.len(), "start");
     let ask = raw::Recorder::new(http::Http::new())?;
+    let contact = || -> Result<String, String> {
+        config::key(config.sec_contact_env.as_ref())?.ok_or("the settings name no contact for the SEC".into())
+    };
     let done = match command.job {
         Job::Members => members::collect(&ask, &store, &config.indexes, now.timestamp(), id),
         Job::Prices { days } => {
@@ -111,6 +125,28 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
                 run: id,
             };
             panel.build()
+        }
+        Job::Filings => {
+            let filings = filings::Filings {
+                ask: &ask,
+                store: &store,
+                contact: contact()?,
+                now: now.timestamp(),
+                today: now.date(),
+                run: id,
+            };
+            filings.collect()
+        }
+        Job::Holdings { days } => {
+            let holdings = holdings::Holdings {
+                ask: &ask,
+                store: &store,
+                contact: contact()?,
+                now: now.timestamp(),
+                today: now.date(),
+                run: id,
+            };
+            holdings.collect(days)
         }
         Job::Check => checks::run(&checks::Stored {
             store: &store,

@@ -26,6 +26,8 @@ pub enum Key<'a> {
     None,
     Bearer(&'a str),
     Parameter(&'static str, &'a str),
+    /// Who asks, for a service that wants to know. It is private too.
+    Contact(&'a str),
 }
 
 /// What the sources need, so that a test can answer in place of the internet.
@@ -78,6 +80,7 @@ impl Ask for Http {
                 Key::None => request,
                 Key::Bearer(key) => request.header("Authorization", format!("Bearer {key}")),
                 Key::Parameter(name, key) => request.query(name, key),
+                Key::Contact(who) => request.header("User-Agent", who),
             };
             let mut wait = Duration::from_secs(1 << attempt);
             match request.call() {

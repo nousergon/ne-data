@@ -20,6 +20,9 @@ use crate::{
 /// Answers are compressed in groups of this size, so that a long run fits in memory.
 const GROUP: usize = 16 << 20;
 
+/// The SEC keeps these for ever, each at an address of its own, and they never change.
+const PERMANENT: &str = "https://www.sec.gov/Archives/edgar/data/";
+
 struct Answer {
     at: Timestamp,
     source: &'static str,
@@ -41,7 +44,9 @@ pub struct Recorder<A> {
 impl<A: Ask> Ask for Recorder<A> {
     fn get(&self, source: &'static str, url: &str, key: Key) -> Result<Bytes, Fault> {
         let body = self.ask.get(source, url, key)?;
-        if let Ok(mut kept) = self.kept.lock() {
+        if !url.starts_with(PERMANENT)
+            && let Ok(mut kept) = self.kept.lock()
+        {
             // The key isn't part of the address, so it isn't in here.
             kept.waiting.push(Answer {
                 at: Timestamp::now(),

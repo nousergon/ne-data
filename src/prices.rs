@@ -7,7 +7,7 @@ use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use tracing::{info, warn};
 
 use crate::{
-    bar::{About, Bar, Bars, PriceFile, Rows},
+    bar::{About, Bar, Bars, PriceFile, Rows, Source},
     config::Level,
     http::{Ask, Fault, at_once},
     members::Symbols,
@@ -24,6 +24,8 @@ const ENOUGH: f64 = 0.95;
 const FOLDER: &str = "prices";
 /// For so many days, a day that isn't complete is asked for again.
 const PATIENCE: i64 = 30;
+/// So many days are collected together, and saved together.
+const AT_ONCE: usize = 25;
 
 pub struct Prices<'a> {
     pub ask: &'a dyn Ask,
@@ -71,7 +73,6 @@ impl Prices<'_> {
     /// never fails a run: the file and the log name it, and the next runs try it again.
     pub fn collect(&self, days: usize) -> Result<(), String> {
         let mut problems = Vec::new();
-        let mut drafts = Vec::new();
         let mut splits = Splits::read(self.store)?;
         if let Some(key) = &self.polygon_key {
             let updated = splits.update(self.ask, key, self.store, self.start, self.now.date());
@@ -82,25 +83,48 @@ impl Prices<'_> {
             Some(first) => self.unfinished(*first)?,
             None => Vec::new(),
         };
+        let mut days = Vec::new();
         for day in recent.into_iter().chain(older) {
-            match self.settle(day, &mut problems) {
-                Ok(draft) => drafts.push(draft),
-                Err(problem) => problems.push(format!("{day}: {problem}")),
+            if !self.is_final(day)? {
+                days.push(day);
             }
         }
-        self.settle_levels(&mut drafts, &mut problems);
-        let unanswered = self.fill_gaps(&mut drafts);
-        self.add_dividends(&mut drafts, &mut problems);
-        for draft in drafts {
-            let day = draft.day;
-            if let Err(problem) = self.finish(draft, &unanswered) {
-                problems.push(format!("{day}: {problem}"));
-            }
+        for days in days.chunks(AT_ONCE) {
+            self.complete(days, &mut problems);
         }
         if problems.is_empty() {
             Ok(())
         } else {
             Err(problems.join("; "))
+        }
+    }
+
+    /// Polygon's prices don't change after a month. So a long run that broke off goes on where it was.
+    fn is_final(&self, day: Date) -> Result<bool, String> {
+        if day >= self.now.date().saturating_sub(PATIENCE.days()) {
+            return Ok(false);
+        }
+        let held = self.held(day)?;
+        Ok(held.is_some_and(|file| file.rows.values().any(|bar| bar.source == Source::Polygon)))
+    }
+
+    /// Some days in a row, newest first. They are saved before the next ones begin.
+    fn complete(&self, days: &[Date], problems: &mut Vec<String>) {
+        let mut drafts = Vec::new();
+        for day in days {
+            match self.settle(*day, problems) {
+                Ok(draft) => drafts.push(draft),
+                Err(problem) => problems.push(format!("{day}: {problem}")),
+            }
+        }
+        self.settle_levels(&mut drafts, problems);
+        let unanswered = self.fill_gaps(&mut drafts);
+        self.add_dividends(&mut drafts, problems);
+        for draft in drafts {
+            let day = draft.day;
+            if let Err(problem) = self.finish(draft, &unanswered) {
+                problems.push(format!("{day}: {problem}"));
+            }
         }
     }
 
@@ -326,7 +350,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{bar::Source, fake::*};
+    use crate::fake::*;
 
     struct Desk {
         _folder: TempDir,
@@ -347,6 +371,17 @@ mod tests {
             polygon: bool,
             answers: &Answers,
         ) -> Result<(), String> {
+            self.run_days(symbols, at, polygon, answers, 2)
+        }
+
+        fn run_days(
+            &self,
+            symbols: &[&str],
+            at: jiff::civil::DateTime,
+            polygon: bool,
+            answers: &Answers,
+            days: usize,
+        ) -> Result<(), String> {
             let prices = Prices {
                 ask: &Fake(answers),
                 store: &self.store,
@@ -361,7 +396,7 @@ mod tests {
                 now: at.in_tz("America/New_York").unwrap(),
                 run: "test",
             };
-            prices.collect(2)
+            prices.collect(days)
         }
 
         fn day(&self, day: Date) -> Option<PriceFile> {
@@ -442,6 +477,25 @@ mod tests {
             .collect();
         assert_eq!(held, [("AAA", 5.0, Source::Yahoo), ("BRK-B", 7.0, Source::Polygon)]);
         assert_eq!(desk.day(THURSDAY), None);
+    }
+
+    #[test]
+    fn a_long_run_that_broke_off_starts_again() {
+        let desk = Desk::new();
+        let later = FRIDAY.saturating_add(60.days());
+        let asked = std::sync::Mutex::new(0);
+        let answers = |url: &str| {
+            if url.contains(&format!("/{FRIDAY}")) {
+                *asked.lock().unwrap() += 1;
+                return Ok(polygon_answer(&[("AAA", 5.0)]));
+            }
+            Ok(json!({"chart": {"result": []}}))
+        };
+        for days in [44, 44] {
+            let _ = desk.run_days(&["AAA"], later.at(6, 0, 0, 0), true, &answers, days);
+        }
+        assert_eq!(desk.day(FRIDAY).unwrap().rows.len(), 1);
+        assert_eq!(*asked.lock().unwrap(), 1);
     }
 
     #[test]
