@@ -58,7 +58,8 @@ pub fn files(store: &Store) -> Result<Vec<(Date, PriceFile)>, String> {
     Ok(files)
 }
 
-/// Polygon has their prices and lists none of their dividends, so Yahoo is asked every time.
+/// Polygon has their prices and lists none of their dividends, so Yahoo is asked every time. For all others
+/// Polygon's list is the only one that counts.
 fn is_share_class(symbol: &str) -> bool {
     symbol.contains('-')
 }
@@ -256,7 +257,10 @@ impl Prices<'_> {
                         };
                         let dividend = new.dividend;
                         let bar = draft.bars.entry(symbol.clone()).or_insert(new);
-                        bar.dividend = bar.dividend.or(dividend);
+                        // Its newest word, because a stock dividend can become known later than its cash.
+                        if self.polygon_key.is_none() || is_share_class(&symbol) {
+                            bar.dividend = dividend;
+                        }
                     }
                 }
                 Err(fault) => {
@@ -276,7 +280,8 @@ impl Prices<'_> {
             Ok(found) => {
                 for draft in drafts {
                     for (symbol, bar) in &mut draft.bars {
-                        bar.dividend = found.get(&(draft.day, symbol.clone())).copied().or(bar.dividend);
+                        let paid = found.get(&(draft.day, symbol.clone())).copied();
+                        bar.dividend = paid.or(bar.dividend.filter(|_| is_share_class(symbol)));
                     }
                 }
             }
@@ -549,25 +554,33 @@ mod tests {
     fn a_stock_dividend_that_yahoo_wrote_as_cash_was_paid() {
         // Polygon names cash of its own for AAA, and that is real. Yahoo's dollar for BF-B was only shares.
         let desk = Desk::new();
-        let answers = |url: &str| {
-            if url.contains("splits") {
-                let split = |name| json!({"ticker": name, "execution_date": FRIDAY, "split_from": 1, "split_to": 1.05});
-                return Ok(json!({"results": [split("AAA"), split("BF.B")]}));
-            }
-            if url.contains("dividends") {
-                return Ok(json!({"results": [
+        let answers = |known: bool| {
+            move |url: &str| {
+                if url.contains("splits") && !known {
+                    return Err(Fault::Failed("polygon", "can't be reached".into()));
+                }
+                if url.contains("splits") {
+                    let split =
+                        |name| json!({"ticker": name, "execution_date": FRIDAY, "split_from": 1, "split_to": 1.05});
+                    return Ok(json!({"results": [split("AAA"), split("BF.B")]}));
+                }
+                if url.contains("dividends") {
+                    return Ok(json!({"results": [
                     {"ticker": "AAA", "ex_dividend_date": FRIDAY, "cash_amount": 1.0, "currency": "USD"}]}));
+                }
+                if url.contains("polygon") {
+                    return Ok(polygon_answer(&[("AAA", 20.0), ("BF.B", 20.0)]));
+                }
+                let mut answer = yahoo_answer(&[(WEDNESDAY, 21.0), (THURSDAY, 21.0), (FRIDAY, 20.0)], json!({}));
+                answer["chart"]["result"][0]["events"]["dividends"] =
+                    json!({"1": {"date": opening(FRIDAY), "amount": 1.0}});
+                Ok(answer)
             }
-            if url.contains("polygon") {
-                return Ok(polygon_answer(&[("AAA", 20.0), ("BF.B", 20.0)]));
-            }
-            let mut answer = yahoo_answer(&[(WEDNESDAY, 21.0), (THURSDAY, 21.0), (FRIDAY, 20.0)], json!({}));
-            answer["chart"]["result"][0]["events"]["dividends"] =
-                json!({"1": {"date": opening(FRIDAY), "amount": 1.0}});
-            Ok(answer)
         };
-        desk.run(&["AAA", "BF-B"], MONDAY.at(6, 0, 0, 0), true, &answers)
-            .unwrap();
+        // The first run can't know yet.
+        let morning = MONDAY.at(6, 0, 0, 0);
+        desk.run(&["AAA", "BF-B"], morning, true, &answers(false)).unwrap_err();
+        desk.run(&["AAA", "BF-B"], morning, true, &answers(true)).unwrap();
         let day = desk.day(FRIDAY).unwrap();
         let paid: Vec<_> = day.rows.values().map(|bar| bar.dividend).collect();
         assert_eq!(paid, [Some(1.0), None]);
