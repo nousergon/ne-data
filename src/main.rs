@@ -9,6 +9,7 @@ use uuid::Uuid;
 mod bar;
 mod checks;
 mod config;
+mod dividends;
 #[cfg(test)]
 mod fake;
 mod history;

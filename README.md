@@ -12,6 +12,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 - **Each file says what is wrong with it.** The metadata entry `collector` names the symbols that are missing and those on which two sources disagree. Nothing is ever filled in with another day's number.
 - **A new symbol gets its past once**: `history/{id}.parquet`, from Yahoo. A day that we had is never lost to a newer answer. When a symbol leaves your list, all its files stay.
 - **One list of splits**: `splits.json`. A split that the prices don't show is named and not applied.
+- **Dividends** are Polygon's, on each day. It lists none for share classes such as `BF-B`: theirs come from Yahoo and are in `dividends.json`.
 - **Readers get a computed table**: every symbol over the last 600 days, with splits and dividends taken out. It is made anew each time, so there is nothing to repair. A second file lists each adjustment.
 - **Only good tables are published.** A finished table gets the next numbered record in `panel/published/`. The record with the highest number names the files to read. If too much is missing there is no new record, and readers keep the last good table. Tables and records are never changed, so you can always see what was in use at some moment.
 - **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when.
@@ -45,7 +46,7 @@ Daily files, histories and levels:
 | `day`, `symbol` | |
 | `open`, `high`, `low`, `close`, `vwap` | As traded, in the currency of the exchange |
 | `volume` | Shares |
-| `dividend` | Paid on each share. Who buys on this day or later doesn't get it |
+| `dividend` | By Polygon's list. Paid on each share. Who buys on this day or later doesn't get it |
 | `source` | `yahoo` is an evening price, `polygon` and `fred` are settled |
 
 A history counts all prices in the shares of one day, `shares_of` in its metadata.

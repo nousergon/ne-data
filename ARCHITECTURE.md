@@ -12,6 +12,7 @@ One row per module. A new module adds its row.
 | `src/merge.rs` | Which of two prices for the same symbol and day we keep |
 | `src/history.rs` | A symbol's past from before we collected it: when to fetch it, and in whose shares it is |
 | `src/splits.rs` | The list of splits, and whether one really happened |
+| `src/dividends.rs` | The dividends of share classes, which Polygon lacks |
 | `src/levels.rs` | The long series of index levels and rates |
 | `src/panel.rs` | The table that readers use: splits and dividends taken out, what looks wrong in it, and whether it is good enough to publish |
 | `src/checks/` | What no single run can see, such as a job that stopped. One file per check |

@@ -7,13 +7,13 @@ use jiff::{ToSpan, ZonedDateTime, civil::Date};
 use tracing::{info, warn};
 
 use crate::{
-    bar::{About, Bars, PriceFile, Rows},
+    bar::{About, Bar, Bars, PriceFile, Rows},
     config::Level,
     http::{Ask, Fault, at_once},
     members::Symbols,
     merge::merge,
     sources::{fred, polygon, yahoo},
-    splits::{Splits, leave_only_cash},
+    splits::Splits,
     store::Store,
 };
 
@@ -24,8 +24,6 @@ const ENOUGH: f64 = 0.95;
 const FOLDER: &str = "prices";
 /// For so many days, a day that isn't complete is asked for again.
 const PATIENCE: i64 = 30;
-/// No exchange is closed for so many days in a row.
-const EARLIER: i64 = 7;
 
 pub struct Prices<'a> {
     pub ask: &'a dyn Ask,
@@ -56,12 +54,6 @@ pub fn files(store: &Store) -> Result<Vec<(Date, PriceFile)>, String> {
         files.extend(day.map(|day| (day, file)));
     }
     Ok(files)
-}
-
-/// Polygon has their prices and lists none of their dividends, so Yahoo is asked every time. For all others
-/// Polygon's list is the only one that counts.
-fn is_share_class(symbol: &str) -> bool {
-    symbol.contains('-')
 }
 
 /// A day as it takes shape.
@@ -97,7 +89,7 @@ impl Prices<'_> {
             }
         }
         self.settle_levels(&mut drafts, &mut problems);
-        let unanswered = self.fill_gaps(&mut drafts, &splits);
+        let unanswered = self.fill_gaps(&mut drafts);
         self.add_dividends(&mut drafts, &mut problems);
         for draft in drafts {
             let day = draft.day;
@@ -221,45 +213,35 @@ impl Prices<'_> {
     }
 
     /// Asks Yahoo once for each symbol for which any of the days lacks something. Returns the failures.
-    fn fill_gaps(&self, drafts: &mut [Draft], splits: &Splits) -> Vec<Fault> {
+    fn fill_gaps(&self, drafts: &mut [Draft]) -> Vec<Fault> {
         let gap = |symbol: &String| {
             let name = match self.levels.get(symbol) {
                 Some(level) => level.yahoo.as_ref()?,
                 None => symbol,
             };
             // The days are newest first.
-            let lacks = |draft: &&Draft| !draft.bars.contains_key(symbol) || is_share_class(symbol);
+            let lacks = |draft: &&Draft| !draft.bars.contains_key(symbol);
             let from = drafts.iter().rev().find(lacks)?.day;
             Some((symbol.clone(), name.clone(), from))
         };
         let gaps: Vec<_> = self.wanted().chain(&self.symbols.departed).filter_map(gap).collect();
         let answers = at_once(&gaps, |(symbol, name, from)| {
-            // The day before the first one tells what of a dividend was cash.
-            let from = from.saturating_sub(EARLIER.days());
-            (symbol.clone(), yahoo::bars(self.ask, name, from, self.now.date()))
+            (symbol.clone(), yahoo::bars(self.ask, name, *from, self.now.date()))
         });
         let mut failures = Vec::new();
         for (symbol, answer) in answers {
             match answer {
                 Ok(mut found) => {
-                    let register = &self.symbols.securities;
-                    let names = register.names(&register.id(&symbol, self.now.date()));
-                    let [splits, _] = splits.of(&names);
-                    leave_only_cash(splits.iter(), &mut found);
                     for draft in &mut *drafts {
                         draft.open |= found.bars.contains_key(&draft.day);
                     }
                     let last_split = found.splits.last().copied();
                     // What Yahoo has from before a split may not be as traded, so it stays a gap.
                     for draft in drafts.iter_mut().filter(|draft| Some(draft.day) >= last_split) {
-                        let Some(new) = found.bars.remove(&draft.day) else {
-                            continue;
-                        };
-                        let dividend = new.dividend;
-                        let bar = draft.bars.entry(symbol.clone()).or_insert(new);
-                        // Its newest word, because a stock dividend can become known later than its cash.
-                        if self.polygon_key.is_none() || is_share_class(&symbol) {
-                            bar.dividend = dividend;
+                        if let Some(bar) = found.bars.remove(&draft.day) {
+                            // Its dividends can be shares, so they don't count here.
+                            let bar = Bar { dividend: None, ..bar };
+                            draft.bars.entry(symbol.clone()).or_insert(bar);
                         }
                     }
                 }
@@ -280,8 +262,7 @@ impl Prices<'_> {
             Ok(found) => {
                 for draft in drafts {
                     for (symbol, bar) in &mut draft.bars {
-                        let paid = found.get(&(draft.day, symbol.clone())).copied();
-                        bar.dividend = paid.or(bar.dividend.filter(|_| is_share_class(symbol)));
+                        bar.dividend = found.get(&(draft.day, symbol.clone())).copied();
                     }
                 }
             }
@@ -524,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn a_share_class_pays_no_dividend() {
+    fn yahoos_word_on_a_dividend_counts() {
         let desk = Desk::new();
         let answers = |url: &str| {
             if url.contains("dividends") {
@@ -547,43 +528,7 @@ mod tests {
             .unwrap();
         let day = desk.day(FRIDAY).unwrap();
         let held: Vec<_> = day.rows.values().map(|bar| (bar.close, bar.dividend)).collect();
-        assert_eq!(held, [(5.0, Some(0.1 + 0.2)), (7.0, Some(0.4))]);
-    }
-
-    #[test]
-    fn a_stock_dividend_that_yahoo_wrote_as_cash_was_paid() {
-        // Polygon names cash of its own for AAA, and that is real. Yahoo's dollar for BF-B was only shares.
-        let desk = Desk::new();
-        let answers = |known: bool| {
-            move |url: &str| {
-                if url.contains("splits") && !known {
-                    return Err(Fault::Failed("polygon", "can't be reached".into()));
-                }
-                if url.contains("splits") {
-                    let split =
-                        |name| json!({"ticker": name, "execution_date": FRIDAY, "split_from": 1, "split_to": 1.05});
-                    return Ok(json!({"results": [split("AAA"), split("BF.B")]}));
-                }
-                if url.contains("dividends") {
-                    return Ok(json!({"results": [
-                    {"ticker": "AAA", "ex_dividend_date": FRIDAY, "cash_amount": 1.0, "currency": "USD"}]}));
-                }
-                if url.contains("polygon") {
-                    return Ok(polygon_answer(&[("AAA", 20.0), ("BF.B", 20.0)]));
-                }
-                let mut answer = yahoo_answer(&[(WEDNESDAY, 21.0), (THURSDAY, 21.0), (FRIDAY, 20.0)], json!({}));
-                answer["chart"]["result"][0]["events"]["dividends"] =
-                    json!({"1": {"date": opening(FRIDAY), "amount": 1.0}});
-                Ok(answer)
-            }
-        };
-        // The first run can't know yet.
-        let morning = MONDAY.at(6, 0, 0, 0);
-        desk.run(&["AAA", "BF-B"], morning, true, &answers(false)).unwrap_err();
-        desk.run(&["AAA", "BF-B"], morning, true, &answers(true)).unwrap();
-        let day = desk.day(FRIDAY).unwrap();
-        let paid: Vec<_> = day.rows.values().map(|bar| bar.dividend).collect();
-        assert_eq!(paid, [Some(1.0), None]);
+        assert_eq!(held, [(5.0, Some(0.1 + 0.2)), (7.0, None)]);
     }
 
     #[test]

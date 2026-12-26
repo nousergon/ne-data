@@ -21,6 +21,7 @@ use tracing::{info, warn};
 
 use crate::{
     bar::{Bar, FileError, day_number, parquet},
+    dividends::{ShareClasses, is_share_class},
     history::{Histories, Series},
     http::{Ask, at_once},
     members::Symbols,
@@ -131,7 +132,7 @@ impl Panel<'_> {
     pub fn build(&self) -> Result<(), String> {
         let held = newest(self.store)?;
         let splits = Splits::read(self.store)?;
-        let (sessions, collected) = self.collected()?;
+        let (sessions, mut collected) = self.collected()?;
         let last = *sessions.last().ok_or("there are no daily prices yet")?;
         // They are asked for two weeks ahead, so a day on which the vendor was down does no harm.
         if !splits.cover(last) {
@@ -148,8 +149,9 @@ impl Panel<'_> {
             today: self.today,
             run: self.run,
         };
-        let symbols: Vec<_> = collected.iter().collect();
         let register = &self.symbols.securities;
+        let unpaid = self.add_dividends(&mut collected, &splits)?;
+        let symbols: Vec<_> = collected.iter().collect();
         let series = at_once(&symbols, |(id, days)| {
             let ticker = register.ticker(id, self.today);
             let listed = self.symbols.listed.contains(&ticker);
@@ -164,6 +166,7 @@ impl Panel<'_> {
             written_at: self.now,
             ..About::default()
         };
+        about.incomplete.extend(unpaid);
         let mut rows: Vec<Row> = Vec::new();
         let mut adjustments = Vec::new();
         let from = last.saturating_sub(self.days.days());
@@ -215,6 +218,7 @@ impl Panel<'_> {
             .cloned()
             .collect();
         about.incomplete.sort();
+        about.incomplete.dedup();
         about.jumps.sort();
         adjustments.sort_by(|a, b| (&a.symbol, a.day, a.kind).cmp(&(&b.symbol, b.day, b.kind)));
         let unseen = adjustments
@@ -249,6 +253,28 @@ impl Panel<'_> {
             adjustments_file(&adjustments, &about).map_err(|e| e.to_string())?,
         )?;
         self.publish(&mut new, held, &about)
+    }
+
+    /// Those of share classes. Returns the listed ones for which there is no new answer. They keep what we had.
+    fn add_dividends(&self, collected: &mut Collected, splits: &Splits) -> Result<Vec<String>, String> {
+        let register = &self.symbols.securities;
+        let mut ours = ShareClasses::read(self.store)?;
+        let mut without = Vec::new();
+        for (id, days) in collected {
+            let ticker = register.ticker(id, self.today);
+            let first = days.keys().next().filter(|_| is_share_class(&ticker));
+            let Some(first) = first.copied() else { continue };
+            if self.symbols.listed.contains(&ticker) {
+                let [splits, _] = splits.of(&register.names(id));
+                if let Err(problem) = ours.update(self.ask, id, &ticker, first, self.today, &splits) {
+                    warn!(symbol = ticker, problem, "no new dividends");
+                    without.push(ticker);
+                }
+            }
+            ours.add_to(id, days);
+        }
+        ours.write(self.store)?;
+        Ok(without)
     }
 
     fn publish(&self, new: &mut Published, held: Option<(u32, Published)>, about: &About) -> Result<(), String> {
@@ -679,6 +705,34 @@ mod tests {
             "{price}"
         );
         assert_eq!(volume, 630.0);
+    }
+
+    #[test]
+    fn a_stock_dividend_that_became_known_late_counts_twice() {
+        let desk = Desk::new(&[
+            (THURSDAY, &[("BF-B", 21.0)]),
+            (FRIDAY, &[("BF-B", 20.0)]),
+            (MONDAY, &[("BF-B", 20.0)]),
+        ]);
+        let answers = |known: bool| {
+            move |url: &str| {
+                if url.contains("polygon") {
+                    return Ok(if known {
+                        split("BF.B", FRIDAY, 1.0, 1.05)
+                    } else {
+                        json!({})
+                    });
+                }
+                let mut answer = yahoo_answer(&[(THURSDAY, 21.0), (FRIDAY, 20.0), (MONDAY, 20.0)], json!({}));
+                answer["chart"]["result"][0]["events"]["dividends"] =
+                    json!({"1": {"date": opening(FRIDAY), "amount": 1.0}});
+                Ok(answer)
+            }
+        };
+        let thursday = |known| desk.build(&["BF-B"], "BF-B", &answers(known)).0[0];
+        // Until the split is known it looks like cash, and that is a dividend that Polygon lacks.
+        assert_eq!(thursday(false), (20.0, 600.0));
+        assert_eq!(thursday(true), (20.0, 630.0));
     }
 
     #[test]
