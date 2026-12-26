@@ -14,6 +14,8 @@ use crate::{
 };
 
 const NAME: &str = "yahoo";
+/// It refuses a program that gives its own name.
+const CALLER: Key = Key::Caller("Mozilla/5.0");
 /// Two vendors date the same split at most this many days apart.
 const NEAR: i64 = 7;
 
@@ -151,7 +153,7 @@ pub fn bars(ask: &dyn Ask, symbol: &str, from: Date, today: Date) -> Result<Foun
     url.set_query(Some(&format!(
         "period1={start}&period2={end}&interval=1d&events=div%2Csplit"
     )));
-    let answer = match ask.json(NAME, url.as_str(), Key::None) {
+    let answer = match ask.json(NAME, url.as_str(), CALLER) {
         Err(Fault::Unknown(_)) => {
             return Ok(Found {
                 bars: BTreeMap::new(),
@@ -235,7 +237,7 @@ pub fn details(ask: &dyn Ask, symbol: &str) -> Result<Option<Details>, Fault> {
         .append_pair("q", symbol)
         .append_pair("quotesCount", "5")
         .append_pair("newsCount", "0");
-    let found: Search = Search::deserialize(ask.json(NAME, url.as_str(), Key::None)?).map_err(|_| unreadable())?;
+    let found: Search = Search::deserialize(ask.json(NAME, url.as_str(), CALLER)?).map_err(|_| unreadable())?;
     let hit = found
         .quotes
         .into_iter()

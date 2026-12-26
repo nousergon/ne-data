@@ -207,7 +207,7 @@ impl<'a> Sec<'a> {
             Err(_) => return Err(Fault::Failed(NAME, "wasn't asked, because a thread broke off".into())),
         };
         thread::sleep(turn.saturating_duration_since(Instant::now()));
-        self.ask.get(NAME, url, Key::Contact(self.contact))
+        self.ask.get(NAME, url, Key::Caller(self.contact))
     }
 
     fn json<T: DeserializeOwned>(&self, url: &str) -> Result<T, Fault> {

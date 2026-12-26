@@ -26,8 +26,8 @@ pub enum Key<'a> {
     None,
     Bearer(&'a str),
     Parameter(&'static str, &'a str),
-    /// Who asks, for a service that wants to know. It is private too.
-    Contact(&'a str),
+    /// Who asks, for a service that wants another answer than this program's name. It can be private too.
+    Caller(&'a str),
 }
 
 /// What the sources need, so that a test can answer in place of the internet.
@@ -66,8 +66,7 @@ impl Http {
         let config = Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
-            // Yahoo refuses a client without a browser's name.
-            .user_agent("Mozilla/5.0")
+            .user_agent("ne-data (+https://github.com/nousergon/ne-data)")
             .build();
         Self(config.into())
     }
@@ -82,7 +81,7 @@ impl Ask for Http {
                 Key::None => request,
                 Key::Bearer(key) => request.header("Authorization", format!("Bearer {key}")),
                 Key::Parameter(name, key) => request.query(name, key),
-                Key::Contact(who) => request.header("User-Agent", who),
+                Key::Caller(who) => request.header("User-Agent", who),
             };
             let mut wait = Duration::from_secs(1 << attempt);
             match request.call() {
