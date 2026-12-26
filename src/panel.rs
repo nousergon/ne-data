@@ -325,7 +325,7 @@ impl Panel<'_> {
     }
 }
 
-/// Applies each split to the prices from before it.
+/// Applies each split to the prices that are still in the shares from before it, the newest split first.
 fn in_last_shares(
     symbol: &str,
     series: &Series,
@@ -333,14 +333,16 @@ fn in_last_shares(
     last: Date,
     adjustments: &mut Vec<Adjustment>,
 ) -> BTreeMap<Date, Bar> {
-    let mut same: BTreeMap<Date, (Bar, Date)> = series.clone();
-    for (&on, &split) in splits.range(..=last) {
-        let traded = |(day, (bar, shares_of)): (&Date, &(Bar, Date))| (day == shares_of).then_some(bar.clone());
-        let before = series.range(..on).next_back().and_then(traded);
-        let after = series.range(on..).next().and_then(traded);
-        // Without a price as traded on both sides, the older one is already in later shares.
-        let seen = match (before, after) {
-            (Some(before), Some(after)) => split.seen_between(before.close, after.open.unwrap_or(after.close)),
+    let mut same = series.clone();
+    for (&on, &split) in splits.range(..=last).rev() {
+        // The later splits are done. So if this one is real, it is the step between the last price in the old shares
+        // and the next one, which can be from a history and from before the split.
+        let old = same.iter().rfind(|(_, (_, shares_of))| *shares_of < on);
+        let next = old.and_then(|(day, _)| same.range(*day..).nth(1));
+        let seen = match (old, next) {
+            (Some((_, (old, _))), Some((_, (next, _)))) => {
+                split.seen_between(old.close, next.open.unwrap_or(next.close))
+            }
             _ => true,
         };
         let state = if seen { State::Applied } else { State::Unseen };
@@ -844,6 +846,23 @@ mod tests {
         let expected = [(20.0, 630.0), (20.0, 630.0), (20.0, 600.0), (20.0, 600.0)];
         assert_eq!(desk.build(&["AAA"], "AAA", &second).0, expected);
         assert_eq!(desk.build(&[], "AAA", &second).0, expected);
+    }
+
+    #[test]
+    fn a_split_that_never_happened_while_it_was_gone_halves_the_past() {
+        let desk = Desk::new(&[(THURSDAY, &[("AAA", 30.0)])]);
+        let yahoo = |days: &'static [(Date, f64)]| {
+            move |url: &str| match url {
+                _ if url.contains("polygon") => Ok(split("AAA", FRIDAY, 1.0, 2.0)),
+                _ => Ok(yahoo_answer(days, json!({}))),
+            }
+        };
+        desk.build(&["AAA"], "AAA", &yahoo(&[(WEDNESDAY, 30.0), (THURSDAY, 30.0)]));
+        desk.add(FRIDAY, &[("BBB", 1.0)]);
+        desk.add(MONDAY, &[("AAA", 30.0)]);
+        let (rows, about) = desk.build(&["AAA"], "AAA", &yahoo(&[(FRIDAY, 30.0), (MONDAY, 30.0)]));
+        assert_eq!(rows, [(30.0, 600.0); 4]);
+        assert_eq!(about["states"], json!(["unseen"]));
     }
 
     #[test]
