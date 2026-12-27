@@ -2,7 +2,6 @@
 //! columns say where a price came from, which another collector can't know.
 
 use std::{
-    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fs,
     ops::Bound::{Excluded, Included},
@@ -65,47 +64,39 @@ pub fn run(store: &Store, other: &Path) -> Result<(), String> {
     let theirs = table(theirs.into()).map_err(|e| format!("can't read {}: {e}", other.display()))?;
     let (same, differences) = compare(&ours, &theirs, &adjustments);
     for one in &differences {
-        if let Some(why) = &one.why {
-            warn!(
-                symbol = one.symbol,
-                what = one.what,
-                days = one.days,
-                first = %one.first,
-                last = %one.last,
-                times = one.times,
-                why = why.as_str(),
-                "differs"
-            );
-        } else {
-            warn!(
-                symbol = one.symbol,
-                what = one.what,
-                days = one.days,
-                first = %one.first,
-                last = %one.last,
-                times = one.times,
-                "differs"
-            );
-        }
+        warn!(
+            symbol = one.symbol,
+            what = one.what,
+            days = one.days,
+            first = %one.first,
+            last = %one.last,
+            times = one.times,
+            why = one.why.as_deref(),
+            "differs"
+        );
     }
     let last = |table: &Table| table.keys().map(|(_, day)| *day).max().map(|day| day.to_string());
     let symbols: BTreeSet<_> = differences.iter().map(|one| &one.symbol).collect();
-    let unexplained: BTreeSet<_> = differences
-        .iter()
-        .filter(|one| {
-            (one.what == "close_raw" && one.why.is_none()) || one.what == "only ours" || one.what == "only theirs"
-        })
-        .map(|one| &one.symbol)
-        .collect();
     info!(
         same,
         symbols = symbols.len(),
-        unexplained = unexplained.len(),
+        unexplained = unexplained(&ours, &theirs, &differences),
         ours = last(&ours),
         theirs = last(&theirs),
         "compared"
     );
     Ok(())
+}
+
+fn unexplained(ours: &Table, theirs: &Table, differences: &[Difference]) -> usize {
+    let ours: BTreeSet<_> = ours.keys().map(|(symbol, _)| symbol).collect();
+    let theirs: BTreeSet<_> = theirs.keys().map(|(symbol, _)| symbol).collect();
+    // A close difference already implies that both tables have the symbol.
+    ours.symmetric_difference(&theirs).count()
+        + differences
+            .iter()
+            .filter(|one| one.what == "close_raw" && one.why.is_none())
+            .count()
 }
 
 /// How many numbers are the same, and the rest by symbol. Only the days that both cover count, but every symbol does.
@@ -154,75 +145,38 @@ fn compare<'a>(ours: &'a Table, theirs: &'a Table, adjustments: &[Adjustment]) -
     {
         note(key, "only theirs", None);
     }
-    let close_symbols: BTreeSet<String> = found
-        .iter()
-        .filter(|((_, what), _)| *what == "close_raw")
-        .map(|((symbol, _), _)| (*symbol).clone())
-        .collect();
-    if !close_symbols.is_empty() {
-        let ours_closes = closes(ours);
-        let theirs_closes = closes(theirs);
-        for symbol in close_symbols {
-            let why = explain(
-                &symbol,
-                ours_closes.get(symbol.as_str()).map_or(&[][..], Vec::as_slice),
-                theirs_closes.get(symbol.as_str()).map_or(&[][..], Vec::as_slice),
-                adjustments,
-            );
-            if let Some(one) = found
-                .values_mut()
-                .find(|one| one.symbol == symbol && one.what == "close_raw")
-            {
-                one.why = why;
-            }
-        }
+    for one in found.values_mut().filter(|one| one.what == "close_raw") {
+        one.why = explain(&one.symbol, ours, theirs, adjustments);
     }
     (same, found.into_values().collect())
 }
 
-fn closes<'a>(table: &'a Table) -> BTreeMap<&'a str, Vec<(Date, f64)>> {
-    let mut closes: BTreeMap<&'a str, Vec<(Date, f64)>> = BTreeMap::new();
-    for ((symbol, day), values) in table {
-        if let Some(close) = values[3] {
-            closes.entry(symbol.as_str()).or_default().push((*day, close));
-        }
-    }
-    closes
-}
-
 /// Why a symbol's closing prices differ, when its adjustments and the prices prove it.
-fn explain(symbol: &str, ours: &[(Date, f64)], theirs: &[(Date, f64)], adjustments: &[Adjustment]) -> Option<String> {
+fn explain(symbol: &str, ours: &Table, theirs: &Table, adjustments: &[Adjustment]) -> Option<String> {
+    let range = (symbol.to_owned(), Date::MIN)..=(symbol.to_owned(), Date::MAX);
     let mut common = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < ours.len() && j < theirs.len() {
-        match ours[i].0.cmp(&theirs[j].0) {
-            Ordering::Equal => {
-                let (day, ours_close) = ours[i];
-                let theirs_close = theirs[j].1;
-                if theirs_close == 0.0 {
-                    return None;
-                }
-                common.push((day, ours_close, theirs_close, ours_close / theirs_close));
-                i += 1;
-                j += 1;
-            }
-            Ordering::Less => i += 1,
-            Ordering::Greater => j += 1,
-        }
+    let mut rounding = true;
+    for (key, values) in ours.range(range.clone()) {
+        let Some(other) = theirs.get(key) else {
+            continue;
+        };
+        let (ours, theirs) = match (values[3], other[3]) {
+            (Some(a), Some(b)) => (a, b),
+            (None, None) => continue,
+            _ => return None,
+        };
+        // Allow for the representation error in the two prices at exactly half a cent.
+        rounding &= (ours - theirs).abs() <= ROUNDING + f64::EPSILON * ours.abs().max(theirs.abs());
+        common.push((key.1, ours / theirs));
     }
-    if common.is_empty() {
-        return None;
-    }
-    if common
-        .iter()
-        .all(|(_, ours, theirs, _)| (ours - theirs).abs() <= ROUNDING)
-    {
+    let &(last, ratio) = common.last()?;
+    if rounding {
         return Some("rounding".into());
     }
-    let (Some(&(ours_day, ours_last)), Some(&(theirs_day, theirs_last))) = (ours.last(), theirs.last()) else {
-        return None;
-    };
-    if ours_day != theirs_day || (ours_last - theirs_last).abs() > ALLOWED * theirs_last.abs() {
+    if ours.range(range.clone()).next_back()?.0.1 != last
+        || theirs.range(range).next_back()?.0.1 != last
+        || (ratio - 1.0).abs() > ALLOWED
+    {
         return None;
     }
     let by_day: BTreeMap<Date, Vec<&Adjustment>> = adjustments
@@ -234,11 +188,13 @@ fn explain(symbol: &str, ours: &[(Date, f64)], theirs: &[(Date, f64)], adjustmen
         });
     let mut lack = Vec::new();
     let mut other = Vec::new();
-    let mut explained = false;
     for pair in common.windows(2) {
-        let (before_day, _, _, before) = pair[0];
-        let (day, _, _, after) = pair[1];
+        let (before_day, before) = pair[0];
+        let (day, after) = pair[1];
         let step = before / after;
+        if !step.is_finite() || step <= 0.0 {
+            return None;
+        }
         if (step - 1.0).abs() <= ALLOWED {
             continue;
         }
@@ -246,36 +202,48 @@ fn explain(symbol: &str, ours: &[(Date, f64)], theirs: &[(Date, f64)], adjustmen
             .range((Excluded(before_day), Included(day)))
             .flat_map(|(_, ones)| ones.iter().copied())
             .collect();
-        if group.is_empty() {
-            return None;
+        let name = |one: &Adjustment| format!("{} {}", one.kind, one.day);
+        if let [one] = group.as_slice()
+            && (step / one.price - 1.0).abs() > ALLOWED
+        {
+            other.push(name(one));
+        } else {
+            lack.extend(missing(&group, step)?.into_iter().map(name));
         }
-        let expected: f64 = group.iter().map(|one| one.price).product();
-        let same = (step / expected - 1.0).abs() <= ALLOWED;
-        for one in group {
-            let item = (one.day, one.kind, format!("{} {}", one.kind, one.day));
-            if same {
-                lack.push(item);
-            } else {
-                other.push(item);
-            }
-        }
-        explained = true;
     }
-    if !explained {
+    match (lack.is_empty(), other.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(format!("they lack: {}", lack.join(", "))),
+        (true, false) => Some(format!("other size: {}", other.join(", "))),
+        (false, false) => Some(format!(
+            "they lack: {}; other size: {}",
+            lack.join(", "),
+            other.join(", ")
+        )),
+    }
+}
+
+/// Across a gap, only a unique combination of factors proves which adjustments are missing.
+fn missing<'a>(group: &[&'a Adjustment], step: f64) -> Option<Vec<&'a Adjustment>> {
+    // Bound the search if a long gap covers many adjustments.
+    if group.len() > 16 {
         return None;
     }
-    lack.sort();
-    other.sort();
-    let mut parts = Vec::new();
-    if !lack.is_empty() {
-        let names: Vec<_> = lack.into_iter().map(|(_, _, name)| name).collect();
-        parts.push(format!("they lack: {}", names.join(", ")));
+    let selected = |mask: usize| {
+        group
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, &one)| (mask & (1 << i) != 0).then_some(one))
+    };
+    let mut matches = (1..(1 << group.len())).filter(|&mask| {
+        let factor: f64 = selected(mask).map(|one| one.price).product();
+        (step / factor - 1.0).abs() <= ALLOWED
+    });
+    let mask = matches.next()?;
+    if matches.next().is_some() {
+        return None;
     }
-    if !other.is_empty() {
-        let names: Vec<_> = other.into_iter().map(|(_, _, name)| name).collect();
-        parts.push(format!("other size: {}", names.join(", ")));
-    }
-    Some(parts.join("; "))
+    Some(selected(mask).collect())
 }
 
 fn table(file: Bytes) -> Result<Table, FileError> {
@@ -403,9 +371,52 @@ mod tests {
 
     #[test]
     fn closing_prices_within_half_a_cent_are_rounding() {
-        let ours = closes_table("RND", &[(WEDNESDAY, 1.0), (THURSDAY, 1.0), (FRIDAY, 1.0)]);
-        let theirs = closes_table("RND", &[(WEDNESDAY, 1.004), (THURSDAY, 1.004), (FRIDAY, 1.004)]);
+        let ours = closes_table("RND", &[(WEDNESDAY, 1.010)]);
+        let theirs = closes_table("RND", &[(WEDNESDAY, 1.005)]);
         assert_eq!(why(&ours, &theirs, &[]).as_deref(), Some("rounding"));
+    }
+
+    #[test]
+    fn an_extra_day_is_not_a_missing_symbol() {
+        let mut ours = closes_table("AAA", &[(FRIDAY, 10.0), (MONDAY, 10.0)]);
+        let theirs = closes_table("AAA", &[(FRIDAY, 10.0)]);
+        ours.extend(closes_table("BBB", &[(FRIDAY, 10.0), (MONDAY, 10.0)]));
+        let (_, found) = compare(&ours, &theirs, &[]);
+        assert_eq!(unexplained(&ours, &theirs, &found), 1);
+    }
+
+    #[test]
+    fn a_missing_close_cannot_be_rounding() {
+        let ours = closes_table("AAA", &[(FRIDAY, 10.0), (MONDAY, 10.0)]);
+        let mut theirs = ours.clone();
+        theirs.insert(("AAA".into(), FRIDAY), [None; 5]);
+        let (_, found) = compare(&ours, &theirs, &[]);
+        assert_eq!(unexplained(&ours, &theirs, &found), 1);
+    }
+
+    #[test]
+    fn a_missing_split_does_not_implicate_a_dividend_on_the_same_day() {
+        let ours = closes_table("AAA", &[(FRIDAY, 5.0), (MONDAY, 10.0)]);
+        let theirs = closes_table("AAA", &[(FRIDAY, 10.0), (MONDAY, 10.0)]);
+        let adjustments = [
+            adjustment("AAA", MONDAY, "dividend", 0.9),
+            adjustment("AAA", MONDAY, "split", 0.5),
+        ];
+        assert_eq!(
+            why(&ours, &theirs, &adjustments).as_deref(),
+            Some("they lack: split 2026-03-09")
+        );
+    }
+
+    #[test]
+    fn two_possible_splits_leave_the_step_unexplained() {
+        let ours = closes_table("AAA", &[(THURSDAY, 5.0), (MONDAY, 10.0)]);
+        let theirs = closes_table("AAA", &[(THURSDAY, 10.0), (MONDAY, 10.0)]);
+        let adjustments = [
+            adjustment("AAA", FRIDAY, "split", 0.5),
+            adjustment("AAA", MONDAY, "split", 0.5),
+        ];
+        assert_eq!(why(&ours, &theirs, &adjustments), None);
     }
 
     #[test]

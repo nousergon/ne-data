@@ -311,14 +311,13 @@ pub fn adjustments(file: Bytes) -> Result<Vec<Adjustment>, FileError> {
         let tickers = text("ticker").ok_or(FileError::Column("ticker"))?;
         let kinds = text("kind").ok_or(FileError::Column("kind"))?;
         let states = text("state").ok_or(FileError::Column("state"))?;
-        let price = batch
-            .column_by_name("price")
-            .and_then(|c| c.as_primitive_opt::<Float64Type>())
-            .ok_or(FileError::Column("price"))?;
-        let volume = batch
-            .column_by_name("volume")
-            .and_then(|c| c.as_primitive_opt::<Float64Type>())
-            .ok_or(FileError::Column("volume"))?;
+        let number = |name| {
+            batch
+                .column_by_name(name)
+                .and_then(|c| c.as_primitive_opt::<Float64Type>())
+        };
+        let price = number("price").ok_or(FileError::Column("price"))?;
+        let volume = number("volume").ok_or(FileError::Column("volume"))?;
         for row in 0..batch.num_rows() {
             let day = numbered_day(days.value(row)).ok_or(FileError::Column("day"))?;
             let kind = match kinds.value(row) {
