@@ -72,6 +72,8 @@ struct Draft {
     open: bool,
     /// Polygon's list for that day has come.
     listed: bool,
+    /// The last request for its dividends failed.
+    without_dividends: bool,
 }
 
 /// Which of our tickers Polygon's list of all stocks lacked, for each day.
@@ -196,7 +198,8 @@ impl Prices<'_> {
     }
 
     /// The weekdays before `end`, newest first, that Polygon or Yahoo may still complete: those on which a symbol lacks
-    /// what it has on another day, a price or a settled one. A fund that only Yahoo knows is no reason to ask again.
+    /// what it has on another day, a price or a settled one, and those without an answer about dividends. A fund that
+    /// only Yahoo knows is no reason to ask again.
     fn unfinished(&self, end: Date) -> Result<Vec<Date>, String> {
         let since = self.now.date().saturating_sub(PATIENCE.days());
         let mut files = BTreeMap::new();
@@ -219,7 +222,9 @@ impl Prices<'_> {
         };
         // A weekday without a file is a holiday, or a day that every run missed.
         let unfinished = |day: &Date| {
-            day.weekday().to_monday_one_offset() < 6 && best.iter().any(|(symbol, best)| state(*day, symbol) < *best)
+            let undivided = || files.get(day).is_some_and(|file| file.about.without_dividends);
+            let lacks = || best.iter().any(|(symbol, best)| state(*day, symbol) < *best);
+            day.weekday().to_monday_one_offset() < 6 && (lacks() || undivided())
         };
         let days = end.series(-1.day()).skip(1).take_while(|day| *day >= first);
         Ok(days.filter(unfinished).collect())
@@ -247,6 +252,7 @@ impl Prices<'_> {
             open: held.is_some(),
             listed: false,
             disputed: held.iter().flat_map(|file| file.about.disputed.clone()).collect(),
+            without_dividends: held.as_ref().is_some_and(|file| file.about.without_dividends),
             held,
         };
         if let Some(key) = self.polygon_key.as_ref().filter(|_| day < self.now.date()) {
@@ -360,6 +366,7 @@ impl Prices<'_> {
         match polygon::dividends(self.ask, key, first.day, last.day) {
             Ok(found) => {
                 for draft in drafts {
+                    draft.without_dividends = false;
                     for (symbol, bar) in &mut draft.bars {
                         // If its list lacks the ticker, another company may have had it.
                         let known = bar.source == Source::Polygon || !draft.listed;
@@ -368,7 +375,10 @@ impl Prices<'_> {
                     }
                 }
             }
-            Err(fault) => problems.push(format!("dividends: {fault}")),
+            Err(fault) => {
+                problems.push(format!("dividends: {fault}"));
+                drafts.iter_mut().for_each(|draft| draft.without_dividends = true);
+            }
         }
     }
 
@@ -380,6 +390,7 @@ impl Prices<'_> {
             disputed,
             open,
             listed: _,
+            without_dividends,
         } = draft;
         let wanted = self.wanted().count().max(1) as f64;
         if !open && 1.0 - unanswered.len() as f64 / wanted >= ENOUGH {
@@ -398,7 +409,7 @@ impl Prices<'_> {
         let same = held.is_some_and(|h| {
             let about = &h.about;
             // That they all answered once is enough.
-            let answered = about.answered || !answered;
+            let answered = (about.answered || !answered) && about.without_dividends == without_dividends;
             h.rows == rows && about.missing == missing && about.disputed == disputed && answered
         });
         info!(%day, rows = rows.len(), settled, missing = missing.len(), disputed = disputed.len(), changed = !same, "day");
@@ -412,6 +423,7 @@ impl Prices<'_> {
                 missing,
                 disputed,
                 answered,
+                without_dividends,
                 joined: None,
                 yahoo_splits: BTreeMap::new(),
             };
@@ -784,5 +796,38 @@ mod tests {
         let problem = desk.run(&["AAA"], MONDAY.at(6, 0, 0, 0), true, &answers).unwrap_err();
         assert!(problem.contains("2026-03-06: polygon answered 403"), "{problem}");
         assert_eq!(desk.day(FRIDAY).unwrap().rows[&(FRIDAY, "AAA".to_owned())].close, 5.0);
+    }
+
+    #[test]
+    fn a_dividend_that_nobody_could_tell_us_is_never_asked_for_again() {
+        let desk = Desk::new();
+        // BBB's price of that day comes late.
+        let answers = |down: bool, late: bool| {
+            move |url: &str| {
+                Ok(match url {
+                    _ if url.contains("dividends") && down => return Err(Fault::Failed("polygon", "is down".into())),
+                    _ if url.contains("dividends") && url.contains("2026-03-04") => {
+                        let row = |name| json!({"ticker": name, "ex_dividend_date": WEDNESDAY, "cash_amount": 0.5});
+                        json!({"results": [row("AAA"), row("BBB")]})
+                    }
+                    _ if url.contains("dividends") || url.contains("splits") => json!({"results": []}),
+                    _ if url.contains("chart") => yahoo_answer(&[], json!({})),
+                    _ if late && url.contains("2026-03-04") => polygon_answer(&[("AAA", 5.0)]),
+                    _ => polygon_answer(&[("AAA", 5.0), ("BBB", 5.0)]),
+                })
+            }
+        };
+        let run = |day: Date, down, late| {
+            let _ = desk.run_days(&["AAA", "BBB"], day.at(6, 0, 0, 0), true, &answers(down, late), 1);
+            let mut held = desk.day(WEDNESDAY).unwrap().rows;
+            let mut paid = |name: &str| held.remove(&(WEDNESDAY, name.to_owned())).and_then(|bar| bar.dividend);
+            (paid("AAA"), paid("BBB"))
+        };
+        assert_eq!(run(THURSDAY, true, true), (None, None));
+        // From here on it isn't one of the days asked for.
+        assert_eq!(run(FRIDAY, false, true), (Some(0.5), None));
+        assert_eq!(run(MONDAY, true, false), (Some(0.5), None));
+        // Every price of that day is there.
+        assert_eq!(run(MONDAY, false, false), (Some(0.5), Some(0.5)));
     }
 }

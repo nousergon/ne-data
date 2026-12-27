@@ -98,6 +98,9 @@ pub struct About {
     /// Every source answered. So what is missing isn't there, and wasn't only late.
     #[serde(default)]
     pub answered: bool,
+    /// The last request for the dividends of this day failed. So one may be missing, also for a price that came late.
+    #[serde(default)]
+    pub without_dividends: bool,
     /// Only a history has this and the next one. The day on which its prices meet those that we collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<Date>,
