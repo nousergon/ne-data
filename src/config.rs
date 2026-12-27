@@ -8,6 +8,9 @@ use url::Url;
 
 use crate::news::Topics;
 
+/// Each id to retire and the id that keeps its history.
+pub type Same = BTreeMap<String, String>;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -19,6 +22,8 @@ pub struct Config {
     pub portfolio: Option<String>,
     #[serde(default)]
     pub indexes: BTreeMap<String, Index>,
+    #[serde(default)]
+    pub same: Same,
     #[serde(default)]
     pub levels: BTreeMap<String, Level>,
     #[serde(default)]

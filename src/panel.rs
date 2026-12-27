@@ -464,14 +464,14 @@ mod tests {
         }
 
         fn run(&self, listed: &[&str], answers: &Answers) -> Result<(), String> {
+            self.run_with(Securities::read(&self.store)?, listed, answers)
+        }
+
+        fn run_with(&self, securities: Securities, listed: &[&str], answers: &Answers) -> Result<(), String> {
             let mut splits = Splits::read(&self.store).unwrap();
             // The prices job does this, and fails if it can't.
             let _ = splits.update(&Fake(answers), "", &self.store, WEDNESDAY, MONDAY);
             let _ = update_dividends(&self.store, answers);
-            let mut securities = Securities::default();
-            for (ticker, cusip, day) in [("OLD", "1", FRIDAY), ("NEW", "1", MONDAY), ("OLD", "2", MONDAY)] {
-                securities.see(ticker, &[cusip.to_owned()], false, day).unwrap();
-            }
             let panel = Panel {
                 past: Pasts {
                     ask: &Fake(answers),
@@ -618,6 +618,11 @@ mod tests {
     fn a_new_name_starts_without_a_past() {
         // It was renamed on Monday, and another company took the old name.
         let desk = Desk::new(&[(FRIDAY, &[("OLD", 9.0)]), (MONDAY, &[("NEW", 9.5), ("OLD", 50.0)])]);
+        let mut securities = Securities::default();
+        for (ticker, cusip, day) in [("OLD", "1", FRIDAY), ("NEW", "1", MONDAY), ("OLD", "2", MONDAY)] {
+            securities.see(ticker, &[cusip.to_owned()], false, day).unwrap();
+        }
+        securities.write(&desk.store).unwrap();
         let answers = |url: &str| match url {
             _ if url.contains("massive") => Ok(json!({})),
             _ if url.contains("/NEW") => Ok(yahoo_answer(
@@ -635,6 +640,83 @@ mod tests {
         };
         assert_eq!(closes("NEW"), [8.0, 9.0, 9.5]);
         assert_eq!(closes("OLD"), [50.0]);
+    }
+
+    #[test]
+    fn joining_two_ids_leaves_a_gap_in_the_table() {
+        let desk = Desk::new(&[(FRIDAY, &[("OLD", 9.0)]), (MONDAY, &[("NEW", 9.5)])]);
+        let mut securities = Securities::default();
+        securities.see("OLD", &["1".into()], false, FRIDAY).unwrap();
+        securities.see("NEW", &["2".into()], false, MONDAY).unwrap();
+        // Both histories are complete. Only the one under the retiring id has Thursday.
+        for (id, before, joined, close) in [("OLD", WEDNESDAY, FRIDAY, 9.0), ("NEW", THURSDAY, MONDAY, 9.5)] {
+            let file = PriceFile {
+                rows: [
+                    ((before, id.to_owned()), bar_at(8.0)),
+                    ((joined, id.to_owned()), bar_at(close)),
+                ]
+                .into(),
+                about: crate::bar::About {
+                    joined: Some(joined),
+                    ..Default::default()
+                },
+            };
+            desk.store
+                .write(&format!("history/{id}/{joined}.parquet"), file.to_parquet().unwrap())
+                .unwrap();
+        }
+        securities.join(&[("NEW".into(), "OLD".into())].into()).unwrap();
+        securities.write(&desk.store).unwrap();
+        desk.run(&["NEW"], &|url| {
+            if url.contains("massive") {
+                Ok(json!({}))
+            } else {
+                Ok(yahoo_answer(&[(MONDAY, 9.5)], json!({})))
+            }
+        })
+        .unwrap();
+        let (_, panel) = newest(&desk.store).unwrap().unwrap();
+        let file = desk.store.read(&panel.prices).unwrap().unwrap();
+        let batch = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let ids = batch.column_by_name("id").unwrap().as_string::<i32>();
+        let days = batch
+            .column_by_name("trading_day")
+            .unwrap()
+            .as_primitive::<Date32Type>();
+        assert_eq!(ids.iter().collect::<Vec<_>>(), [Some("OLD"); 4]);
+        assert_eq!(
+            days.values().as_ref(),
+            [WEDNESDAY, THURSDAY, FRIDAY, MONDAY].map(day_number)
+        );
+    }
+
+    #[test]
+    fn a_join_during_a_run_loses_what_the_events_say() {
+        let desk = Desk::new(&[(FRIDAY, &[("OLD", 9.0)]), (MONDAY, &[("NEW", 9.5)])]);
+        let register = || {
+            let mut securities = Securities::default();
+            securities.see("OLD", &["1".into()], false, FRIDAY).unwrap();
+            securities.see("NEW", &["2".into()], false, MONDAY).unwrap();
+            securities
+        };
+        let mut joined = register();
+        joined.join(&[("NEW".into(), "OLD".into())].into()).unwrap();
+        joined.write(&desk.store).unwrap();
+        let events = json!({"OLD": {"since": "2026-03-04", "dividends": {}, "splits": {}, "apart": {}}});
+        desk.store.write("events.json", events.to_string().into()).unwrap();
+        let answers = |url: &str| match url {
+            _ if url.contains("massive") => Ok(json!({})),
+            _ => Ok(yahoo_answer(&[(MONDAY, 9.5)], json!({}))),
+        };
+        let problem = desk.run_with(register(), &["NEW"], &answers).unwrap_err();
+        assert!(problem.contains("NEW was joined"), "{problem}");
+        assert_eq!(desk.store.read_json::<Value>("events.json").unwrap().unwrap(), events);
     }
 
     #[test]
