@@ -81,166 +81,167 @@ fn members(sheet: Range<Data>, index: &str) -> Result<Vec<Member>, Fault> {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use rust_xlsxwriter::Workbook;
-
     use super::*;
-    use crate::fake::THURSDAY;
+    use calamine::Cell;
 
-    enum Cell {
-        Text(&'static str),
-        Number(f64),
-        Blank,
+    fn sheet(rows: Vec<Vec<Data>>) -> Range<Data> {
+        let cells = rows
+            .into_iter()
+            .enumerate()
+            .flat_map(|(row, cells)| {
+                cells
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, cell)| *cell != Data::Empty)
+                    .map(move |(col, cell)| Cell::new((row as u32, col as u32), cell))
+            })
+            .collect();
+        Range::from_sparse(cells).unwrap()
     }
 
-    fn workbook(rows: &[&[Cell]]) -> Vec<u8> {
-        let mut workbook = Workbook::new();
-        let sheet = workbook.add_worksheet();
-        for (row, cells) in rows.iter().enumerate() {
-            for (col, cell) in cells.iter().enumerate() {
-                match cell {
-                    Cell::Text(value) => {
-                        sheet.write_string(row as u32, col as u16, *value).unwrap();
-                    }
-                    Cell::Number(value) => {
-                        sheet.write_number(row as u32, col as u16, *value).unwrap();
-                    }
-                    Cell::Blank => {}
-                }
-            }
-        }
-        workbook.save_to_buffer().unwrap()
+    fn text(value: &str) -> Data {
+        Data::String(value.to_owned())
     }
 
-    struct Sheet(Vec<u8>);
-
-    impl Ask for Sheet {
-        fn get(&self, _: &'static str, _: &str, _: Key) -> Result<Bytes, Fault> {
-            Ok(self.0.clone().into())
-        }
+    // The header is in another order than COLUMNS, with Ticker not in the second column.
+    fn book(rows: Vec<Vec<Data>>) -> Range<Data> {
+        let mut all = vec![
+            vec![text("Name"), text("SPDR S&P 500 ETF Trust")],
+            vec![Data::Empty, text("As of 24-Dec-2026")],
+            Vec::new(),
+            vec![
+                text("Sector"),
+                text("Name"),
+                text("Weight"),
+                text("Ticker"),
+                text("Identifier"),
+                text("SEDOL"),
+            ],
+        ];
+        all.extend(rows);
+        sheet(all)
     }
 
-    fn holdings_of(bytes: Vec<u8>) -> Result<Vec<Member>, Fault> {
-        holdings(
-            &Sheet(bytes),
-            "invented",
-            &"https://example.test/fund.xlsx".parse().unwrap(),
-        )
+    fn row(name: &str, sector: &str, weight: f64, ticker: &str, identifier: &str, sedol: &str) -> Vec<Data> {
+        vec![
+            text(sector),
+            text(name),
+            Data::Float(weight),
+            text(ticker),
+            text(identifier),
+            text(sedol),
+        ]
     }
 
     #[test]
-    fn a_reordered_sheet_with_cash_and_a_dotted_ticker_loses_a_member_or_a_field() {
-        let file = workbook(&[
-            &[Cell::Text("Invented Index Fund")],
-            &[Cell::Blank, Cell::Text("As of 05-Mar-2026")],
-            &[Cell::Text("All figures invented")],
-            &[
-                Cell::Text("Weight"),
-                Cell::Text("Name"),
-                Cell::Text("SEDOL"),
-                Cell::Text("Ticker"),
-                Cell::Text("Sector"),
-                Cell::Text("Identifier"),
-            ],
-            &[
-                Cell::Number(4.25),
-                Cell::Text("Example Holdings"),
-                Cell::Text("S0000001"),
-                Cell::Text("BF.B"),
-                Cell::Text("-"),
-                Cell::Text("I0000001"),
-            ],
-            &[
-                Cell::Number(6.75),
-                Cell::Text("Invented Corp"),
-                Cell::Text("S0000002"),
-                Cell::Text("AAA"),
-                Cell::Text("Technology"),
-                Cell::Text("-"),
-            ],
-            &[
-                Cell::Number(1.25),
-                Cell::Text("Invalid Ticker Corp"),
-                Cell::Text("S0000003"),
-                Cell::Text("ABC1"),
-                Cell::Text("Technology"),
-                Cell::Text("I0000003"),
-            ],
-            &[
-                Cell::Number(0.1),
-                Cell::Text("Cash"),
-                Cell::Text("-"),
-                Cell::Text("-"),
-                Cell::Text("Cash"),
-                Cell::Text("-"),
-            ],
-        ]);
-        let found = holdings_of(file).unwrap();
+    fn a_reordered_header_scrambles_the_fields() {
+        let found = members(
+            book(vec![row(
+                "Apple Inc.",
+                "Technology",
+                5.5,
+                "AAPL",
+                "037833100",
+                "2046251",
+            )]),
+            "S&P 500",
+        )
+        .unwrap();
         assert_eq!(
             found,
-            vec![
-                Member {
-                    symbol: "BF-B".into(),
-                    index: "invented".into(),
-                    name: "Example Holdings".into(),
-                    sector: None,
-                    industry: None,
-                    weight: 4.25,
-                    as_of: THURSDAY,
-                    ids: vec!["CUSIP I0000001".into(), "SEDOL S0000001".into()],
-                },
-                Member {
-                    symbol: "AAA".into(),
-                    index: "invented".into(),
-                    name: "Invented Corp".into(),
-                    sector: Some("Technology".into()),
-                    industry: None,
-                    weight: 6.75,
-                    as_of: THURSDAY,
-                    ids: vec!["SEDOL S0000002".into()],
-                },
-            ]
+            vec![Member {
+                symbol: "AAPL".into(),
+                index: "S&P 500".into(),
+                name: "Apple Inc.".into(),
+                sector: Some("Technology".into()),
+                industry: None,
+                weight: 5.5,
+                as_of: Date::strptime("%d-%b-%Y", "24-Dec-2026").unwrap(),
+                ids: vec!["CUSIP 037833100".into(), "SEDOL 2046251".into()],
+            }]
         );
     }
 
     #[test]
+    fn brk_b_keeps_its_dot_or_a_dash_sector_becomes_a_sector() {
+        let found = members(
+            book(vec![row(
+                "Berkshire Hathaway",
+                "-",
+                1.5,
+                "BRK.B",
+                "084670702",
+                "1067983",
+            )]),
+            "S&P 500",
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].symbol, "BRK-B");
+        assert_eq!(found[0].sector, None);
+    }
+
+    #[test]
+    fn cash_becomes_a_member() {
+        let found = members(
+            book(vec![
+                row("Cash", "Cash", 0.1, "-", "-", "-"),
+                row("Apple Inc.", "Technology", 5.5, "AAPL", "037833100", "2046251"),
+            ]),
+            "S&P 500",
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].symbol, "AAPL");
+    }
+
+    #[test]
+    fn a_ticker_with_a_digit_becomes_a_member() {
+        let found = members(
+            book(vec![
+                row("A Company", "Technology", 1.0, "ABC1", "123456789", "1234567"),
+                row("Apple Inc.", "Technology", 5.5, "AAPL", "037833100", "2046251"),
+            ]),
+            "S&P 500",
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].symbol, "AAPL");
+    }
+
+    #[test]
     fn a_sheet_without_a_date_is_accepted() {
-        let file = workbook(&[
-            &COLUMNS.map(Cell::Text),
-            &[
-                Cell::Text("Invented Corp"),
-                Cell::Text("AAA"),
-                Cell::Text("I0000001"),
-                Cell::Text("S0000001"),
-                Cell::Number(6.75),
-                Cell::Text("Technology"),
+        let rows = vec![
+            vec![text("SPDR S&P 500 ETF Trust")],
+            Vec::new(),
+            vec![
+                text("Sector"),
+                text("Name"),
+                text("Weight"),
+                text("Ticker"),
+                text("Identifier"),
+                text("SEDOL"),
             ],
-        ]);
-        let error = holdings_of(file).unwrap_err().to_string();
+        ];
+        let error = members(sheet(rows), "S&P 500").unwrap_err().to_string();
         assert!(error.contains("date"), "{error}");
     }
 
     #[test]
-    fn a_sheet_without_a_column_is_accepted_without_naming_it() {
-        let file = workbook(&[
-            &[Cell::Text("Invented Index Fund")],
-            &[Cell::Blank, Cell::Text("As of 05-Mar-2026")],
-            &[
-                Cell::Text("Ticker"),
-                Cell::Text("Name"),
-                Cell::Text("Identifier"),
-                Cell::Text("SEDOL"),
-                Cell::Text("Sector"),
+    fn a_sheet_without_weight_is_accepted() {
+        let rows = vec![
+            vec![text("SPDR S&P 500 ETF Trust")],
+            vec![Data::Empty, text("As of 24-Dec-2026")],
+            Vec::new(),
+            vec![
+                text("Sector"),
+                text("Name"),
+                text("Ticker"),
+                text("Identifier"),
+                text("SEDOL"),
             ],
-            &[
-                Cell::Text("AAA"),
-                Cell::Text("Invented Corp"),
-                Cell::Text("I0000001"),
-                Cell::Text("S0000001"),
-                Cell::Text("Technology"),
-            ],
-        ]);
-        let error = holdings_of(file).unwrap_err().to_string();
+        ];
+        let error = members(sheet(rows), "S&P 500").unwrap_err().to_string();
         assert!(error.contains("Weight"), "{error}");
     }
 }
