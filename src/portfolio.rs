@@ -90,6 +90,20 @@ pub fn overview(store: &Store) -> Result<Option<Overview>, String> {
     Ok(Some(overview))
 }
 
+/// The closing price in the file of `symbol` on `day`, if it has one and is in `currency`.
+pub fn closing(store: &Store, symbol: &str, day: Date, currency: Option<&str>) -> Result<Option<f64>, String> {
+    let Some(currency) = currency else { return Ok(None) };
+    let file = format!("{FOLDER}/{symbol}.parquet");
+    let Some(held) = store.read(&file)? else {
+        return Ok(None);
+    };
+    let (about, rows) = parse(held).map_err(|e| format!("can't read {file}: {e}"))?;
+    if about.currency != currency {
+        return Ok(None);
+    }
+    Ok(rows.get(&day).map(|row| row.bar.close))
+}
+
 /// Inside each file.
 #[derive(Serialize, Deserialize)]
 struct About {
@@ -383,10 +397,16 @@ impl Traded {
 
 /// What was saved.
 fn from_parquet(file: Bytes, currency: &str) -> Result<Rows, FileError> {
-    let (about, batches) = open(file)?;
-    if serde_json::from_str::<About>(&about)?.currency != currency {
+    let (about, rows) = parse(file)?;
+    if about.currency != currency {
         return Err(FileError::Column("currency: it is another one now"));
     }
+    Ok(rows)
+}
+
+fn parse(file: Bytes) -> Result<(About, Rows), FileError> {
+    let (about, batches) = open(file)?;
+    let about: About = serde_json::from_str(&about)?;
     let mut rows = Rows::new();
     for batch in batches {
         let batch = batch?;
@@ -418,7 +438,7 @@ fn from_parquet(file: Bytes, currency: &str) -> Result<Rows, FileError> {
             rows.insert(numbered_day(days.value(at)).ok_or(FileError::Column("day"))?, row);
         }
     }
-    Ok(rows)
+    Ok((about, rows))
 }
 
 fn to_parquet(rows: &Rows, about: &About) -> Result<Bytes, FileError> {
