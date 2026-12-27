@@ -33,14 +33,7 @@ pub struct Levels<'a> {
 impl Levels<'_> {
     /// A level whose source is down keeps its series, and the run fails.
     pub fn build(&self) -> Result<(), String> {
-        let held = match self.store.read(FILE)? {
-            Some(file) => {
-                PriceFile::from_parquet(file)
-                    .map_err(|e| format!("can't read {FILE}: {e}"))?
-                    .rows
-            }
-            None => Rows::new(),
-        };
+        let held = PriceFile::read(self.store, FILE)?.map_or_else(Rows::new, |file| file.rows);
         let mut rows = held.clone();
         rows.extend(self.collected()?);
         let mut kept_old = BTreeSet::new();

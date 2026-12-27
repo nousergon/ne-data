@@ -53,11 +53,12 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `corrected`: in the last five days a settled price was replaced by one more than 5% away.
 - `levels`: a configured index level or rate has no rows in `levels.parquet`, or its newest day is more than five weekdays old.
 - `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.
-- `portfolio`: something on your list has had no price for seven days, or the job stopped.
+- `portfolio`: something on your list has had no price for seven days, the newest quotes stopped before 16:00 in New York on the last weekday, or the job stopped.
 - `news`: there is none from today or yesterday.
 - `missing`: a symbol on your list has had no price for three days.
 - `missed_day`: a weekday between the first and last price files has no price file, but more than half the configured levels have a value for it.
 - `register`: two securities have the same newest ticker since the same day, or share an identifier.
+- `strangers`: Polygon's prices of a stock are another company's than Yahoo's.
 
 If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol whose prices or volumes differ. If closing prices stay within half a cent on every shared day, it reports `rounding`. Otherwise, when the newest prices agree and our applied adjustments explain every step in the price ratio, it names the dividends or splits `they lack` or have at an `other size`. It reports `other size` only when the adjustment falls on the later of the two shared days and our table has no price between them. `other size` is only a hint, not proof, so a symbol with it still counts in `unexplained`; only `rounding` and `they lack` without any `other size` take a symbol out. The `unexplained` count on the `compared` line includes symbols with unexplained closing prices and symbols found in only one table. An extra day alone does not count.
 
@@ -101,6 +102,19 @@ The table:
 
 A new dividend may be missing after `dividends_through` in the metadata entry `collector`. If the last prices are from more than four days after it, no table is made.
 
+The adjustments, `{run}-adjustments.parquet`:
+
+| Column | |
+| --- | --- |
+| `ticker` | |
+| `day` | |
+| `kind` | `split` or `dividend` |
+| `price` | Multiply all earlier prices by it |
+| `volume` | Multiply all earlier volumes by it |
+| `state` | `applied` is in the table, `unseen` is a split that the prices don't show, and `withdrawn` is one that a vendor took back |
+
+Only an `applied` row is used: multiply all prices earlier than `day` by `price`, and all volumes earlier than `day` by `volume`.
+
 `{run}-contributions.parquet` beside it says how much each member moved its index on the last day: `weight` at the close before, `return` without dividends, and `contribution`, all as fractions.
 
 Portfolio, one file for each symbol in `portfolio/` and for each currency in `rates/`:
@@ -109,6 +123,8 @@ Portfolio, one file for each symbol in `portfolio/` and for each currency in `ra
 | --- | --- |
 | `day` | The exchange's own day |
 | `close` | As it was traded, in the currency that the file names in its metadata. Pence are pounds here. A rate is in dollars |
+| `high`, `low` | As they were traded, in the same currency. Empty where a source has none |
+| `volume` | Shares traded. Empty where a source has none |
 | `dividend` | For each share, no longer paid to those who buy from this day on |
 | `split` | So many shares one became that day |
 | `spin_off` | A part of the company went its own way that day, and the price fell by so many times. The number of shares stayed |
@@ -117,6 +133,13 @@ Portfolio, one file for each symbol in `portfolio/` and for each currency in `ra
 What one day brought, with dividends, is `(close + dividend) × split × spin_off ÷ the close before − 1`, where an empty field counts as nothing or as 1. A dividend is for each share of its own day, so after a split on that day. An invented example: a stock closes at 100. The next day one share becomes two, each pays 0.50, and it closes at 51. That is `(51 + 0.50) × 2 ÷ 100 − 1`, or 3%.
 
 If a symbol got nothing new, its `problem` in `portfolio.json` says why, and `failing` since when. A day without a price has no row, and one that comes late is added to its own day. `portfolio.json` has the name, kind, sector, currency and last day of each symbol. In `quotes.json`, `previous` is the close of `previous_day` in the shares of today, and `at` is the time of the price: compare it with your clock, because an exchange can be closed.
+
+We keep the quote in `quotes.json` and mark it with `"suspect": true` if either check finds a large move.
+
+- `last` is more than 40% away from `previous`.
+- `previous` is less than half or more than twice the close for `previous_day` in the symbol's file in `portfolio/`. The file has the price as it was traded, so we adjust it for splits Yahoo reports after `previous_day` through the day of the quote.
+
+Only the first check applies if the file or the day's row is missing, the file can't be read, or the currencies aren't both known and the same. An unreadable file gets one warning naming the symbol. Unmarked quotes omit the field. The `quotes` log line counts marked quotes under `suspect`.
 
 Company filings, one row for each number in each filing:
 

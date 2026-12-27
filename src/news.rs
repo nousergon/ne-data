@@ -74,9 +74,7 @@ pub struct News {
 }
 
 pub fn newest(store: &Store) -> Result<Option<News>, String> {
-    let Some(file) = store.read(FILE)? else { return Ok(None) };
-    let news = serde_json::from_slice(&file).map_err(|e| format!("can't read {FILE}: {e}"))?;
-    Ok(Some(news))
+    store.read_json(FILE)
 }
 
 pub fn collect(

@@ -93,10 +93,8 @@ pub fn newest(store: &Store) -> Result<Option<(u32, Published)>, String> {
     };
     let number = name.strip_suffix(".json").and_then(|number| number.parse().ok());
     let number = number.ok_or_else(|| format!("{PUBLISHED}/{name} has no number"))?;
-    let file = store
-        .read(&format!("{PUBLISHED}/{name}"))?
-        .ok_or_else(|| format!("{name} is gone"))?;
-    let record = serde_json::from_slice(&file).map_err(|e| format!("can't read {PUBLISHED}/{name}: {e}"))?;
+    let path = format!("{PUBLISHED}/{name}");
+    let record = store.read_json(&path)?.ok_or_else(|| format!("{name} is gone"))?;
     Ok(Some((number, record)))
 }
 
