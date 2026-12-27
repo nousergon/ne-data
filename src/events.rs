@@ -219,3 +219,92 @@ fn near(days: &BTreeSet<Date>, day: Date) -> bool {
     let around = day.saturating_sub(SAME_EVENT.days())..=day.saturating_add(SAME_EVENT.days());
     days.range(around).next().is_some()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        fake::{MONDAY, THURSDAY, WEDNESDAY},
+        sources::yahoo::Found,
+    };
+
+    fn bar(close: f64, source: Source) -> Bar {
+        Bar {
+            open: None,
+            high: None,
+            low: None,
+            close,
+            volume: None,
+            vwap: None,
+            dividend: None,
+            source,
+        }
+    }
+
+    #[test]
+    fn a_stock_without_a_settled_price_gets_no_yahoo_dividends() {
+        let settled = BTreeMap::from([(WEDNESDAY, bar(10.0, Source::Polygon))]);
+        let mixed = BTreeMap::from([
+            (WEDNESDAY, bar(10.0, Source::Yahoo)),
+            (THURSDAY, bar(10.0, Source::Polygon)),
+        ]);
+        let evening = BTreeMap::from([(WEDNESDAY, bar(10.0, Source::Yahoo))]);
+        assert!(needs_yahoo("BF-B", &settled));
+        assert!(needs_yahoo("AAA", &evening));
+        assert!(!needs_yahoo("AAA", &mixed));
+        assert!(needs_yahoo("AAA", &BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_split_our_prices_show_is_left_out() {
+        let happened = |(from, to), ours_before, ours_after, yahoo_before, yahoo_after| {
+            let named = Named {
+                split: Split { from, to },
+                before: (WEDNESDAY, yahoo_before),
+                after: (THURSDAY, yahoo_after),
+            };
+            let ours = BTreeMap::from([
+                (WEDNESDAY, bar(ours_before, Source::Polygon)),
+                (THURSDAY, bar(ours_after, Source::Polygon)),
+            ]);
+            named.happened(&ours)
+        };
+        let triple = (1.0, 3.0);
+        assert!(happened(triple, 45.0, 10.0, 15.0, 10.0));
+        // A few percent of an ordinary day changes nothing.
+        assert!(happened(triple, 44.0, 10.0, 15.0, 10.0));
+        assert!(!happened(triple, 10.0, 10.0, 10.0, 10.0));
+        assert!(!happened(triple, 10.0, 10.0, 10.0, 5.0));
+        assert!(!happened(triple, 10.0, 10.3, 10.0, 10.0));
+        let tenth = (10.0, 1.0);
+        assert!(happened(tenth, 10.0, 100.0, 100.0, 100.0));
+        assert!(happened(tenth, 10.0, 102.0, 100.0, 100.0));
+        assert!(!happened(tenth, 100.0, 100.0, 100.0, 100.0));
+        assert!(!happened(tenth, 100.0, 102.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn another_companys_prices_go_unnoted() {
+        let mut events = Events::default();
+        let add = |events: &mut Events, id: &str, ours: f64, theirs: f64, splits: &[(Date, Split)]| {
+            let days = BTreeMap::from([(THURSDAY, bar(ours, Source::Polygon))]);
+            let found = Found {
+                bars: BTreeMap::from([(THURSDAY, bar(theirs, Source::Yahoo))]),
+                splits: BTreeMap::new(),
+                currency: None,
+                newest: None,
+            };
+            let splits = splits.iter().copied().collect();
+            events.add(id, &days, &splits, Ok(found)).unwrap();
+        };
+        add(&mut events, "NEAR", 14.0, 10.0, &[]);
+        add(&mut events, "FAR", 16.0, 10.0, &[]);
+        let later = [(MONDAY, Split { from: 1.0, to: 3.0 })];
+        add(&mut events, "SPLIT", 30.0, 10.0, &later);
+        let apart: Vec<_> = events
+            .apart()
+            .map(|(id, days)| (id.as_str(), days.get(&THURSDAY).copied()))
+            .collect();
+        assert_eq!(apart, [("FAR", Some(16.0))]);
+    }
+}
