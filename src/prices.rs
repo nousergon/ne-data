@@ -235,7 +235,7 @@ impl Prices<'_> {
     /// fund that only Yahoo knows is no reason to ask again.
     fn unfinished(&self, end: Date, dividends: &Dividends) -> Result<Vec<Date>, String> {
         let patient = self.now.date().saturating_sub(PATIENCE.days());
-        // After an outage the list can change what is older.
+        // The list can change what is older, and an earlier run may have failed to pass that on.
         let since = dividends.changed_from.map_or(patient, |from| from.min(patient));
         let mut files = BTreeMap::new();
         for day in self.now.date().series(-1.day()).take_while(|day| *day >= since) {
@@ -919,6 +919,13 @@ mod tests {
         // That was a mistake, and then Polygon didn't answer for weeks.
         let later = MONDAY.saturating_add(42.days());
         assert_eq!(run(later, None, false), (Some(0.5), None, false));
+        assert_eq!(run(later, Some(2), false), (Some(0.5), Some(0.5), false));
+        // A price that couldn't be saved then is repaired by a later run.
+        let mut file = desk.day(WEDNESDAY).unwrap();
+        file.rows.values_mut().for_each(|bar| bar.dividend = None);
+        desk.store
+            .write(&file_name(WEDNESDAY), file.to_parquet().unwrap())
+            .unwrap();
         assert_eq!(run(later, Some(2), false), (Some(0.5), Some(0.5), false));
     }
 }

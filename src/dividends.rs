@@ -21,14 +21,13 @@ use crate::{
 };
 
 const FILE: &str = "dividends.parquet";
-/// Polygon corrects and completes the last days. They count from the last whole list, so an outage takes none of them.
-const AGAIN: i64 = 20;
+/// Every request goes back so far. Then a correction always arrives, and what one list lacks by mistake comes back with
+/// the next, for months. Of a thousand dividends, one is paid later than this.
+const BACK: i64 = 100;
 /// Only what is newer can be taken back. So if a list lacks one by mistake, there are days enough to get it again.
 const OPEN: i64 = 10;
 /// Now and then the money comes before the day on which the price falls.
 const AHEAD: i64 = 14;
-/// Of a thousand dividends, one is paid later than this. So the first list already has what is paid today.
-const OWED: i64 = 100;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dividend {
@@ -135,10 +134,10 @@ impl Dividends {
     /// run, and the newest days stay without a whole list. That ends when those days are no longer open.
     pub fn update(&mut self, request: &Request, store: &Store) -> Result<(), String> {
         let Request { ask, key, today, .. } = *request;
-        let first = request.first.min(today.saturating_sub(OWED.days()));
+        let back = today.saturating_sub(BACK.days());
+        let first = request.first.min(back);
         let known = self.about.since.is_some_and(|since| since <= first);
-        let through = self.about.through.filter(|_| known);
-        let from = through.map_or(first, |day| day.saturating_sub(AGAIN.days()));
+        let from = self.about.through.filter(|_| known).map_or(first, |day| day.min(back));
         let found = polygon::dividends(ask, key, from, today.saturating_add(AHEAD.days()))
             .map_err(|fault| fault.to_string())?;
         info!(%from, found = found.len(), "dividends");
@@ -303,7 +302,7 @@ mod tests {
             (2, None, Some(0.25))
         );
         // The file says for which days its silence means that nobody pays.
-        assert!(list.cover(FRIDAY.saturating_sub(OWED.days())) && list.cover(FRIDAY));
+        assert!(list.cover(FRIDAY.saturating_sub(BACK.days())) && list.cover(FRIDAY));
         assert!(!list.cover(FRIDAY.saturating_sub(101.days())) && !list.cover(MONDAY));
     }
 
@@ -377,13 +376,12 @@ mod tests {
             let url = url.into_inner().unwrap();
             url.split_once("gte=").unwrap().1[..10].parse::<Date>().unwrap()
         };
-        assert_eq!(asked(FRIDAY, FRIDAY), FRIDAY.saturating_sub(OWED.days()));
-        assert_eq!(asked(FRIDAY, MONDAY), FRIDAY.saturating_sub(AGAIN.days()));
+        assert_eq!(asked(FRIDAY, FRIDAY), FRIDAY.saturating_sub(BACK.days()));
+        assert_eq!(asked(FRIDAY, MONDAY), MONDAY.saturating_sub(BACK.days()));
         let year = MONDAY.saturating_sub(365.days());
         assert_eq!(asked(year, MONDAY), year);
-        assert_eq!(asked(MONDAY, MONDAY), MONDAY.saturating_sub(AGAIN.days()));
-        // What the last list lacked by mistake is asked for again, however long nobody answered.
-        let later = MONDAY.saturating_add(40.days());
-        assert_eq!(asked(MONDAY, later), MONDAY.saturating_sub(AGAIN.days()));
+        assert_eq!(asked(MONDAY, MONDAY), MONDAY.saturating_sub(BACK.days()));
+        // After a very long outage it goes on where it was.
+        assert_eq!(asked(MONDAY, MONDAY.saturating_add(140.days())), MONDAY);
     }
 }
