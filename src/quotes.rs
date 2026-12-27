@@ -42,9 +42,7 @@ struct Quote {
 }
 
 pub fn newest(store: &Store) -> Result<Option<Quotes>, String> {
-    let Some(file) = store.read(FILE)? else { return Ok(None) };
-    let quotes = serde_json::from_slice(&file).map_err(|e| format!("can't read {FILE}: {e}"))?;
-    Ok(Some(quotes))
+    store.read_json(FILE)
 }
 
 pub fn collect(

@@ -15,8 +15,7 @@ pub fn read(store: &Store, at: Option<Timestamp>) -> Result<Option<(u32, Publish
         let path = format!("{}/{}", panel::PUBLISHED, name);
         let number = name.strip_suffix(".json").and_then(|number| number.parse().ok());
         let number = number.ok_or_else(|| format!("{path} has no number"))?;
-        let file = store.read(&path)?.ok_or_else(|| format!("{name} is gone"))?;
-        let record: Published = serde_json::from_slice(&file).map_err(|e| format!("can't read {path}: {e}"))?;
+        let record: Published = store.read_json(&path)?.ok_or_else(|| format!("{name} is gone"))?;
         if at.is_some_and(|at| record.published_at > at) {
             continue;
         }

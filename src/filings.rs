@@ -100,10 +100,7 @@ struct About<'a> {
 }
 
 pub fn progress(store: &Store) -> Result<Progress, String> {
-    match store.read(FILE)? {
-        Some(file) => serde_json::from_slice(&file).map_err(|e| format!("can't read {FILE}: {e}")),
-        None => Ok(Progress::default()),
-    }
+    Ok(store.read_json(FILE)?.unwrap_or_default())
 }
 
 impl Filings<'_> {

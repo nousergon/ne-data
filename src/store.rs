@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, fs::File, path::PathBuf, sync::Mutex};
 
 use bytes::Bytes;
 use object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
+use serde::de::DeserializeOwned;
 use tokio::runtime::{Builder, Runtime};
 use url::Url;
 
@@ -61,6 +62,13 @@ impl Store {
             Err(Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(format!("can't read {name}: {e}")),
         }
+    }
+
+    /// `None` when there is no such file.
+    pub fn read_json<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, String> {
+        self.read(name)?
+            .map(|file| serde_json::from_slice(&file).map_err(|e| format!("can't read {name}: {e}")))
+            .transpose()
     }
 
     fn remember(&self, name: &str, version: UpdateVersion) {
@@ -144,5 +152,15 @@ mod tests {
         first.write("day", "one, longer".into()).unwrap();
         second.write("day", "two".into()).unwrap_err();
         assert_eq!(first.read("day").unwrap().unwrap(), "one, longer");
+    }
+
+    #[test]
+    fn a_broken_file_is_not_taken_for_a_missing_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        store.write("broken.json", "not json".into()).unwrap();
+        let error = store.read_json::<serde_json::Value>("broken.json").unwrap_err();
+        assert!(error.starts_with("can't read broken.json: "), "{error}");
+        assert_eq!(store.read_json::<serde_json::Value>("absent.json").unwrap(), None);
     }
 }

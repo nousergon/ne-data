@@ -85,9 +85,7 @@ pub struct Overview {
 }
 
 pub fn overview(store: &Store) -> Result<Option<Overview>, String> {
-    let Some(file) = store.read(FILE)? else { return Ok(None) };
-    let overview = serde_json::from_slice(&file).map_err(|e| format!("can't read {FILE}: {e}"))?;
-    Ok(Some(overview))
+    store.read_json(FILE)
 }
 
 /// Inside each file.
