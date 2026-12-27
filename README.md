@@ -49,12 +49,12 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `filings`: the SEC's lists don't come any more, the numbers of a report or a whole company are late, a symbol is of no company or fund that the SEC knows, or a company on your list hasn't reported for 130 days (400 if it reports from abroad).
 - `holdings`: the reports of big holders don't come any more, or some of a day are missing.
 - `freshness`: the newest table is older than the last weekday, or its last day is older than the last two.
-- `splits`: a split that the prices don't show is named after five days, and forgotten after sixty.
 - `levels`: a configured index level or rate has no rows in `levels.parquet`, or its newest day is more than five weekdays old.
 - `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.
 - `portfolio`: something on your list has had no price for seven days, or the job stopped.
 - `news`: there is none from today or yesterday.
 - `missing`: a symbol on your list has had no price for three days.
+- `register`: two securities have the same newest ticker since the same day, or share an identifier.
 
 If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol whose prices or volumes differ.
 
