@@ -1,8 +1,8 @@
-//! Is there a trading day without a price file? A holiday has no prices either, but its levels are missing too.
+//! Did we miss a weekday when at least half the configured levels had a value?
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::{ToSpan, civil::Date};
+use jiff::civil::Date;
 
 use super::Stored;
 use crate::{bar::PriceFile, prices};
@@ -10,6 +10,10 @@ use crate::{bar::PriceFile, prices};
 const FILE: &str = "levels.parquet";
 
 pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+    let levels = &stored.config.levels;
+    if levels.is_empty() {
+        return Ok(Vec::new());
+    }
     let files = prices::files(stored.store)?;
     let (Some((first, _)), Some((last, _))) = (files.first(), files.last()) else {
         return Ok(Vec::new());
@@ -23,20 +27,16 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
         }
         None => return Ok(Vec::new()),
     };
-    let mut levels: BTreeSet<&str> = BTreeSet::new();
-    let mut on_day: BTreeMap<Date, BTreeSet<&str>> = BTreeMap::new();
+    let mut on_day: BTreeMap<Date, usize> = BTreeMap::new();
     for (day, name) in rows.keys() {
-        levels.insert(name);
-        on_day.entry(*day).or_default().insert(name);
+        if first < day && day < last && levels.contains_key(name) {
+            *on_day.entry(*day).or_default() += 1;
+        }
     }
     let mut problems = Vec::new();
-    for day in first.series(1.day()).skip(1).take_while(|day| *day < *last) {
-        if day.weekday().to_monday_one_offset() >= 6 || held.contains(&day) {
-            continue;
-        }
-        // Some rates are published on holidays of the exchange, so one alone doesn't make a trading day.
-        let found = on_day.get(&day).map_or(0, BTreeSet::len);
-        if found > 0 && found * 2 >= levels.len() {
+    for (day, found) in on_day {
+        // Some rates are published on holidays of the exchange.
+        if found * 2 >= levels.len() && day.weekday().to_monday_one_offset() < 6 && !held.contains(&day) {
             problems.push(format!("no prices for {day}"));
         }
     }
@@ -48,12 +48,13 @@ mod tests {
     use super::{super::tests::Desk, *};
     use crate::{
         bar::{About, Bar, PriceFile, Rows, Source},
+        config::Level,
         fake::*,
     };
 
     #[test]
     fn a_day_that_every_run_missed_looks_like_a_holiday() {
-        let desk = Desk::new(&[]);
+        let mut desk = Desk::new(&[]);
         let bar = |close| Bar {
             open: None,
             high: None,
@@ -77,13 +78,19 @@ mod tests {
             let rows = Rows::from([((day, "AAA".into()), bar(1.0))]);
             write(&format!("prices/{day}.parquet"), rows);
         }
+        desk.store.write(FILE, "broken".into()).unwrap();
+        assert!(desk.check(check, MONDAY).is_empty());
+        for name in ["AAA", "BBB", "CCC", "DDD"] {
+            desk.config.levels.insert(
+                name.into(),
+                Level {
+                    yahoo: None,
+                    fred: None,
+                },
+            );
+        }
         let levels = |friday: &[&str]| {
-            let mut rows = Rows::new();
-            for day in [THURSDAY, MONDAY] {
-                for name in ["AAA", "BBB", "CCC", "DDD"] {
-                    rows.insert((day, name.into()), bar(1.0));
-                }
-            }
+            let mut rows = Rows::from([((THURSDAY, "AAA".into()), bar(1.0))]);
             for name in friday {
                 rows.insert((FRIDAY, (*name).into()), bar(1.0));
             }
@@ -94,6 +101,9 @@ mod tests {
         assert!(desk.check(check, MONDAY).is_empty());
         // One rate on a holiday doesn't make it a trading day.
         levels(&["AAA"]);
+        assert!(desk.check(check, MONDAY).is_empty());
+        // A series no longer configured doesn't count.
+        levels(&["AAA", "LEFT"]);
         assert!(desk.check(check, MONDAY).is_empty());
         // Half of the levels have it, so the exchange was open.
         levels(&["AAA", "BBB"]);
