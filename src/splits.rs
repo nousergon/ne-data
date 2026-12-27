@@ -1,6 +1,6 @@
 //! Every split on the market since we began, by the day it took effect. Nothing else in the store knows about splits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{ToSpan, civil::Date};
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,11 @@ pub fn leave_only_cash<'a>(splits: impl Iterator<Item = (&'a Date, &'a Split)>, 
     }
 }
 
+/// A vendor takes back one now and then. If more than a tenth of what it named is gone, its answer isn't whole.
+pub fn lost_many(lost: usize, had: usize) -> bool {
+    lost > 2 && lost * 10 > had
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Splits {
     /// We have asked for every split up to this day.
@@ -106,6 +111,11 @@ impl Splits {
         }
     }
 
+    /// When we last had a whole list.
+    pub fn asked(&self) -> Option<Date> {
+        self.through
+    }
+
     /// Whether we asked for all splits up to this day.
     pub fn cover(&self, day: Date) -> bool {
         self.through
@@ -118,18 +128,35 @@ impl Splits {
         let found = polygon::splits(ask, key, from, today.saturating_add(AHEAD.days()))
             .map_err(|fault: Fault| fault.to_string())?;
         info!(%from, found = found.len(), "splits");
+        let named: BTreeSet<(&String, Date)> = found.iter().map(|(symbol, day, _)| (symbol, *day)).collect();
+        let held = self
+            .by_symbol
+            .iter()
+            .flat_map(|(symbol, days)| days.range(from..).map(move |(day, _)| (symbol, *day)));
+        let held: Vec<_> = held.collect();
+        let lost = held.iter().filter(|one| !named.contains(one)).count();
+        if lost_many(lost, held.len()) {
+            return Err(format!(
+                "polygon has {lost} of {} no more, so the last list stays",
+                held.len()
+            ));
+        }
         for (symbol, days) in &mut self.by_symbol {
             let asked = days.split_off(&from);
-            let still = |day: &Date| found.iter().any(|(name, on, _)| name == symbol && on == day);
+            let still = |day: &Date| named.contains(&(symbol, *day));
             for (day, split) in asked.into_iter().filter(|(day, _)| !still(day)) {
                 warn!(symbol, %day, "the vendor took a split back");
                 self.withdrawn.entry(symbol.clone()).or_default().insert(day, split);
             }
         }
         for (symbol, day, split) in found {
+            if let Some(days) = self.withdrawn.get_mut(&symbol) {
+                days.remove(&day);
+            }
             self.by_symbol.entry(symbol).or_default().insert(day, split);
         }
         self.by_symbol.retain(|_, days| !days.is_empty());
+        self.withdrawn.retain(|_, days| !days.is_empty());
         self.through = Some(today);
         let file = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         store.write(FILE, file.into())
@@ -167,5 +194,32 @@ mod tests {
         assert!(!double.seen_between(100.0, 97.0));
         // Too small to tell, so the vendor's word counts.
         assert!(Split { from: 1.0, to: 1.05 }.seen_between(100.0, 97.0));
+    }
+
+    #[test]
+    fn a_short_list_takes_back_every_split() {
+        use std::cell::RefCell;
+
+        use serde_json::json;
+
+        use crate::fake::*;
+
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let splits = RefCell::new(Splits::default());
+        let ask = |count: usize| {
+            let row = |n| json!({"ticker": format!("S{n}"), "execution_date": FRIDAY, "split_from": 1, "split_to": 2});
+            let answer = json!({"results": (0..count).map(row).collect::<Vec<_>>()});
+            let answers = |_: &str| Ok(answer.clone());
+            let mut splits = splits.borrow_mut();
+            let result = splits.update(&Fake(&answers), "", &store, WEDNESDAY, MONDAY);
+            (result.is_ok(), splits.by_symbol.len(), splits.withdrawn.len())
+        };
+        assert_eq!(ask(40), (true, 40, 0));
+        assert_eq!(ask(0), (false, 40, 0));
+        assert_eq!(ask(35), (false, 40, 0));
+        // A few are taken back now and then, and one can return.
+        assert_eq!(ask(37), (true, 37, 3));
+        assert_eq!(ask(38), (true, 38, 2));
     }
 }
