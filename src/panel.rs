@@ -32,7 +32,7 @@ const JUMP: f64 = 1.5;
 /// Only new jumps are news.
 const RECENT: usize = 5;
 const ENOUGH: f64 = 0.95;
-const PUBLISHED: &str = "panel/published";
+pub const PUBLISHED: &str = "panel/published";
 /// Changes whenever a column does.
 const VERSION: u32 = 1;
 
