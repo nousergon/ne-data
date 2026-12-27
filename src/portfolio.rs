@@ -90,13 +90,12 @@ pub fn overview(store: &Store) -> Result<Option<Overview>, String> {
 
 /// The closing price in the file of `symbol` on `day`, if it has one and is in `currency`.
 pub fn closing(store: &Store, symbol: &str, day: Date, currency: Option<&str>) -> Result<Option<f64>, String> {
-    let Some(currency) = currency else { return Ok(None) };
     let file = format!("{FOLDER}/{symbol}.parquet");
     let Some(held) = store.read(&file)? else {
         return Ok(None);
     };
     let (about, rows) = parse(held).map_err(|e| format!("can't read {file}: {e}"))?;
-    if about.currency != currency {
+    if Some(about.currency.as_str()) != currency {
         return Ok(None);
     }
     Ok(rows.get(&day).map(|row| row.bar.close))
@@ -409,12 +408,9 @@ fn parse(file: Bytes) -> Result<(About, Rows), FileError> {
     for batch in batches {
         let batch = batch?;
         let column = |name| batch.column_by_name(name).ok_or(FileError::Column(name));
-        let days = column("day")?.as_primitive::<Date32Type>();
-        let closes = column("close")?.as_primitive::<Float64Type>();
-        let number = |name| {
-            let column = column(name)?.as_primitive::<Float64Type>();
-            Ok::<_, FileError>(move |at| column.is_valid(at).then(|| column.value(at)))
-        };
+        let days = column("day")?
+            .as_primitive_opt::<Date32Type>()
+            .ok_or(FileError::Column("day"))?;
         let maybe = |name: &'static str| {
             let Some(column) = batch.column_by_name(name) else {
                 return Ok(None);
@@ -427,8 +423,16 @@ fn parse(file: Bytes) -> Result<(About, Rows), FileError> {
         let (highs, lows, volumes) = (maybe("high")?, maybe("low")?, maybe("volume")?);
         let value =
             |column: Option<&Float64Array>, at| column.and_then(|column| column.is_valid(at).then(|| column.value(at)));
+        let required = |name| maybe(name)?.ok_or(FileError::Column(name));
+        let closes = required("close")?;
+        let number = |name| {
+            let column = required(name)?;
+            Ok::<_, FileError>(move |at| column.is_valid(at).then(|| column.value(at)))
+        };
         let (dividend, split, spin_off) = (number("dividend")?, number("split")?, number("spin_off")?);
-        let sources = column("source")?.as_string::<i32>();
+        let sources = column("source")?
+            .as_string_opt::<i32>()
+            .ok_or(FileError::Column("source"))?;
         for at in 0..batch.num_rows() {
             let bar = Bar {
                 open: None,

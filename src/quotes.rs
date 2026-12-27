@@ -21,7 +21,7 @@ const FILE: &str = "quotes.json";
 const EARLIER: i64 = 14;
 /// The run fails if a larger share of the symbols has no quote.
 const TOLERATED: f64 = 0.05;
-/// A quote this far from the one before it, or many times away from its file's close, is marked.
+/// A move of more than this fraction of the previous price is marked.
 const OFF: f64 = 0.4;
 
 #[derive(Serialize, Deserialize)]
@@ -101,12 +101,14 @@ fn quote(found: Found, store: &Store, symbol: &str) -> Option<Quote> {
     let (previous_day, previous) = (*previous_day, previous.close);
     let earlier = match portfolio::closing(store, symbol, previous_day, found.currency.as_deref()) {
         Ok(close) => close,
-        Err(problem) => {
-            warn!(symbol, problem, "can't read its portfolio file");
+        Err(_) => {
+            warn!(symbol, "can't read its portfolio file");
             None
         }
     };
-    let suspect = ((last - previous) / previous).abs() > OFF
+    // Allow one rounding step at either limit: 4.20 / 3.00 rounds just above 1.4.
+    let limits = (1.0 - OFF).next_down()..=(1.0 + OFF).next_up();
+    let suspect = !limits.contains(&(last / previous))
         || earlier.is_some_and(|close| {
             // The file has the price as it was traded, while `previous` is in today's shares.
             let times: f64 = found
@@ -131,32 +133,30 @@ fn quote(found: Found, store: &Store, symbol: &str) -> Option<Quote> {
 
 #[cfg(test)]
 mod tests {
+    use arrow::array::{Array, Float32Array, Float64Array};
     use serde_json::{Value, json};
 
     use super::*;
     use crate::{fake::*, http::Fault};
 
-    fn save_closes(store: &Store, symbol: &str, currency: &str, closes: &[(Date, f64)]) {
+    fn save_close(store: &Store, symbol: &str, currency: &str, close: impl Array + 'static) {
         use std::sync::Arc;
 
         use arrow::{
-            array::{ArrayRef, Date32Array, Float64Array, RecordBatch, StringArray},
+            array::{ArrayRef, Date32Array, RecordBatch, StringArray},
             datatypes::{Field, Schema},
         };
 
         use crate::bar::{day_number, parquet};
 
-        let numbers = |values: Vec<Option<f64>>| Arc::new(Float64Array::from(values)) as ArrayRef;
-        let none = || numbers(vec![None; closes.len()]);
+        let none = || Arc::new(Float64Array::new_null(1)) as ArrayRef;
         let columns: Vec<ArrayRef> = vec![
-            Arc::new(Date32Array::from_iter_values(
-                closes.iter().map(|(day, _)| day_number(*day)),
-            )),
-            Arc::new(Float64Array::from_iter_values(closes.iter().map(|(_, close)| *close))),
+            Arc::new(Date32Array::from(vec![day_number(FRIDAY)])),
+            Arc::new(close),
             none(),
             none(),
             none(),
-            Arc::new(StringArray::from_iter_values(closes.iter().map(|_| "polygon"))),
+            Arc::new(StringArray::from(vec!["polygon"])),
         ];
         let nullable = [false, false, true, true, true, false];
         let names = ["day", "close", "dividend", "split", "spin_off", "source"];
@@ -171,8 +171,8 @@ mod tests {
             "run": "test",
             "written_at": Timestamp::UNIX_EPOCH,
             "currency": currency,
-            "first": closes.first().unwrap().0,
-            "last": closes.last().unwrap().0,
+            "first": FRIDAY,
+            "last": FRIDAY,
         });
         let file = parquet(&batch, &about.to_string()).unwrap();
         store.write(&format!("portfolio/{symbol}.parquet"), file).unwrap();
@@ -182,7 +182,7 @@ mod tests {
     fn pence_written_as_pounds_is_suspect() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
-        save_closes(&store, "AAA.L", "GBP", &[(FRIDAY, 2.0)]);
+        save_close(&store, "AAA.L", "GBP", Float64Array::from(vec![2.0]));
         let portfolio = Portfolio {
             home: BTreeSet::new(),
             abroad: ["AAA.L".to_owned()].into(),
@@ -214,12 +214,18 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
         let portfolio = Portfolio {
-            home: ["UP".to_owned(), "DOWN".to_owned()].into(),
+            home: ["UP".to_owned(), "DOWN".to_owned(), "LIMIT".to_owned()].into(),
             abroad: BTreeSet::new(),
         };
         let answer = |url: &str| -> Result<Value, Fault> {
-            let last = if url.contains("/UP") { 141.0 } else { 139.0 };
-            let mut answer = yahoo_answer(&[(FRIDAY, 100.0), (MONDAY, 100.0)], json!({}));
+            let (previous, last) = if url.contains("/UP") {
+                (100.0, 141.0)
+            } else if url.contains("/LIMIT") {
+                (3.0, 4.2)
+            } else {
+                (100.0, 139.0)
+            };
+            let mut answer = yahoo_answer(&[(FRIDAY, previous), (MONDAY, last)], json!({}));
             let meta = &mut answer["chart"]["result"][0]["meta"];
             meta["regularMarketPrice"] = json!(last);
             meta["regularMarketTime"] = json!(opening(MONDAY));
@@ -240,6 +246,7 @@ mod tests {
         assert!(!quotes.quotes["DOWN"].suspect);
         let raw: Value = serde_json::from_slice(&store.read("quotes.json").unwrap().unwrap()).unwrap();
         assert_eq!(raw["quotes"]["UP"]["suspect"], json!(true));
+        assert!(raw["quotes"]["LIMIT"].get("suspect").is_none());
         assert!(raw["quotes"]["DOWN"].get("suspect").is_none());
     }
 
@@ -247,7 +254,7 @@ mod tests {
     fn a_split_this_morning_does_not_mark_the_quote() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
-        save_closes(&store, "AAA", "USD", &[(FRIDAY, 400.0)]);
+        save_close(&store, "AAA", "USD", Float64Array::from(vec![400.0]));
         let portfolio = Portfolio {
             home: ["AAA".to_owned()].into(),
             abroad: BTreeSet::new(),
@@ -309,9 +316,8 @@ mod tests {
     fn an_unreadable_portfolio_file_stops_nothing() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
-        store
-            .write("portfolio/AAA.parquet", b"not parquet".to_vec().into())
-            .unwrap();
+        save_close(&store, "AAA", "USD", Float32Array::from(vec![100.0]));
+        assert!(portfolio::closing(&store, "AAA", FRIDAY, None).is_err());
         let portfolio = Portfolio {
             home: ["AAA".to_owned()].into(),
             abroad: BTreeSet::new(),
@@ -321,7 +327,6 @@ mod tests {
             let meta = &mut answer["chart"]["result"][0]["meta"];
             meta["regularMarketPrice"] = json!(101.0);
             meta["regularMarketTime"] = json!(opening(MONDAY));
-            meta["currency"] = json!("USD");
             Ok(answer)
         };
         collect(

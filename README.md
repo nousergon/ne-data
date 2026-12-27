@@ -132,7 +132,14 @@ Portfolio, one file for each symbol in `portfolio/` and for each currency in `ra
 
 What one day brought, with dividends, is `(close + dividend) × split × spin_off ÷ the close before − 1`, where an empty field counts as nothing or as 1. A dividend is for each share of its own day, so after a split on that day. An invented example: a stock closes at 100. The next day one share becomes two, each pays 0.50, and it closes at 51. That is `(51 + 0.50) × 2 ÷ 100 − 1`, or 3%.
 
-If a symbol got nothing new, its `problem` in `portfolio.json` says why, and `failing` since when. A day without a price has no row, and one that comes late is added to its own day. `portfolio.json` has the name, kind, sector, currency and last day of each symbol. In `quotes.json`, `previous` is the close of `previous_day` in the shares of today, and `at` is the time of the price: compare it with your clock, because an exchange can be closed. A quote gets `"suspect": true` when `last` is more than 40% away from `previous`, or when `previous` is less than half or more than twice the closing price of `previous_day` in the symbol's file in `portfolio/`, after the splits that Yahoo names. The field is left out otherwise. The file has the price as it was traded, and one in another currency is not compared. The `quotes` log line counts the marked ones.
+If a symbol got nothing new, its `problem` in `portfolio.json` says why, and `failing` since when. A day without a price has no row, and one that comes late is added to its own day. `portfolio.json` has the name, kind, sector, currency and last day of each symbol. In `quotes.json`, `previous` is the close of `previous_day` in the shares of today, and `at` is the time of the price: compare it with your clock, because an exchange can be closed.
+
+We keep the quote in `quotes.json` and mark it with `"suspect": true` if either check finds a large move.
+
+- `last` is more than 40% away from `previous`.
+- `previous` is less than half or more than twice the close for `previous_day` in the symbol's file in `portfolio/`. The file has the price as it was traded, so we adjust it for splits Yahoo reports after `previous_day` through the day of the quote.
+
+Only the first check applies if the file or the day's row is missing, the file can't be read, or the currencies aren't both known and the same. An unreadable file gets one warning naming the symbol. Unmarked quotes omit the field. The `quotes` log line counts marked quotes under `suspect`.
 
 Company filings, one row for each number in each filing:
 
