@@ -72,7 +72,7 @@ struct Draft {
     open: bool,
     /// Polygon's list for that day has come.
     listed: bool,
-    /// No run has had an answer about its dividends yet.
+    /// The last request for its dividends failed.
     without_dividends: bool,
 }
 
@@ -224,7 +224,7 @@ impl Prices<'_> {
         let unfinished = |day: &Date| {
             let undivided = || files.get(day).is_some_and(|file| file.about.without_dividends);
             let lacks = || best.iter().any(|(symbol, best)| state(*day, symbol) < *best);
-            day.weekday().to_monday_one_offset() < 6 && (lacks() || self.polygon_key.is_some() && undivided())
+            day.weekday().to_monday_one_offset() < 6 && (lacks() || undivided())
         };
         let days = end.series(-1.day()).skip(1).take_while(|day| *day >= first);
         Ok(days.filter(unfinished).collect())
@@ -252,7 +252,7 @@ impl Prices<'_> {
             open: held.is_some(),
             listed: false,
             disputed: held.iter().flat_map(|file| file.about.disputed.clone()).collect(),
-            without_dividends: held.as_ref().is_none_or(|file| file.about.without_dividends),
+            without_dividends: held.as_ref().is_some_and(|file| file.about.without_dividends),
             held,
         };
         if let Some(key) = self.polygon_key.as_ref().filter(|_| day < self.now.date()) {
@@ -375,7 +375,10 @@ impl Prices<'_> {
                     }
                 }
             }
-            Err(fault) => problems.push(format!("dividends: {fault}")),
+            Err(fault) => {
+                problems.push(format!("dividends: {fault}"));
+                drafts.iter_mut().for_each(|draft| draft.without_dividends = true);
+            }
         }
     }
 
@@ -798,25 +801,33 @@ mod tests {
     #[test]
     fn a_dividend_that_nobody_could_tell_us_is_never_asked_for_again() {
         let desk = Desk::new();
-        let answers = |down: bool| {
+        // BBB's price of that day comes late.
+        let answers = |down: bool, late: bool| {
             move |url: &str| {
                 Ok(match url {
                     _ if url.contains("dividends") && down => return Err(Fault::Failed("polygon", "is down".into())),
                     _ if url.contains("dividends") && url.contains("2026-03-04") => {
-                        json!({"results": [{"ticker": "AAA", "ex_dividend_date": WEDNESDAY, "cash_amount": 0.5}]})
+                        let row = |name| json!({"ticker": name, "ex_dividend_date": WEDNESDAY, "cash_amount": 0.5});
+                        json!({"results": [row("AAA"), row("BBB")]})
                     }
                     _ if url.contains("dividends") || url.contains("splits") => json!({"results": []}),
-                    _ => polygon_answer(&[("AAA", 5.0)]),
+                    _ if url.contains("chart") => yahoo_answer(&[], json!({})),
+                    _ if late && url.contains("2026-03-04") => polygon_answer(&[("AAA", 5.0)]),
+                    _ => polygon_answer(&[("AAA", 5.0), ("BBB", 5.0)]),
                 })
             }
         };
-        let run = |day: Date, down| desk.run_days(&["AAA"], day.at(6, 0, 0, 0), true, &answers(down), 1);
-        run(THURSDAY, true).unwrap_err();
-        // Every price of that day is there, and it isn't one of the days asked for.
-        run(MONDAY, false).unwrap();
-        assert_eq!(
-            desk.day(WEDNESDAY).unwrap().rows[&(WEDNESDAY, "AAA".to_owned())].dividend,
-            Some(0.5)
-        );
+        let run = |day: Date, down, late| {
+            let _ = desk.run_days(&["AAA", "BBB"], day.at(6, 0, 0, 0), true, &answers(down, late), 1);
+            let mut held = desk.day(WEDNESDAY).unwrap().rows;
+            let mut paid = |name: &str| held.remove(&(WEDNESDAY, name.to_owned())).and_then(|bar| bar.dividend);
+            (paid("AAA"), paid("BBB"))
+        };
+        assert_eq!(run(THURSDAY, true, true), (None, None));
+        // From here on it isn't one of the days asked for.
+        assert_eq!(run(FRIDAY, false, true), (Some(0.5), None));
+        assert_eq!(run(MONDAY, true, false), (Some(0.5), None));
+        // Every price of that day is there.
+        assert_eq!(run(MONDAY, false, false), (Some(0.5), Some(0.5)));
     }
 }
