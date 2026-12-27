@@ -43,8 +43,12 @@ const CHECKS: &[(&str, Check)] = &[
 
 /// Fails if any check found a problem. One that can't be done counts as a problem, and the others go on.
 pub fn run(stored: &Stored) -> Result<(), String> {
+    run_checks(CHECKS, stored)
+}
+
+fn run_checks(checks: &[(&str, Check)], stored: &Stored) -> Result<(), String> {
     let mut failed = Vec::new();
-    for (name, check) in CHECKS {
+    for (name, check) in checks {
         let problems = check(stored).unwrap_or_else(|problem| vec![problem]);
         for problem in &problems {
             warn!(check = name, problem);
@@ -117,5 +121,62 @@ mod tests {
             })
             .unwrap()
         }
+
+        fn run(&self, checks: &[(&str, Check)]) -> Result<(), String> {
+            run_checks(
+                checks,
+                &Stored {
+                    store: &self.store,
+                    config: &self.config,
+                    symbols: &self.symbols,
+                    today: crate::fake::WEDNESDAY,
+                },
+            )
+        }
+    }
+
+    fn healthy(_: &Stored) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    fn found(_: &Stored) -> Result<Vec<String>, String> {
+        Ok(vec!["something is wrong".to_owned()])
+    }
+
+    fn cannot(_: &Stored) -> Result<Vec<String>, String> {
+        Err("could not check".to_owned())
+    }
+
+    #[test]
+    fn a_check_that_found_something_looks_healthy() {
+        let desk = Desk::new(&[]);
+        let checks = [("healthy", healthy as Check), ("found", found), ("cannot", cannot)];
+        let error = desk.run(&checks).unwrap_err();
+        assert_eq!(error, "found a problem: found cannot");
+        assert!(!error.contains("healthy"));
+    }
+
+    #[test]
+    fn a_check_after_a_failed_one_still_runs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        fn after(_: &Stored) -> Result<Vec<String>, String> {
+            RAN.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+
+        RAN.store(0, Ordering::SeqCst);
+        let desk = Desk::new(&[]);
+        let checks = [("failed", cannot as Check), ("after", after)];
+        assert!(desk.run(&checks).is_err());
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn checks_that_find_nothing_succeed() {
+        let desk = Desk::new(&[]);
+        let checks = [("one", healthy as Check), ("two", healthy)];
+        assert_eq!(desk.run(&checks), Ok(()));
     }
 }
