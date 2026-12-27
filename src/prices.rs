@@ -92,6 +92,13 @@ impl Gaps {
     }
 }
 
+/// Whether the dividends of a day aren't what Polygon says by now.
+fn undivided(day: Date, file: &PriceFile, dividends: &Dividends) -> bool {
+    let mut settled = file.rows.iter().filter(|(_, bar)| bar.source == Source::Polygon);
+    let differs = |((_, symbol), bar): (&(Date, String), &Bar)| bar.dividend != dividends.on(day, symbol);
+    file.about.without_dividends || (dividends.cover(day) && settled.any(differs))
+}
+
 impl Prices<'_> {
     /// Fails only if a source is down or a day lacks many prices, and even then it keeps all it got. A single symbol
     /// never fails a run: the file and the log name it, and the next runs try it again.
@@ -135,7 +142,7 @@ impl Prices<'_> {
         let mut done = Vec::new();
         let mut gaps = Gaps::default();
         for day in recent.into_iter().chain(older) {
-            let Some(file) = self.held(day)?.filter(|file| self.is_final(day, file)) else {
+            let Some(file) = self.held(day)?.filter(|file| self.is_final(day, file, &dividends)) else {
                 days.push(day);
                 continue;
             };
@@ -165,12 +172,13 @@ impl Prices<'_> {
 
     /// Prices don't change after a month, and a day for which every source answered for every symbol is done. So a long
     /// run that broke off goes on where it was, and a new symbol gets the old days that are asked for.
-    fn is_final(&self, day: Date, held: &PriceFile) -> bool {
+    fn is_final(&self, day: Date, held: &PriceFile, dividends: &Dividends) -> bool {
         let asked =
             |symbol: &String| held.rows.contains_key(&(day, symbol.clone())) || held.about.missing.contains(symbol);
         let settled = || held.rows.values().any(|bar| bar.source == Source::Polygon);
         day < self.now.date().saturating_sub(PATIENCE.days())
             && held.about.answered
+            && !undivided(day, held, dividends)
             && self.wanted().all(asked)
             && (self.polygon_key.is_none() || settled())
     }
@@ -249,14 +257,7 @@ impl Prices<'_> {
         };
         // A weekday without a file is a holiday, or a day that every run missed.
         let unfinished = |day: &Date| {
-            let undivided = || {
-                files.get(day).is_some_and(|file| {
-                    let mut settled = file.rows.iter().filter(|(_, bar)| bar.source == Source::Polygon);
-                    let differs =
-                        |((_, symbol), bar): (&(Date, String), &Bar)| bar.dividend != dividends.on(*day, symbol);
-                    file.about.without_dividends || (dividends.cover(*day) && settled.any(differs))
-                })
-            };
+            let undivided = || files.get(day).is_some_and(|file| undivided(*day, file, dividends));
             let lacks = || *day >= patient && best.iter().any(|(symbol, best)| state(*day, symbol) < *best);
             day.weekday().to_monday_one_offset() < 6 && (lacks() || undivided())
         };
