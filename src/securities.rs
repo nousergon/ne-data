@@ -11,10 +11,16 @@ use crate::store::Store;
 
 const FILE: &str = "securities.json";
 
+/// Each id to retire and the id that keeps its history.
+pub type Same = BTreeMap<String, String>;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Security {
     /// Its first ticker, with a number if that was taken before.
     id: String,
+    /// Earlier ids still own their history folders and must never be given out again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    former_ids: BTreeSet<String>,
     /// By the day since when we know it. What it was called before the first one, we don't know.
     tickers: BTreeMap<Date, String>,
     /// Such as `CUSIP 037833100`, by the day since when we know it.
@@ -22,6 +28,9 @@ struct Security {
     /// The SEC's number of the company, by the day since when we know it. Two share classes have the same one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     companies: BTreeMap<Date, u64>,
+    /// Other companies recorded on the very same day as the one we kept.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    other_companies: BTreeMap<u64, Date>,
 }
 
 impl Security {
@@ -62,7 +71,10 @@ impl Securities {
 
     /// Joins the securities that the settings say are the same. The id on the right stays, and gets the other one's
     /// tickers, identifiers and companies. Returns the ids whose events are no longer valid.
-    pub fn join(&mut self, same: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
+    pub fn join(&mut self, same: &Same) -> Result<BTreeSet<String>, String> {
+        if same.is_empty() {
+            return Ok(BTreeSet::new());
+        }
         let rights: BTreeSet<&String> = same.values().collect();
         for (left, right) in same {
             if left == right {
@@ -81,7 +93,7 @@ impl Securities {
         }
         let mut next = self.0.clone();
         let mut forgotten = BTreeSet::new();
-        let mut touched = BTreeSet::new();
+
         for (left, right) in same {
             let Some(at) = next.iter().position(|security| security.id == *left) else {
                 continue;
@@ -91,32 +103,32 @@ impl Securities {
                 .iter_mut()
                 .find(|security| security.id == *right)
                 .ok_or_else(|| format!("same: the register has no {right}"))?;
-            absorb(target, moved, left, right)?;
+            absorb(target, moved)?;
             forgotten.insert(left.clone());
             forgotten.insert(right.clone());
-            touched.insert(right.clone());
         }
-        for id in touched {
-            let Some(security) = next.iter_mut().find(|security| security.id == id) else {
+        for id in rights.into_iter().filter(|id| forgotten.contains(*id)) {
+            let Some(at) = next.iter().position(|security| security.id == *id) else {
                 continue;
             };
-            security.tickers = earliest(security.tickers.clone());
-            security.companies = earliest(security.companies.clone());
+            let tickers = std::mem::take(&mut next[at].tickers);
+            // Getting the same ticker back from a third security starts a new period of ownership.
+            next[at].tickers = earliest(tickers, |since, day, ticker| {
+                next.iter()
+                    .any(|other| other.tickers.range(since..day).any(|(_, name)| name == ticker))
+            });
+            next[at].companies = earliest(std::mem::take(&mut next[at].companies), |_, _, _| false);
         }
         self.0 = next;
-        Ok(forgotten.into_iter().collect())
+        Ok(forgotten)
     }
 
-    /// Applies the `[same]` table. Same as `join`.
-    #[allow(dead_code)]
-    pub fn same(&mut self, same: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
-        self.join(same)
-    }
-
-    /// Applies the `[same]` table. Same as `join`.
-    #[allow(dead_code)]
-    pub fn merge(&mut self, same: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
-        self.join(same)
+    pub fn former_ids(&self, id: &str) -> impl Iterator<Item = &String> {
+        self.0
+            .iter()
+            .find(|security| security.id == id)
+            .into_iter()
+            .flat_map(|security| &security.former_ids)
     }
 
     /// Finds the security that a list names today, or adds it. `stayed` says that the same ticker and
@@ -130,14 +142,20 @@ impl Securities {
         let at = match found[..] {
             [at] => at,
             [] => {
-                let taken = |id: &str| self.0.iter().any(|security| security.id == id);
+                let taken = |id: &str| {
+                    self.0
+                        .iter()
+                        .any(|security| security.id == id || security.former_ids.contains(id))
+                };
                 let ids = std::iter::once(ticker.to_owned()).chain((2..).map(|n| format!("{ticker}.{n}")));
                 let id = ids.into_iter().find(|id| !taken(id)).unwrap_or_default();
                 self.0.push(Security {
                     id,
+                    former_ids: BTreeSet::new(),
                     tickers: BTreeMap::new(),
                     identifiers: BTreeMap::new(),
                     companies: BTreeMap::new(),
+                    other_companies: BTreeMap::new(),
                 });
                 self.0.len() - 1
             }
@@ -193,7 +211,10 @@ impl Securities {
 
     /// Every company that a security belongs or belonged to.
     pub fn companies(&self) -> BTreeSet<u64> {
-        let companies = self.0.iter().flat_map(|security| security.companies.values());
+        let companies = self
+            .0
+            .iter()
+            .flat_map(|security| security.companies.values().chain(security.other_companies.keys()));
         companies.copied().collect()
     }
 
@@ -246,36 +267,48 @@ impl Securities {
 
 /// Adds another security's history, keeping the earliest day of each entry. Refuses two different tickers since the
 /// same day, because which one is right can't be known.
-fn absorb(into: &mut Security, other: Security, left: &str, right: &str) -> Result<(), String> {
+fn absorb(into: &mut Security, other: Security) -> Result<(), String> {
     for (day, ticker) in other.tickers {
         if let Some(held) = into.tickers.get(&day) {
             if held != &ticker {
                 return Err(format!(
-                    "same: {left} and {right} had different tickers since {day}: {ticker} and {held}"
+                    "same: {} and {} had different tickers since {day}: {ticker} and {held}",
+                    other.id, into.id
                 ));
             }
         } else {
             into.tickers.insert(day, ticker);
         }
     }
+    into.former_ids.insert(other.id);
+    into.former_ids.extend(other.former_ids);
     for (id, day) in other.identifiers {
         into.identifiers
             .entry(id)
             .and_modify(|since| *since = (*since).min(day))
             .or_insert(day);
     }
-    for (day, company) in other.companies {
-        into.companies.entry(day).or_insert(company);
+    let conflicts = other.companies.into_iter().filter_map(|(day, company)| {
+        (*into.companies.entry(day).or_insert(company) != company).then_some((company, day))
+    });
+    for (company, day) in conflicts.chain(other.other_companies) {
+        into.other_companies
+            .entry(company)
+            .and_modify(|since| *since = (*since).min(day))
+            .or_insert(day);
     }
     Ok(())
 }
 
 /// Keeps the first day of each run of the same value, so a ticker or company that both securities had starts at its
 /// earliest day.
-fn earliest<T: PartialEq>(map: BTreeMap<Date, T>) -> BTreeMap<Date, T> {
+fn earliest<T: PartialEq>(map: BTreeMap<Date, T>, interrupted: impl Fn(Date, Date, &T) -> bool) -> BTreeMap<Date, T> {
     let mut kept: BTreeMap<Date, T> = BTreeMap::new();
     for (day, value) in map {
-        if kept.values().next_back() != Some(&value) {
+        if kept
+            .last_key_value()
+            .is_none_or(|(&since, last)| last != &value || interrupted(since, day, &value))
+        {
             kept.insert(day, value);
         }
     }
@@ -315,13 +348,29 @@ mod tests {
         register.belongs("OLD", 10, WEDNESDAY);
         register.belongs("NEW", 10, FRIDAY);
         let same = BTreeMap::from([("NEW".to_owned(), "OLD".to_owned())]);
-        assert_eq!(register.join(&same).unwrap(), ["NEW".to_owned(), "OLD".to_owned()]);
+        assert_eq!(
+            register.join(&same).unwrap(),
+            ["NEW".to_owned(), "OLD".to_owned()].into()
+        );
         assert_eq!(register.0.len(), 1);
         assert_eq!(register.id("OLD", WEDNESDAY), "OLD");
         assert_eq!(register.id("NEW", FRIDAY), "OLD");
         assert_eq!(register.names("OLD").len(), 2);
         assert_eq!(register.company("NEW", FRIDAY), Some((WEDNESDAY, 10)));
-        assert_eq!(register.join(&same).unwrap(), Vec::<String>::new());
+        assert!(register.join(&same).unwrap().is_empty());
+    }
+
+    #[test]
+    fn joining_loses_the_ticker_when_it_changed_hands_in_between() {
+        let mut register = Securities::default();
+        register.see("AAA", &ids("1"), false, WEDNESDAY).unwrap();
+        register.see("AAA", &ids("2"), false, THURSDAY).unwrap();
+        register.see("AAA", &ids("3"), false, FRIDAY).unwrap();
+        register.join(&[("AAA.3".into(), "AAA".into())].into()).unwrap();
+        assert_eq!(
+            [WEDNESDAY, THURSDAY, FRIDAY].map(|day| register.id("AAA", day)),
+            ["AAA", "AAA.2", "AAA"]
+        );
     }
 
     #[test]

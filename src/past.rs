@@ -103,6 +103,7 @@ impl Pasts<'_> {
         let histories = Histories {
             ask: self.ask,
             store: self.store,
+            securities: register,
             sessions: &sessions,
             start: self.history_start,
             now: self.now,

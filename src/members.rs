@@ -11,7 +11,7 @@ use crate::{
     config::Index,
     events::Events,
     http::Ask,
-    securities::Securities,
+    securities::{Same, Securities},
     sources::{fund, wikipedia},
     store::Store,
 };
@@ -109,7 +109,7 @@ pub fn collect(
     ask: &dyn Ask,
     store: &Store,
     indexes: &BTreeMap<String, Index>,
-    same: &BTreeMap<String, String>,
+    same: &Same,
     now: Timestamp,
     run: &str,
 ) -> Result<(), String> {
@@ -263,22 +263,35 @@ mod tests {
     }
 
     #[test]
-    fn joining_ids_before_a_list_accepts_both_identifiers_and_clears_events() {
+    fn joining_loses_a_company_or_leaves_stale_events() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
         let mut register = Securities::default();
         register.see("OLD", &["CUSIP 1".to_owned()], false, THURSDAY).unwrap();
         register.see("NEW", &["CUSIP 2".to_owned()], false, FRIDAY).unwrap();
+        register.belongs("OLD", 10, FRIDAY);
+        register.belongs("NEW", 20, FRIDAY);
         register.write(&store).unwrap();
         let held = serde_json::json!({"since": "2026-03-04", "dividends": {}, "splits": {}, "apart": {}});
         let events = serde_json::json!({"OLD": held, "NEW": held, "KEEP": held});
         store.write("events.json", events.to_string().into()).unwrap();
-        let same = BTreeMap::from([("NEW".to_owned(), "OLD".to_owned())]);
-        let indexes = BTreeMap::new();
+        let config: crate::config::Config = toml::from_str(
+            r#"
+            store = ""
+            symbols = ""
+            history_start = "2016-01-01"
+            [same]
+            "NEW" = "OLD"
+        "#,
+        )
+        .unwrap();
+        let same = config.same;
+        let indexes = config.indexes;
         let down = |_: &str| Err(crate::http::Fault::Failed("fund", "can't be reached".into()));
         collect(&Fake(&down), &store, &indexes, &same, Timestamp::UNIX_EPOCH, "test").unwrap();
         let left = store.read("securities.json").unwrap().unwrap();
-        let register = Securities::read(&store).unwrap();
+        let mut register = Securities::read(&store).unwrap();
+        assert_eq!(register.companies(), [10, 20].into());
         assert_eq!(register.id("OLD", THURSDAY), "OLD");
         assert_eq!(register.id("NEW", FRIDAY), "OLD");
         let events: serde_json::Value = serde_json::from_slice(&store.read("events.json").unwrap().unwrap()).unwrap();
@@ -287,6 +300,11 @@ mod tests {
         // A second run has no left id to join, and writes nothing.
         collect(&Fake(&down), &store, &indexes, &same, Timestamp::UNIX_EPOCH, "test").unwrap();
         assert_eq!(store.read("securities.json").unwrap().unwrap(), left);
+
+        // A third company can take the ticker, but never the id or its saved history.
+        register.see("NEW", &["CUSIP 3".into()], false, MONDAY).unwrap();
+        assert_eq!(register.id("NEW", MONDAY), "NEW.2");
+        assert!(register.join(&same).unwrap().is_empty());
     }
 
     #[test]

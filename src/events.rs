@@ -111,12 +111,12 @@ impl Events {
     }
 
     /// Drops what we have for these securities, so that the next run asks for their whole past again.
-    pub fn forget(&mut self, ids: &[String]) -> bool {
-        let mut dropped = false;
+    pub fn forget(&mut self, ids: &BTreeSet<String>) -> bool {
+        let before = self.0.len();
         for id in ids {
-            dropped |= self.0.remove(id).is_some();
+            self.0.remove(id);
         }
-        dropped
+        self.0.len() != before
     }
 
     /// The day from which to ask about a security that we have since `first`.
@@ -279,12 +279,12 @@ mod tests {
         events.add("OLD", &days, &BTreeMap::new(), found()).unwrap();
         let today = WEDNESDAY.saturating_add(100.days());
         assert!(events.from("OLD", WEDNESDAY, today) > WEDNESDAY);
-        assert!(events.forget(&["OLD".to_owned(), "NEW".to_owned()]));
+        assert!(events.forget(&["OLD".to_owned(), "NEW".to_owned()].into()));
         assert_eq!(
             events.from("OLD", WEDNESDAY, today),
             WEDNESDAY.saturating_sub(EARLIER.days())
         );
-        assert!(!events.forget(&["OLD".to_owned()]));
+        assert!(!events.forget(&["OLD".to_owned()].into()));
     }
 
     #[test]

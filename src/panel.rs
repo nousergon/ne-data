@@ -470,17 +470,13 @@ mod tests {
             // The prices job does this, and fails if it can't.
             let _ = splits.update(&Fake(answers), "", &self.store, WEDNESDAY, MONDAY);
             let _ = update_dividends(&self.store, answers);
-            let mut securities = Securities::default();
-            for (ticker, cusip, day) in [("OLD", "1", FRIDAY), ("NEW", "1", MONDAY), ("OLD", "2", MONDAY)] {
-                securities.see(ticker, &[cusip.to_owned()], false, day).unwrap();
-            }
             let panel = Panel {
                 past: Pasts {
                     ask: &Fake(answers),
                     store: &self.store,
                     symbols: &Symbols {
                         listed: listed.iter().map(|s| (*s).to_owned()).collect(),
-                        securities,
+                        securities: Securities::read(&self.store)?,
                         ..Symbols::default()
                     },
                     levels: BTreeSet::new(),
@@ -620,6 +616,11 @@ mod tests {
     fn a_new_name_starts_without_a_past() {
         // It was renamed on Monday, and another company took the old name.
         let desk = Desk::new(&[(FRIDAY, &[("OLD", 9.0)]), (MONDAY, &[("NEW", 9.5), ("OLD", 50.0)])]);
+        let mut securities = Securities::default();
+        for (ticker, cusip, day) in [("OLD", "1", FRIDAY), ("NEW", "1", MONDAY), ("OLD", "2", MONDAY)] {
+            securities.see(ticker, &[cusip.to_owned()], false, day).unwrap();
+        }
+        securities.write(&desk.store).unwrap();
         let answers = |url: &str| match url {
             _ if url.contains("massive") => Ok(json!({})),
             _ if url.contains("/NEW") => Ok(yahoo_answer(
@@ -637,6 +638,60 @@ mod tests {
         };
         assert_eq!(closes("NEW"), [8.0, 9.0, 9.5]);
         assert_eq!(closes("OLD"), [50.0]);
+    }
+
+    #[test]
+    fn joining_two_ids_leaves_a_gap_in_the_table() {
+        let desk = Desk::new(&[(FRIDAY, &[("OLD", 9.0)]), (MONDAY, &[("NEW", 9.5)])]);
+        let mut securities = Securities::default();
+        securities.see("OLD", &["1".into()], false, FRIDAY).unwrap();
+        securities.see("NEW", &["2".into()], false, MONDAY).unwrap();
+        // Both histories are complete. Only the one under the retiring id has Thursday.
+        for (id, before, joined, close) in [("OLD", WEDNESDAY, FRIDAY, 9.0), ("NEW", THURSDAY, MONDAY, 9.5)] {
+            let file = PriceFile {
+                rows: [
+                    ((before, id.to_owned()), bar_at(8.0)),
+                    ((joined, id.to_owned()), bar_at(close)),
+                ]
+                .into(),
+                about: crate::bar::About {
+                    joined: Some(joined),
+                    ..Default::default()
+                },
+            };
+            desk.store
+                .write(&format!("history/{id}/{joined}.parquet"), file.to_parquet().unwrap())
+                .unwrap();
+        }
+        securities.join(&[("NEW".into(), "OLD".into())].into()).unwrap();
+        securities.write(&desk.store).unwrap();
+        desk.run(&["NEW"], &|url| {
+            if url.contains("massive") {
+                Ok(json!({}))
+            } else {
+                Ok(yahoo_answer(&[(MONDAY, 9.5)], json!({})))
+            }
+        })
+        .unwrap();
+        let (_, panel) = newest(&desk.store).unwrap().unwrap();
+        let file = desk.store.read(&panel.prices).unwrap().unwrap();
+        let batch = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let ids = batch.column_by_name("id").unwrap().as_string::<i32>();
+        let days = batch
+            .column_by_name("trading_day")
+            .unwrap()
+            .as_primitive::<Date32Type>();
+        assert_eq!(ids.iter().collect::<Vec<_>>(), [Some("OLD"); 4]);
+        assert_eq!(
+            days.values().as_ref(),
+            [WEDNESDAY, THURSDAY, FRIDAY, MONDAY].map(day_number)
+        );
     }
 
     #[test]

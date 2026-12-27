@@ -6,7 +6,7 @@ use jiff::civil::Date;
 use serde::Deserialize;
 use url::Url;
 
-use crate::news::Topics;
+use crate::{news::Topics, securities::Same};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,9 +19,8 @@ pub struct Config {
     pub portfolio: Option<String>,
     #[serde(default)]
     pub indexes: BTreeMap<String, Index>,
-    /// Two ids of ours that are the same security. The one on the right stays.
     #[serde(default)]
-    pub same: BTreeMap<String, String>,
+    pub same: Same,
     #[serde(default)]
     pub levels: BTreeMap<String, Level>,
     #[serde(default)]
