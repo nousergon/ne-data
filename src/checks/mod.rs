@@ -13,6 +13,7 @@ mod members;
 mod missing;
 mod news;
 mod portfolio;
+mod splits;
 mod strangers;
 
 pub struct Stored<'a> {
@@ -34,6 +35,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("missing", missing::check),
     ("news", news::check),
     ("portfolio", portfolio::check),
+    ("splits", splits::check),
     ("strangers", strangers::check),
 ];
 
