@@ -19,14 +19,10 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     };
     let held: BTreeSet<Date> = files.iter().map(|(day, _)| *day).collect();
-    let rows = match stored.store.read(FILE)? {
-        Some(file) => {
-            PriceFile::from_parquet(file)
-                .map_err(|e| format!("can't read {FILE}: {e}"))?
-                .rows
-        }
-        None => return Ok(Vec::new()),
+    let Some(file) = PriceFile::read(stored.store, FILE)? else {
+        return Ok(Vec::new());
     };
+    let rows = file.rows;
     let mut on_day: BTreeMap<Date, usize> = BTreeMap::new();
     for (day, name) in rows.keys() {
         if first < day && day < last && levels.contains_key(name) {
