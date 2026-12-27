@@ -99,7 +99,7 @@ The table:
 | `source` | `yahoo` is an evening price or from the past, `polygon` is settled |
 | `listed` | Whether the symbol is on your list today |
 
-A new dividend may be missing after `dividends_through` in the metadata entry `collector`. Four days after that no table is made.
+A new dividend may be missing after `dividends_through` in the metadata entry `collector`. If the last prices are from more than four days after it, no table is made.
 
 `{run}-contributions.parquet` beside it says how much each member moved its index on the last day: `weight` at the close before, `return` without dividends, and `contribution`, all as fractions.
 
