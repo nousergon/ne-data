@@ -58,7 +58,7 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `missed_day`: a weekday between the first and last price files has no price file, but more than half the configured levels have a value for it.
 - `register`: two securities have the same newest ticker since the same day, or share an identifier.
 
-If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol whose prices or volumes differ.
+If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol whose prices or volumes differ. For closing prices it says why when our adjustments prove it: `they lack` a dividend or split, an adjustment has `other size`, or the prices only differ by `rounding`. The `compared` line counts the symbols left `unexplained`.
 
 Daily files, histories and levels:
 
