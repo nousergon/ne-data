@@ -68,7 +68,7 @@ Daily files, histories and levels:
 | `day`, `symbol` | |
 | `open`, `high`, `low`, `close`, `vwap` | As traded, in the currency of the exchange |
 | `volume` | Shares |
-| `dividend` | By Polygon's list only. Paid on each share. Who buys on this day or later doesn't get it |
+| `dividend` | By Polygon's list only. Paid on each share. Who buys on this day or later doesn't get it. A list that suddenly lacks many takes none back |
 | `source` | `yahoo` is an evening price, `polygon` and `fred` are settled |
 
 A history holds what Yahoo said. The table corrects it with the splits that are known by then.

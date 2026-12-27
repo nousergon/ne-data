@@ -13,7 +13,7 @@ use crate::{
     members::Symbols,
     merge::{Apart, merge},
     sources::{fred, polygon, yahoo},
-    splits::{Splits, insists, lost_many},
+    splits::{Splits, lost_many},
     store::Store,
 };
 
@@ -376,21 +376,20 @@ impl Prices<'_> {
                 });
                 let had: Vec<_> = had.collect();
                 let lost = had.iter().filter(|one| !found.contains_key(one)).count();
-                let short = lost_many(lost, had.len());
+                // On an ordinary day somebody pays, so an empty list is a fault.
+                let short = lost_many(lost, had.len()) || (found.is_empty() && lost > 0);
                 if short {
                     problems.push(format!("dividends: polygon has {lost} of {} no more", had.len()));
                 }
                 for draft in drafts {
                     // The next runs ask again.
-                    draft.without_dividends = short && !insists(!found.is_empty(), draft.day, self.now.date());
-                    if draft.without_dividends {
-                        continue;
-                    }
+                    draft.without_dividends = short;
                     for (symbol, bar) in &mut draft.bars {
                         // If its list lacks the ticker, another company may have had it.
                         let known = bar.source == Source::Polygon || !draft.listed;
                         let paid = found.get(&(draft.day, symbol.clone())).copied();
-                        bar.dividend = paid.filter(|_| known);
+                        // A short list can add one, and never takes one back.
+                        bar.dividend = paid.filter(|_| known).or(bar.dividend.filter(|_| short));
                     }
                 }
             }
@@ -824,26 +823,44 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_list_of_dividends_makes_them_losses() {
+    fn a_short_list_of_dividends_makes_the_others_losses() {
         let desk = Desk::new();
-        let names = ["AAA", "BBB", "CCC"];
-        let run = |pays: bool| {
+        let names = ["AAA", "BBB", "CCC", "DDD"];
+        let run = |day: Date, paying: &'static [&'static str]| {
             let answers = move |url: &str| {
                 let row = |name: &&str| json!({"ticker": name, "ex_dividend_date": FRIDAY, "cash_amount": 0.5});
                 Ok(match url {
-                    _ if url.contains("dividends") && pays => {
-                        json!({"results": names.iter().map(row).collect::<Vec<_>>()})
-                    }
-                    _ if url.contains("dividends") || url.contains("splits") => json!({"results": []}),
+                    _ if url.contains("dividends") => json!({"results": paying.iter().map(row).collect::<Vec<_>>()}),
+                    _ if url.contains("splits") => json!({"results": []}),
                     _ => polygon_answer(&names.map(|name| (name, 5.0))),
                 })
             };
-            desk.run(&names, MONDAY.at(6, 0, 0, 0), true, &answers)
+            let problem = desk.run(&names, day.at(6, 0, 0, 0), true, &answers).err();
+            let day = desk.day(FRIDAY).unwrap();
+            let paid = day.rows.values().filter(|bar| bar.dividend == Some(0.5)).count();
+            (problem.unwrap_or_default(), paid, day.about.without_dividends)
         };
-        run(true).unwrap();
-        assert!(run(false).unwrap_err().contains("has 3 of 3 no more"));
-        let day = desk.day(FRIDAY).unwrap();
-        assert!(day.about.without_dividends && day.rows.values().all(|bar| bar.dividend == Some(0.5)));
+        assert_eq!(run(MONDAY, &["AAA"]), (String::new(), 1, false));
+        let (problem, paid, again) = run(MONDAY, &[]);
+        assert!(
+            problem.contains("has 1 of 1 no more") && paid == 1 && again,
+            "{problem}"
+        );
+        assert_eq!(run(MONDAY, &["AAA", "BBB", "CCC"]), (String::new(), 3, false));
+        // However late it is, it takes nothing back, adds what is new, and the next run asks again.
+        for day in [
+            MONDAY,
+            MONDAY.saturating_add(11.days()),
+            MONDAY.saturating_add(25.days()),
+        ] {
+            let (problem, paid, again) = run(day, &["DDD"]);
+            assert!(problem.contains("has 3 of ") && paid == 4 && again, "{problem} {paid}");
+        }
+        // One that it takes back in a whole list is gone.
+        assert_eq!(
+            run(MONDAY.saturating_add(25.days()), &["AAA", "BBB", "CCC"]),
+            (String::new(), 3, false)
+        );
     }
 
     #[test]
