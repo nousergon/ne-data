@@ -1,10 +1,16 @@
 //! Stands in for the internet in tests.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
-use jiff::civil::Date;
+use jiff::{Timestamp, ToSpan, civil::Date};
 use serde_json::{Value, json};
 
-use crate::http::{Ask, Fault, Key};
+use crate::{
+    dividends::{Dividends, Request},
+    http::{Ask, Fault, Key},
+    store::Store,
+};
 
 /// Four trading days in a row, with a weekend before the last.
 pub const WEDNESDAY: Date = jiff::civil::date(2026, 3, 4);
@@ -18,12 +24,32 @@ pub struct Fake<'a>(pub &'a Answers<'a>);
 
 impl Ask for Fake<'_> {
     fn get(&self, _: &'static str, url: &str, _: Key) -> Result<Bytes, Fault> {
-        let lists = url.contains("reference/splits") || url.contains("v1/dividends");
-        Ok(match (self.0)(url)? {
-            // Then the list names only a stock that isn't ours.
-            Value::Object(answer) if lists && answer.is_empty() => {
+        let list = |of: &str, day| url.contains(of).then_some(day);
+        let list = list("reference/splits", "execution_date").or(list("v1/dividends", "ex_dividend_date"));
+        let mut answer = (self.0)(url)?;
+        let mut seen = BTreeMap::new();
+        for row in answer
+            .get_mut("results")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(day), None) = (row.get("ex_dividend_date"), row.get("id")) {
+                let count = seen.entry(format!("{} {day}", row["ticker"])).or_insert(0);
+                *count += 1;
+                row["id"] = json!(format!("{} {day} {count}", row["ticker"]));
+            }
+        }
+        Ok(match answer {
+            // If an answer isn't for that list, it names only a stock that isn't ours.
+            answer if list.is_some_and(|day| answer["results"][0][day].is_null() && answer["results"] != json!([])) => {
+                // The dividends are asked for two weeks ahead.
+                let last: Option<Date> = url
+                    .split_once("date.lte=")
+                    .and_then(|(_, rest)| rest.get(..10)?.parse().ok());
+                let paid = last.map_or(FRIDAY, |last| last.saturating_sub(14.days()));
                 json!({"results": [{"ticker": "ELSE", "execution_date": FRIDAY, "split_from": 1, "split_to": 2,
-                                    "ex_dividend_date": FRIDAY, "cash_amount": 0.1}]})
+                                    "id": "ELSE", "ex_dividend_date": paid, "cash_amount": 0.1}]})
                 .to_string()
                 .into()
             }
@@ -32,6 +58,20 @@ impl Ask for Fake<'_> {
             answer => answer.to_string().into(),
         })
     }
+}
+
+/// What the prices job does before anything needs them.
+pub fn update_dividends(store: &Store, answers: &Answers) -> Result<(), String> {
+    let request = Request {
+        ask: &Fake(answers),
+        key: "",
+        first: WEDNESDAY,
+        today: MONDAY,
+        now: Timestamp::UNIX_EPOCH,
+        run: "",
+        ours: &|_| true,
+    };
+    Dividends::read(store)?.update(&request, store)
 }
 
 pub fn yahoo_answer(bars: &[(Date, f64)], splits: Value) -> Value {

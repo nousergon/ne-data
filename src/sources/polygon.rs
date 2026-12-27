@@ -1,13 +1,12 @@
 //! Every US stock of one day in one call, the morning after, and every split and dividend.
 
-use std::collections::BTreeMap;
-
 use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use super::{ours, price};
 use crate::{
     bar::{Bar, Bars, Source},
+    dividends::Dividend,
     http::{Ask, Fault, Key},
     news::Article,
     splits::Split,
@@ -57,8 +56,8 @@ pub fn day(ask: &dyn Ask, key: &str, day: Date) -> Result<Bars, Fault> {
 
 #[derive(Deserialize)]
 struct Page<T> {
-    #[serde(default = "Vec::new")]
-    results: Vec<T>,
+    status: Option<String>,
+    results: Option<Vec<T>>,
     next_url: Option<String>,
 }
 
@@ -72,10 +71,15 @@ struct SplitRow {
 
 #[derive(Deserialize)]
 struct DividendRow {
+    id: String,
     ticker: String,
     ex_dividend_date: Date,
     cash_amount: f64,
     currency: Option<String>,
+    distribution_type: Option<String>,
+    declaration_date: Option<Date>,
+    record_date: Option<Date>,
+    pay_date: Option<Date>,
 }
 
 #[derive(Deserialize)]
@@ -127,20 +131,29 @@ pub fn splits(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<(Str
     Ok(rows.into_iter().map(split).collect())
 }
 
-/// What each share paid in dollars, by the first day whose buyers don't get it. A stock can pay two on one day.
-pub fn dividends(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<BTreeMap<(Date, String), f64>, Fault> {
+/// Every dividend on the market whose first day without it is one of those. A stock can pay two on one day.
+pub fn dividends(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<Dividend>, Fault> {
     // The older `v3/reference/dividends` lacks the second one, and those of a stock that got a new ticker.
     let by = "ex_dividend_date";
-    let mut rows: Vec<DividendRow> = all(
+    let rows: Vec<DividendRow> = all(
         ask,
         key,
         format!("{HOST}stocks/v1/dividends?{by}.gte={from}&{by}.lte={to}&sort={by}.asc&limit=5000"),
     )?;
-    rows.retain(|row| row.currency.as_deref().is_none_or(|currency| currency == "USD"));
-    let mut found = BTreeMap::new();
-    for row in some("dividend", rows)? {
-        *found.entry((row.ex_dividend_date, ours(row.ticker))).or_default() += row.cash_amount;
-    }
+    let dividend = |row: DividendRow| Dividend {
+        id: row.id,
+        symbol: ours(row.ticker),
+        ex: row.ex_dividend_date,
+        amount: row.cash_amount,
+        currency: row.currency,
+        kind: row.distribution_type,
+        declared: row.declaration_date,
+        record: row.record_date,
+        paid: row.pay_date,
+    };
+    let (dollars, others) = rows.into_iter().map(dividend).partition(Dividend::in_dollars);
+    let mut found = some("dividend", dollars)?;
+    found.extend(others);
     Ok(found)
 }
 
@@ -172,7 +185,12 @@ fn all<T: DeserializeOwned>(ask: &dyn Ask, key: &str, first: String) -> Result<V
             return Err(unreadable());
         }
         let page: Page<T> = Page::deserialize(ask.json(NAME, &url, Key::Bearer(key))?).map_err(|_| unreadable())?;
-        found.extend(page.results);
+        if page.status.is_some_and(|status| status != "OK" && status != "DELAYED") {
+            return Err(unreadable());
+        }
+        // Only a whole answer without rows can lack the field.
+        let first = found.is_empty() && page.next_url.is_none();
+        found.extend(page.results.or(first.then(Vec::new)).ok_or_else(unreadable)?);
         next = page.next_url;
     }
     Ok(found)

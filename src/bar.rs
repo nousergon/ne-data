@@ -63,7 +63,7 @@ pub struct Bar {
     pub close: f64,
     pub volume: Option<f64>,
     pub vwap: Option<f64>,
-    /// Paid on each share, and no longer to those who buy from this day on.
+    /// Paid on each share, and no longer to those who buy from this day on. A daily file lacks it.
     pub dividend: Option<f64>,
     pub source: Source,
 }
@@ -101,9 +101,9 @@ pub struct About {
     /// Every source answered. So what is missing isn't there, and wasn't only late.
     #[serde(default)]
     pub answered: bool,
-    /// The last request for the dividends of this day failed. So one may be missing, also for a price that came late.
+    /// Polygon's list of that day's prices came.
     #[serde(default)]
-    pub without_dividends: bool,
+    pub listed: bool,
     /// Only a history has this and the next one. The day on which its prices meet those that we collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<Date>,

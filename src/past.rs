@@ -6,7 +6,8 @@ use jiff::{Timestamp, civil::Date};
 use tracing::warn;
 
 use crate::{
-    bar::Bar,
+    bar::{Bar, Source},
+    dividends::Dividends,
     events::{Events, needs_yahoo},
     history::{Histories, Series},
     http::{Ask, at_once},
@@ -37,6 +38,8 @@ pub struct Whole {
     pub symbols: Vec<Past>,
     /// Listed symbols for whose dividends there is no new answer. They keep what we had.
     pub unpaid: Vec<String>,
+    /// Until this day we know every dividend that Polygon knows.
+    pub dividends_through: Option<Date>,
 }
 
 pub struct Past {
@@ -80,7 +83,8 @@ impl Pasts<'_> {
     pub fn read(&self, only: Option<&BTreeSet<String>>) -> Result<Whole, String> {
         let splits = Splits::read(self.store)?;
         let register = &self.symbols.securities;
-        let (sessions, mut collected) = self.collected()?;
+        let dividends = Dividends::read(self.store)?;
+        let (sessions, mut collected) = self.collected(&dividends)?;
         if let Some(only) = only {
             collected.retain(|id, _| only.contains(&register.ticker(id, self.today)));
         }
@@ -89,6 +93,11 @@ impl Pasts<'_> {
         if !splits.cover(last) {
             return Err(format!(
                 "there is no list of splits up to {last}, and a split would look like a loss"
+            ));
+        }
+        if !sessions.first().is_some_and(|first| dividends.cover(*first, last)) {
+            return Err(format!(
+                "there is no list of dividends up to {last}, and a dividend would look like a loss"
             ));
         }
         let histories = Histories {
@@ -137,6 +146,7 @@ impl Pasts<'_> {
             last,
             symbols,
             unpaid,
+            dividends_through: dividends.through(),
         })
     }
 
@@ -184,13 +194,16 @@ impl Pasts<'_> {
         Ok((events, without))
     }
 
-    /// Every day we have, and every price on them.
-    fn collected(&self) -> Result<(Vec<Date>, Collected), String> {
+    /// Every day we have, and every price on them, with its dividend.
+    fn collected(&self, dividends: &Dividends) -> Result<(Vec<Date>, Collected), String> {
         let mut sessions = Vec::new();
         let mut collected: Collected = BTreeMap::new();
         for (day, file) in prices::files(self.store)? {
             sessions.push(day);
-            for ((day, symbol), bar) in file.rows {
+            for ((day, symbol), mut bar) in file.rows {
+                // If Polygon's prices of that day lack the ticker, another company may have had it.
+                let known = bar.source == Source::Polygon || !file.about.listed;
+                bar.dividend = dividends.on(day, &symbol).filter(|_| known);
                 if !self.levels.contains(&symbol) {
                     let id = self.symbols.securities.id(&symbol, day);
                     collected.entry(id).or_default().insert(day, bar);
