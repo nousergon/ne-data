@@ -10,6 +10,7 @@ mod freshness;
 mod holdings;
 mod levels;
 mod members;
+mod missed_day;
 mod missing;
 mod news;
 mod portfolio;
@@ -32,6 +33,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("holdings", holdings::check),
     ("levels", levels::check),
     ("members", members::check),
+    ("missed_day", missed_day::check),
     ("missing", missing::check),
     ("news", news::check),
     ("portfolio", portfolio::check),
