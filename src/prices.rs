@@ -388,8 +388,9 @@ impl Prices<'_> {
                         // If its list lacks the ticker, another company may have had it.
                         let known = bar.source == Source::Polygon || !draft.listed;
                         let paid = found.get(&(draft.day, symbol.clone())).copied();
-                        // A short list can add one, and never takes one back.
-                        bar.dividend = paid.filter(|_| known).or(bar.dividend.filter(|_| short));
+                        // A short list only adds one. It may also lack a part of one that we have.
+                        let kept = bar.dividend.filter(|_| short);
+                        bar.dividend = kept.or(paid.filter(|_| known));
                     }
                 }
             }
@@ -861,6 +862,12 @@ mod tests {
             run(MONDAY.saturating_add(25.days()), &["AAA", "BBB", "CCC"]),
             (String::new(), 3, false)
         );
+        // AAA pays twice on that day, and the short list has one of the two.
+        assert_eq!(
+            run(MONDAY, &["AAA", "AAA", "BBB", "CCC", "DDD"]),
+            (String::new(), 3, false)
+        );
+        assert_eq!(run(MONDAY, &["AAA"]).1, 3);
     }
 
     #[test]
