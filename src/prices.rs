@@ -94,9 +94,17 @@ impl Gaps {
 
 /// Whether the dividends of a day aren't what Polygon says by now.
 fn undivided(day: Date, file: &PriceFile, dividends: &Dividends) -> bool {
-    let mut settled = file.rows.iter().filter(|(_, bar)| bar.source == Source::Polygon);
-    let differs = |((_, symbol), bar): (&(Date, String), &Bar)| bar.dividend != dividends.on(day, symbol);
-    file.about.without_dividends || (dividends.cover(day) && settled.any(differs))
+    let listed = file.rows.values().any(|bar| bar.source == Source::Polygon);
+    let differs =
+        |((_, symbol), bar): (&(Date, String), &Bar)| bar.dividend != owed(day, symbol, bar, listed, dividends);
+    file.about.without_dividends || (dividends.cover(day) && file.rows.iter().any(differs))
+}
+
+/// What Polygon says that a price lacks. If its list of prices is there but lacks the ticker, another company may have
+/// had it.
+fn owed(day: Date, symbol: &str, bar: &Bar, listed: bool, dividends: &Dividends) -> Option<f64> {
+    let known = bar.source == Source::Polygon || !listed;
+    dividends.on(day, symbol).filter(|_| known)
 }
 
 impl Prices<'_> {
@@ -251,14 +259,8 @@ impl Prices<'_> {
         let best: Vec<(&String, u8)> = self
             .wanted()
             .map(|symbol| {
-                (
-                    symbol,
-                    files
-                        .range(patient..)
-                        .map(|(day, _)| state(*day, symbol))
-                        .max()
-                        .unwrap_or(0),
-                )
+                let states = files.range(patient..).map(|(day, _)| state(*day, symbol));
+                (symbol, states.max().unwrap_or(0))
             })
             .collect();
         let Some(first) = files.keys().next().copied() else {
@@ -415,9 +417,7 @@ impl Prices<'_> {
             // Then the next runs try again.
             draft.without_dividends = !dividends.cover(draft.day);
             for (symbol, bar) in &mut draft.bars {
-                // If its list of prices lacks the ticker, another company may have had it.
-                let known = bar.source == Source::Polygon || !draft.listed;
-                let paid = dividends.on(draft.day, symbol).filter(|_| known);
+                let paid = owed(draft.day, symbol, bar, draft.listed, dividends);
                 bar.dividend = paid.or(bar.dividend.filter(|_| draft.without_dividends));
             }
         }
@@ -885,6 +885,30 @@ mod tests {
         assert_eq!(run(&desk, 4), (String::new(), 4, false));
         // It goes back to the oldest price.
         assert!(Dividends::read(&desk.store).unwrap().cover(old));
+    }
+
+    #[test]
+    fn a_price_from_the_evening_keeps_a_wrong_dividend() {
+        let desk = Desk::new();
+        let run = |at, amount: f64| {
+            let answers = move |url: &str| {
+                let row = json!({"ticker": "AAA", "ex_dividend_date": FRIDAY, "cash_amount": amount});
+                Ok(match url {
+                    _ if url.contains("dividends") => json!({"results": [row]}),
+                    _ if url.contains("chart") => yahoo_answer(&[(FRIDAY, 5.0)], json!({})),
+                    _ if url.contains("splits") => json!({}),
+                    _ => polygon_answer(&[("AAA", 5.0)]),
+                })
+            };
+            let _ = desk.run_days(&["AAA"], at, true, &answers, 1);
+            let day = desk.day(FRIDAY).unwrap();
+            let bar = &day.rows[&(FRIDAY, "AAA".to_owned())];
+            (bar.source, bar.dividend)
+        };
+        assert_eq!(run(FRIDAY.at(22, 30, 0, 0), 0.5), (Source::Yahoo, Some(0.5)));
+        // Nothing ran for weeks.
+        let later = FRIDAY.saturating_add(45.days());
+        assert_eq!(run(later.at(6, 0, 0, 0), 0.7), (Source::Polygon, Some(0.7)));
     }
 
     #[test]

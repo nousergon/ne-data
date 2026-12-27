@@ -21,8 +21,8 @@ use crate::{
 };
 
 const FILE: &str = "dividends.parquet";
-/// Every request goes back so far. Then a correction always arrives, and what one list lacks by mistake comes back with
-/// the next, for months. Of a thousand dividends, one is paid later than this.
+/// Every request goes back so far from the last whole list. Then a correction always arrives, and what some lists lack by
+/// mistake comes back with a later one, however long the pause. Of a thousand dividends, one is paid later than this.
 const BACK: i64 = 100;
 /// Only what is newer can be taken back. So if a list lacks one by mistake, there are days enough to get it again.
 const OPEN: i64 = 10;
@@ -132,12 +132,10 @@ impl Dividends {
     /// run, and the newest days stay without a whole list. That ends when those days are no longer open.
     pub fn update(&mut self, request: &Request, store: &Store) -> Result<(), String> {
         let Request { ask, key, today, .. } = *request;
-        let back = today.saturating_sub(BACK.days());
-        let first = request.first.min(back);
+        let first = request.first.min(today.saturating_sub(BACK.days()));
         let known = self.about.since.is_some_and(|since| since <= first);
-        // The next whole list has all that the last one could take back, however long the pause between them.
         let through = self.about.through.filter(|_| known);
-        let from = through.map_or(first, |day| day.saturating_sub(OPEN.days()).min(back));
+        let from = through.map_or(first, |day| day.saturating_sub(BACK.days()));
         let found = polygon::dividends(ask, key, from, today.saturating_add(AHEAD.days()))
             .map_err(|fault| fault.to_string())?;
         info!(%from, found = found.len(), "dividends");
@@ -376,12 +374,12 @@ mod tests {
             url.split_once("gte=").unwrap().1[..10].parse::<Date>().unwrap()
         };
         assert_eq!(asked(FRIDAY, FRIDAY), FRIDAY.saturating_sub(BACK.days()));
-        assert_eq!(asked(FRIDAY, MONDAY), MONDAY.saturating_sub(BACK.days()));
+        assert_eq!(asked(FRIDAY, MONDAY), FRIDAY.saturating_sub(BACK.days()));
         let year = MONDAY.saturating_sub(365.days());
         assert_eq!(asked(year, MONDAY), year);
         assert_eq!(asked(MONDAY, MONDAY), MONDAY.saturating_sub(BACK.days()));
-        // After a very long pause it starts with all that the last list could take back.
+        // What the lists before a pause lacked by mistake is asked for again, however long it was.
         let later = MONDAY.saturating_add(140.days());
-        assert_eq!(asked(MONDAY, later), MONDAY.saturating_sub(OPEN.days()));
+        assert_eq!(asked(MONDAY, later), MONDAY.saturating_sub(BACK.days()));
     }
 }
