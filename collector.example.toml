@@ -29,7 +29,8 @@ sectors = "https://en.wikipedia.org/w/index.php?title=List_of_S%26P_500_companie
 
 # Two ids of ours that are the same security, such as after a ticker and all identifiers changed on one day.
 # Use ids from securities.json, including any numbered suffix. The right id must exist.
-# The left id is retired for good, so the line can stay here. No id may appear on both sides.
+# No id may appear on both sides. Keep the line so members also moves any events that a concurrent
+# panel run writes back under the retired id. On the same day the right id's entry wins.
 # [same]
 # "NEW" = "OLD"
 

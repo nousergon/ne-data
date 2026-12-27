@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::{
-    config::Index,
+    config::{Index, Same},
     events::Events,
     http::Ask,
-    securities::{Same, Securities},
+    securities::Securities,
     sources::{fund, wikipedia},
     store::Store,
 };
@@ -114,11 +114,14 @@ pub fn collect(
 ) -> Result<(), String> {
     let mut register = Securities::read(store)?;
     let joined = register.join(same)?;
-    if !joined.is_empty() {
+    // A panel run that read the old register can put a retired id back in events.json.
+    if !same.is_empty() {
         let mut events = Events::read(store)?;
-        if events.forget(&joined) {
+        if events.join(same) {
             events.write(store)?;
         }
+    }
+    if joined {
         register.write(store)?;
     }
     let before = newest(store)?;
@@ -262,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn joining_loses_a_company_or_leaves_stale_events() {
+    fn joining_loses_a_company_or_reuses_the_retired_id() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
         let mut register = Securities::default();
@@ -293,17 +296,51 @@ mod tests {
         assert_eq!(register.companies(), [10, 20].into());
         assert_eq!(register.id("OLD", THURSDAY), "OLD");
         assert_eq!(register.id("NEW", FRIDAY), "OLD");
-        let events: serde_json::Value = serde_json::from_slice(&store.read("events.json").unwrap().unwrap()).unwrap();
-        assert!(events.get("OLD").is_none() && events.get("NEW").is_none());
-        assert!(events.get("KEEP").is_some());
+        let events = store.read("events.json").unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&events).unwrap(),
+            serde_json::json!({"OLD": held, "KEEP": held})
+        );
         // A second run has no left id to join, and writes nothing.
         collect(&Fake(&down), &store, &indexes, &same, Timestamp::UNIX_EPOCH, "test").unwrap();
         assert_eq!(store.read("securities.json").unwrap().unwrap(), left);
+        assert_eq!(store.read("events.json").unwrap().unwrap(), events);
 
         // A third company can take the ticker, but never the id or its saved history.
         register.see("NEW", &["CUSIP 3".into()], false, MONDAY).unwrap();
         assert_eq!(register.id("NEW", MONDAY), "NEW.2");
-        assert!(register.join(&same).unwrap().is_empty());
+        assert!(!register.join(&same).unwrap());
+    }
+
+    #[test]
+    fn the_next_run_misses_events_written_back_under_a_retired_id() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let mut register = Securities::default();
+        register.see("OLD", &["1".into()], false, THURSDAY).unwrap();
+        register.see("NEW", &["2".into()], false, FRIDAY).unwrap();
+        register.write(&store).unwrap();
+        let same = [("NEW".into(), "OLD".into())].into();
+        let run = || {
+            collect(
+                &Fake(&|_| unreachable!()),
+                &store,
+                &BTreeMap::new(),
+                &same,
+                Timestamp::UNIX_EPOCH,
+                "test",
+            )
+        };
+        run().unwrap();
+
+        let held = serde_json::json!({"since": "2026-03-06", "dividends": {}, "splits": {}, "apart": {}});
+        let late = serde_json::json!({"NEW": held});
+        store.write("events.json", late.to_string().into()).unwrap();
+        run().unwrap();
+        assert_eq!(
+            store.read_json::<serde_json::Value>("events.json").unwrap().unwrap(),
+            serde_json::json!({"OLD": held})
+        );
     }
 
     #[test]
@@ -325,7 +362,7 @@ mod tests {
         let same = BTreeMap::from([("NEW".to_owned(), "OLD".to_owned())]);
         register.join(&same).unwrap();
         assert!(add_to_register(&mut register, &[], &both).is_empty());
-        assert!(register.join(&same).unwrap().is_empty());
+        assert!(!register.join(&same).unwrap());
     }
 
     #[test]

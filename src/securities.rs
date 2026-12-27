@@ -7,12 +7,9 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::store::Store;
+use crate::{config::Same, store::Store};
 
 const FILE: &str = "securities.json";
-
-/// Each id to retire and the id that keeps its history.
-pub type Same = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Security {
@@ -65,10 +62,10 @@ impl Securities {
     }
 
     /// Joins the securities that the settings say are the same. The id on the right stays, and gets the other one's
-    /// tickers, identifiers and companies. Returns the ids whose events are no longer valid.
-    pub fn join(&mut self, same: &Same) -> Result<BTreeSet<String>, String> {
+    /// tickers, identifiers and companies. Returns whether the register changed.
+    pub fn join(&mut self, same: &Same) -> Result<bool, String> {
         if same.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok(false);
         }
         let rights: BTreeSet<&String> = same.values().collect();
         for (left, right) in same {
@@ -87,7 +84,7 @@ impl Securities {
             }
         }
         let mut next = self.0.clone();
-        let mut forgotten = BTreeSet::new();
+        let mut joined = BTreeSet::new();
 
         for (left, right) in same {
             let Some(at) = next.iter().position(|security| security.id == *left) else {
@@ -99,11 +96,10 @@ impl Securities {
                 .find(|security| security.id == *right)
                 .ok_or_else(|| format!("same: the register has no {right}"))?;
             absorb(target, moved)?;
-            forgotten.insert(left.clone());
-            forgotten.insert(right.clone());
+            joined.insert(right);
         }
-        for id in rights.into_iter().filter(|id| forgotten.contains(*id)) {
-            let Some(at) = next.iter().position(|security| security.id == *id) else {
+        for id in &joined {
+            let Some(at) = next.iter().position(|security| security.id == **id) else {
                 continue;
             };
             let tickers = std::mem::take(&mut next[at].tickers);
@@ -115,7 +111,7 @@ impl Securities {
             next[at].companies = earliest(std::mem::take(&mut next[at].companies), |_, _, _| false);
         }
         self.0 = next;
-        Ok(forgotten)
+        Ok(!joined.is_empty())
     }
 
     pub fn former_ids(&self, id: &str) -> impl Iterator<Item = &String> {
@@ -343,16 +339,13 @@ mod tests {
         register.belongs("OLD", 10, WEDNESDAY);
         register.belongs("NEW", 10, FRIDAY);
         let same = BTreeMap::from([("NEW".to_owned(), "OLD".to_owned())]);
-        assert_eq!(
-            register.join(&same).unwrap(),
-            ["NEW".to_owned(), "OLD".to_owned()].into()
-        );
+        assert!(register.join(&same).unwrap());
         assert_eq!(register.0.len(), 1);
         assert_eq!(register.id("OLD", WEDNESDAY), "OLD");
         assert_eq!(register.id("NEW", FRIDAY), "OLD");
         assert_eq!(register.names("OLD").len(), 2);
         assert_eq!(register.company("NEW", FRIDAY), Some((WEDNESDAY, 10)));
-        assert!(register.join(&same).unwrap().is_empty());
+        assert!(!register.join(&same).unwrap());
     }
 
     #[test]

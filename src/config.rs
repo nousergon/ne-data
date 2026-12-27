@@ -6,7 +6,10 @@ use jiff::civil::Date;
 use serde::Deserialize;
 use url::Url;
 
-use crate::{news::Topics, securities::Same};
+use crate::news::Topics;
+
+/// Each id to retire and the id that keeps its history.
+pub type Same = BTreeMap<String, String>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     bar::{Bar, Source},
+    config::Same,
     http::Fault,
     sources::yahoo,
     splits::Split,
@@ -107,13 +108,21 @@ impl Events {
         store.write(FILE, serde_json::to_vec(self).map_err(|e| e.to_string())?.into())
     }
 
-    /// Drops what we have for these securities, so that the next run asks for their whole past again.
-    pub fn forget(&mut self, ids: &BTreeSet<String>) -> bool {
-        let before = self.0.len();
-        for id in ids {
-            self.0.remove(id);
+    /// Keep the right id's answer where both have one, but ask again from the start of the longer past.
+    pub fn join(&mut self, same: &Same) -> bool {
+        let mut changed = false;
+        for (left, right) in same {
+            let Some(mut moved) = self.0.remove(left) else { continue };
+            if let Some(kept) = self.0.remove(right) {
+                moved.since = moved.since.max(kept.since);
+                moved.dividends.extend(kept.dividends);
+                moved.splits.extend(kept.splits);
+                moved.apart.extend(kept.apart);
+            }
+            self.0.insert(right.clone(), moved);
+            changed = true;
         }
-        self.0.len() != before
+        changed
     }
 
     /// The day from which to ask about a security that we have since `first`.
@@ -137,7 +146,9 @@ impl Events {
         answer: Result<yahoo::Found, Fault>,
     ) -> Result<(), String> {
         let found = answer.map_err(|fault| fault.to_string())?;
-        let begin = found.bars.keys().next().ok_or("Yahoo doesn't know it")?;
+        let mut dates = found.bars.keys();
+        let begin = dates.next().ok_or("Yahoo doesn't know it")?;
+        let end = dates.next_back().unwrap_or(begin);
         let first = days.keys().next().copied().unwrap_or(*begin);
         let ours = self.0.entry(id.to_owned()).or_insert_with(|| Security {
             since: first,
@@ -146,7 +157,7 @@ impl Events {
             apart: BTreeMap::new(),
         });
         ours.since = ours.since.min(first);
-        ours.splits.retain(|on, _| on <= begin);
+        ours.splits.retain(|on, _| on <= begin || on > end);
         for (on, split) in found.splits.range(begin..) {
             let close = |(day, bar): (&Date, &Bar)| (*day, bar.close);
             let before = found.bars.range(..on).next_back().map(close);
@@ -177,7 +188,8 @@ impl Events {
         }
         // One that was repaired since is another price now.
         let held = |day: &Date, close: f64| days.get(day).is_some_and(|bar| bar.close == close);
-        ours.apart.retain(|day, close| day < begin && held(day, *close));
+        ours.apart
+            .retain(|day, close| !found.bars.contains_key(day) && held(day, *close));
         for (day, bar) in days.iter().filter(|(_, bar)| bar.source == Source::Polygon) {
             let Some(yahoos) = found.bars.get(day) else { continue };
             let since = |splits: &BTreeMap<Date, Split>| {
@@ -261,27 +273,85 @@ mod tests {
         assert!(needs_yahoo("AAA", &BTreeMap::new()));
     }
 
-    #[test]
-    fn forgetting_an_id_makes_the_next_run_ask_for_its_whole_past() {
-        let mut events = Events::default();
-        let found = || {
-            Ok(crate::sources::yahoo::Found {
-                bars: BTreeMap::from([(WEDNESDAY, bar(10.0, Source::Yahoo))]),
-                splits: BTreeMap::new(),
-                currency: None,
-                newest: None,
-            })
+    fn recorded(day: Date, amount: f64) -> Security {
+        let paid = Paid {
+            amount,
+            close: 10.0,
+            before: None,
+            split: false,
         };
-        let days = BTreeMap::from([(WEDNESDAY, bar(10.0, Source::Polygon))]);
-        events.add("OLD", &days, &BTreeMap::new(), found()).unwrap();
+        let named = Named {
+            split: Split { from: 1.0, to: amount },
+            before: (day.saturating_sub(1.day()), 10.0),
+            after: (day, 10.0),
+        };
+        Security {
+            since: day,
+            dividends: [(day, paid)].into(),
+            splits: [(day, named)].into(),
+            apart: [(day, amount)].into(),
+        }
+    }
+
+    #[test]
+    fn joining_loses_a_dividend_only_the_retired_id_had() {
+        let mut events = Events::default();
+        events.0.insert("OLD".into(), recorded(WEDNESDAY, 2.0));
+        events.0.insert("NEW".into(), recorded(THURSDAY, 3.0));
+        let same = [("NEW".into(), "OLD".into())].into();
+        assert!(events.join(&same));
+        assert!(!events.join(&same));
+        let kept = &events.0["OLD"];
+        for (day, amount) in [(WEDNESDAY, 2.0), (THURSDAY, 3.0)] {
+            assert_eq!(kept.dividends[&day].amount, amount);
+            assert_eq!(kept.splits[&day].split.to, amount);
+            assert_eq!(kept.apart[&day], amount);
+        }
+    }
+
+    #[test]
+    fn joining_overwrites_the_right_ids_answer_for_the_same_day() {
+        let mut events = Events::default();
+        events.0.insert("OLD".into(), recorded(WEDNESDAY, 2.0));
+        events.0.insert("NEW".into(), recorded(WEDNESDAY, 3.0));
+        events.join(&[("NEW".into(), "OLD".into())].into());
+        let kept = &events.0["OLD"];
+        assert_eq!(kept.dividends[&WEDNESDAY].amount, 2.0);
+        assert_eq!(kept.splits[&WEDNESDAY].split.to, 2.0);
+        assert_eq!(kept.apart[&WEDNESDAY], 2.0);
+    }
+
+    #[test]
+    fn joining_leaves_since_too_early_to_ask_for_the_whole_past() {
+        let mut events = Events::default();
+        events.0.insert("OLD".into(), recorded(WEDNESDAY, 2.0));
+        events.0.insert("NEW".into(), recorded(THURSDAY, 3.0));
         let today = WEDNESDAY.saturating_add(100.days());
         assert!(events.from("OLD", WEDNESDAY, today) > WEDNESDAY);
-        assert!(events.forget(&["OLD".to_owned(), "NEW".to_owned()].into()));
+        events.join(&[("NEW".into(), "OLD".into())].into());
+        assert_eq!(events.0["OLD"].since, THURSDAY);
         assert_eq!(
             events.from("OLD", WEDNESDAY, today),
             WEDNESDAY.saturating_sub(EARLIER.days())
         );
-        assert!(!events.forget(&["OLD".to_owned()].into()));
+    }
+
+    #[test]
+    fn a_short_answer_erases_later_events() {
+        let mut events = Events::default();
+        events.0.insert("OLD".into(), recorded(THURSDAY, 3.0));
+        let found = Found {
+            bars: [(WEDNESDAY, bar(10.0, Source::Yahoo))].into(),
+            splits: BTreeMap::new(),
+            currency: None,
+            newest: None,
+        };
+        let days = [(THURSDAY, bar(3.0, Source::Polygon))].into();
+        events.add("OLD", &days, &BTreeMap::new(), Ok(found)).unwrap();
+        let kept = &events.0["OLD"];
+        assert!(kept.dividends.contains_key(&THURSDAY));
+        assert!(kept.splits.contains_key(&THURSDAY));
+        assert!(kept.apart.contains_key(&THURSDAY));
     }
 
     #[test]

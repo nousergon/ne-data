@@ -103,7 +103,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     others.extend(portfolio.home.iter().cloned());
     let now = Timestamp::now().in_tz("America/New_York")?;
     let symbols = if matches!(command.job, Job::Members) {
-        // Apply [same] before reading even the previous list.
+        // Members joins the register and events before reading even the previous list.
         info!("start");
         members::Symbols::default()
     } else {

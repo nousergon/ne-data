@@ -100,7 +100,7 @@ mod tests {
                     symbols: String::new(),
                     portfolio: None,
                     indexes: BTreeMap::new(),
-                    same: crate::securities::Same::new(),
+                    same: BTreeMap::new(),
                     levels: BTreeMap::new(),
                     news: BTreeMap::new(),
                     history_start: crate::fake::WEDNESDAY,
