@@ -114,7 +114,7 @@ impl Prices<'_> {
         if let (Some(key), Some(first)) = (&self.polygon_key, recent.last()) {
             dividends = Dividends::read(self.store)?;
             let mut first = *first;
-            if !dividends.begun() {
+            if dividends.since().is_none() {
                 let files = files(self.store)?;
                 dividends.begin(&files);
                 first = files.first().map_or(first, |(day, _)| first.min(*day));
@@ -235,8 +235,8 @@ impl Prices<'_> {
     /// fund that only Yahoo knows is no reason to ask again.
     fn unfinished(&self, end: Date, dividends: &Dividends) -> Result<Vec<Date>, String> {
         let patient = self.now.date().saturating_sub(PATIENCE.days());
-        // The list can change what is older, and an earlier run may have failed to pass that on.
-        let since = dividends.changed_from.map_or(patient, |from| from.min(patient));
+        // The dividends of every day are compared, because any earlier run may have failed to pass a change on.
+        let since = dividends.since().map_or(patient, |since| since.min(patient));
         let mut files = BTreeMap::new();
         for day in self.now.date().series(-1.day()).take_while(|day| *day >= since) {
             if let Some(file) = self.held(day)? {
@@ -250,7 +250,16 @@ impl Prices<'_> {
         };
         let best: Vec<(&String, u8)> = self
             .wanted()
-            .map(|symbol| (symbol, files.keys().map(|day| state(*day, symbol)).max().unwrap_or(0)))
+            .map(|symbol| {
+                (
+                    symbol,
+                    files
+                        .range(patient..)
+                        .map(|(day, _)| state(*day, symbol))
+                        .max()
+                        .unwrap_or(0),
+                )
+            })
             .collect();
         let Some(first) = files.keys().next().copied() else {
             return Ok(Vec::new());
@@ -926,6 +935,7 @@ mod tests {
         desk.store
             .write(&file_name(WEDNESDAY), file.to_parquet().unwrap())
             .unwrap();
+        let later = MONDAY.saturating_add(280.days());
         assert_eq!(run(later, Some(2), false), (Some(0.5), Some(0.5), false));
     }
 }

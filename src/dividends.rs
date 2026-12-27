@@ -65,8 +65,6 @@ pub struct Dividends {
     about: About,
     /// A stock can pay two on one day.
     rows: BTreeMap<(Date, String), Vec<Dividend>>,
-    /// Nothing before this day has changed in this run.
-    pub changed_from: Option<Date>,
 }
 
 /// Where the list comes from, and for whom.
@@ -109,9 +107,9 @@ impl Dividends {
         }
     }
 
-    /// Whether we ever had a whole list.
-    pub fn begun(&self) -> bool {
-        self.about.since.is_some()
+    /// The first day that a whole list covered.
+    pub fn since(&self) -> Option<Date> {
+        self.about.since
     }
 
     /// Whether we have a whole list for that day.
@@ -137,7 +135,9 @@ impl Dividends {
         let back = today.saturating_sub(BACK.days());
         let first = request.first.min(back);
         let known = self.about.since.is_some_and(|since| since <= first);
-        let from = self.about.through.filter(|_| known).map_or(first, |day| day.min(back));
+        // The next whole list has all that the last one could take back, however long the pause between them.
+        let through = self.about.through.filter(|_| known);
+        let from = through.map_or(first, |day| day.saturating_sub(OPEN.days()).min(back));
         let found = polygon::dividends(ask, key, from, today.saturating_add(AHEAD.days()))
             .map_err(|fault| fault.to_string())?;
         info!(%from, found = found.len(), "dividends");
@@ -174,7 +174,6 @@ impl Dividends {
         self.about.written_at = request.now;
         let file = self.to_parquet().map_err(|e| format!("can't make {FILE}: {e}"))?;
         store.write(FILE, file)?;
-        self.changed_from = Some(from);
         short.map_or(Ok(()), Err)
     }
 
@@ -213,7 +212,7 @@ impl Dividends {
         let (about, batches) = open(file)?;
         let mut list = Self {
             about: serde_json::from_str(&about)?,
-            ..Self::default()
+            rows: BTreeMap::new(),
         };
         for batch in batches {
             let batch = batch?;
@@ -381,7 +380,8 @@ mod tests {
         let year = MONDAY.saturating_sub(365.days());
         assert_eq!(asked(year, MONDAY), year);
         assert_eq!(asked(MONDAY, MONDAY), MONDAY.saturating_sub(BACK.days()));
-        // After a very long outage it goes on where it was.
-        assert_eq!(asked(MONDAY, MONDAY.saturating_add(140.days())), MONDAY);
+        // After a very long pause it starts with all that the last list could take back.
+        let later = MONDAY.saturating_add(140.days());
+        assert_eq!(asked(MONDAY, later), MONDAY.saturating_sub(OPEN.days()));
     }
 }
