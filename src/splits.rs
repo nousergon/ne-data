@@ -96,6 +96,11 @@ pub fn lost_many(lost: usize, had: usize) -> bool {
     lost > 2 && lost * 10 > had
 }
 
+/// No fault lasts that long, so in the end the vendor means it. But an empty answer is always a fault.
+pub fn insists(names_any: bool, since: Date, today: Date) -> bool {
+    names_any && since.saturating_add(BELIEVED.days()) < today
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Splits {
     /// We have asked for every split up to this day.
@@ -137,11 +142,8 @@ impl Splits {
             .flat_map(|(symbol, days)| days.range(from..).map(move |(day, _)| (symbol, *day)));
         let held: Vec<_> = held.collect();
         let lost = held.iter().filter(|one| !named.contains(one)).count();
-        // No fault lasts that long, so in the end the vendor means it, before the last list is too old for our tables.
-        let insists = !found.is_empty()
-            && self
-                .through
-                .is_some_and(|day| day.saturating_add(BELIEVED.days()) < today);
+        // This is before the last list is too old for our tables.
+        let insists = self.through.is_some_and(|day| insists(!found.is_empty(), day, today));
         if lost_many(lost, held.len()) && !insists {
             return Err(format!(
                 "polygon has {lost} of {} no more, so the last list stays",

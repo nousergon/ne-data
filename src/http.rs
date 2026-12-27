@@ -1,12 +1,20 @@
 //! Asks an outside service, tries again when that can help, and never repeats its address or its words in
 //! an error, because either can hold a key.
 
-use std::{iter, sync::Mutex, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    iter,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
 use bytes::Bytes;
+use recloser::Recloser;
 use serde_json::Value;
 use tracing::{Span, dispatcher};
 use ureq::{Agent, http::StatusCode};
+use url::Url;
 
 const TRIES: u32 = 4;
 const LONGEST_WAIT: Duration = Duration::from_secs(65);
@@ -16,6 +24,9 @@ pub enum Fault {
     /// The service works and doesn't know what we asked for.
     #[error("{0} doesn't know it")]
     Unknown(&'static str),
+    /// It works and refuses to answer, by this status.
+    #[error("{0} answered {1}")]
+    Refused(&'static str, u16),
     #[error("{0} {1}")]
     Failed(&'static str, String),
 }
@@ -59,7 +70,17 @@ pub fn at_once<T: Sync, R: Send>(all: &[T], work: impl Fn(&T) -> R + Sync) -> Ve
     })
 }
 
-pub struct Http(Agent);
+/// So many questions in a row without an answer mean that the service is down, and not that one of them is bad.
+const DOWN: usize = 2 * AT_ONCE;
+/// Then nobody asks it for so long.
+const REST: Duration = Duration::from_secs(300);
+
+pub struct Http {
+    agent: Agent,
+    /// One for each host. When each of a thousand questions is tried again on its own, a service that is down holds up
+    /// the run for hours, and with it everything that the others have.
+    breakers: Mutex<HashMap<String, Arc<Recloser>>>,
+}
 
 impl Http {
     pub fn new() -> Self {
@@ -68,15 +89,23 @@ impl Http {
             .http_status_as_error(false)
             .user_agent("ne-data (+https://github.com/nousergon/ne-data)")
             .build();
-        Self(config.into())
+        Self {
+            agent: config.into(),
+            breakers: Mutex::default(),
+        }
     }
-}
 
-impl Ask for Http {
-    fn get(&self, service: &'static str, url: &str, key: Key) -> Result<Bytes, Fault> {
+    fn breaker(&self, url: &str) -> Option<Arc<Recloser>> {
+        let host = Url::parse(url).ok()?.host_str()?.to_owned();
+        let mut breakers = self.breakers.lock().ok()?;
+        let new = || breaker(&host);
+        Some(breakers.entry(host.clone()).or_insert_with(new).clone())
+    }
+
+    fn attempt(&self, service: &'static str, url: &str, key: Key) -> Result<Bytes, Fault> {
         let mut problem = String::new();
         for attempt in 0..TRIES {
-            let request = self.0.get(url);
+            let request = self.agent.get(url);
             let request = match key {
                 Key::None => request,
                 Key::Bearer(key) => request.header("Authorization", format!("Bearer {key}")),
@@ -98,7 +127,7 @@ impl Ask for Http {
                     } else {
                         problem = format!("answered {}", status.as_u16());
                         if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
-                            break;
+                            return Err(Fault::Refused(service, status.as_u16()));
                         }
                         let asked = answer
                             .headers()
@@ -120,6 +149,27 @@ impl Ask for Http {
             }
         }
         Err(Fault::Failed(service, problem))
+    }
+}
+
+/// It logs when it opens and closes, with the host as its name.
+fn breaker(host: &str) -> Arc<Recloser> {
+    let breaker = Recloser::custom().closed_len(DOWN).half_open_len(1).open_wait(REST);
+    Arc::new(breaker.error_rate(1.0).name(host.to_owned()).build())
+}
+
+impl Ask for Http {
+    fn get(&self, service: &'static str, url: &str, key: Key) -> Result<Bytes, Fault> {
+        let Some(breaker) = self.breaker(url) else {
+            return self.attempt(service, url, key);
+        };
+        let no_answer = |fault: &Fault| matches!(fault, Fault::Failed(..));
+        breaker
+            .call_with(no_answer, || self.attempt(service, url, key))
+            .map_err(|error| match error {
+                recloser::Error::Inner(fault) => fault,
+                recloser::Error::Rejected => Fault::Failed(service, "is down".into()),
+            })
     }
 }
 
@@ -152,6 +202,36 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
         ]);
         assert_eq!(Http::new().json("test", &address, Key::None), Ok(serde_json::json!({})));
+    }
+
+    #[test]
+    fn a_service_that_is_down_holds_up_the_run() {
+        let breaker = breaker("test");
+        let no_answer = || breaker.call(|| Err::<(), ()>(()));
+        // One answer among them, and it isn't down.
+        for _ in 0..DOWN {
+            no_answer().unwrap_err();
+        }
+        breaker.call(|| Ok::<(), ()>(())).unwrap();
+        for _ in 0..DOWN {
+            assert!(matches!(no_answer(), Err(recloser::Error::Inner(()))));
+        }
+        assert!(matches!(no_answer(), Err(recloser::Error::Rejected)));
+    }
+
+    #[test]
+    fn a_service_that_refuses_some_questions_counts_as_down() {
+        let unknown = "HTTP/1.1 404 x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let refused = "HTTP/1.1 403 x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let mut answers = [unknown, refused].repeat(DOWN);
+        answers.push("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        let count = answers.len();
+        let address = serve(answers);
+        let http = Http::new();
+        for _ in 1..count {
+            http.json("test", &address, Key::None).unwrap_err();
+        }
+        assert_eq!(http.json("test", &address, Key::None), Ok(serde_json::json!({})));
     }
 
     #[test]
