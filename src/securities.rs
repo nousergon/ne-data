@@ -15,9 +15,10 @@ const FILE: &str = "securities.json";
 struct Security {
     /// Its first ticker, with a number if that was taken before.
     id: String,
-    /// Earlier ids still own their history folders and must never be given out again.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    former_ids: BTreeSet<String>,
+    /// The ids that were joined with it, the closest first. They still own their history folders and must never be given
+    /// out again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    former_ids: Vec<String>,
     /// By the day since when we know it. What it was called before the first one, we don't know.
     tickers: BTreeMap<Date, String>,
     /// Such as `CUSIP 037833100`, by the day since when we know it.
@@ -148,13 +149,13 @@ impl Securities {
                 let taken = |id: &str| {
                     self.0
                         .iter()
-                        .any(|security| security.id == id || security.former_ids.contains(id))
+                        .any(|security| security.id == id || security.former_ids.iter().any(|former| former == id))
                 };
                 let ids = std::iter::once(ticker.to_owned()).chain((2..).map(|n| format!("{ticker}.{n}")));
                 let id = ids.into_iter().find(|id| !taken(id)).unwrap_or_default();
                 self.0.push(Security {
                     id,
-                    former_ids: BTreeSet::new(),
+                    former_ids: Vec::new(),
                     tickers: BTreeMap::new(),
                     identifiers: BTreeMap::new(),
                     companies: BTreeMap::new(),
@@ -298,7 +299,7 @@ fn absorb(into: &mut Security, other: Security) -> Result<(), String> {
             into.tickers.insert(day, ticker);
         }
     }
-    into.former_ids.insert(other.id);
+    into.former_ids.push(other.id);
     into.former_ids.extend(other.former_ids);
     for (id, day) in other.identifiers {
         into.identifiers

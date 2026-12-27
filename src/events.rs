@@ -322,6 +322,25 @@ mod tests {
     }
 
     #[test]
+    fn a_second_join_lets_the_first_retired_id_win() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let mut events = Events::default();
+        for (id, amount) in [("AAA", 2.0), ("BBB", 3.0)] {
+            events.0.insert(id.into(), recorded(WEDNESDAY, amount));
+        }
+        events.write(&store).unwrap();
+        let mut register = Securities::default();
+        for (id, day) in [("AAA", WEDNESDAY), ("BBB", THURSDAY), ("CCC", MONDAY)] {
+            register.see(id, &[id.to_owned()], false, day).unwrap();
+        }
+        register.join(&[("AAA".into(), "BBB".into())].into()).unwrap();
+        register.join(&[("BBB".into(), "CCC".into())].into()).unwrap();
+        let events = Events::read(&store, &register).unwrap();
+        assert_eq!(events.0["CCC"].dividends[&WEDNESDAY].amount, 3.0);
+    }
+
+    #[test]
     fn joining_leaves_since_too_early_to_ask_for_the_whole_past() {
         let mut events = Events::default();
         events.0.insert("OLD".into(), recorded(WEDNESDAY, 2.0));
