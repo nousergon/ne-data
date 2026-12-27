@@ -200,7 +200,15 @@ fn explain(symbol: &str, ours: &Table, theirs: &Table, adjustments: &[Adjustment
             .flat_map(|(_, ones)| ones.iter().copied())
             .collect();
         let name = |one: &Adjustment| format!("{} {}", one.kind, one.day);
+        let consecutive = ours
+            .range((
+                Excluded((symbol.to_owned(), before_day)),
+                Excluded((symbol.to_owned(), day)),
+            ))
+            .next()
+            .is_none();
         if let [one] = group.as_slice()
+            && consecutive
             && (step / one.price - 1.0).abs() > ALLOWED
         {
             other.push(name(one));
@@ -427,6 +435,14 @@ mod tests {
             adjustment("AAA", FRIDAY, "split", 0.5),
             adjustment("AAA", MONDAY, "split", 0.5),
         ];
+        assert_eq!(why(&ours, &theirs, &adjustments), None);
+    }
+
+    #[test]
+    fn a_day_the_other_table_lacks_does_not_prove_another_size() {
+        let ours = closes_table("GAP", &[(THURSDAY, 10.0), (FRIDAY, 5.0), (MONDAY, 5.0)]);
+        let theirs = closes_table("GAP", &[(THURSDAY, 15.0), (MONDAY, 5.0)]);
+        let adjustments = [adjustment("GAP", FRIDAY, "split", 0.5)];
         assert_eq!(why(&ours, &theirs, &adjustments), None);
     }
 

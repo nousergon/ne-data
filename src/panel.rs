@@ -553,10 +553,18 @@ mod tests {
                 volume: 2.0,
                 state: State::Unseen,
             },
+            Adjustment {
+                symbol: "AAA".into(),
+                day: WEDNESDAY,
+                kind: "split",
+                price: 0.25,
+                volume: 4.0,
+                state: State::Withdrawn,
+            },
         ];
         let file = adjustments_file(&rows, &About::default()).unwrap();
         let read = adjustments(file).unwrap();
-        assert_eq!(read.len(), 2);
+        assert_eq!(read.len(), 3);
         assert_eq!(read[0].symbol, "AAA");
         assert_eq!(read[0].day, FRIDAY);
         assert_eq!(read[0].kind, "dividend");
@@ -566,6 +574,10 @@ mod tests {
         assert_eq!(read[1].day, MONDAY);
         assert_eq!(read[1].volume, 2.0);
         assert!(read[1].state == State::Unseen);
+        assert_eq!(read[2].kind, "split");
+        assert_eq!(read[2].day, WEDNESDAY);
+        assert_eq!(read[2].volume, 4.0);
+        assert!(read[2].state == State::Withdrawn);
     }
 
     #[test]
