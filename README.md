@@ -53,7 +53,7 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `corrected`: in the last five days a settled price was replaced by one more than 5% away.
 - `levels`: a configured index level or rate has no rows in `levels.parquet`, or its newest day is more than five weekdays old.
 - `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.
-- `portfolio`: something on your list has had no price for seven days, or the job stopped.
+- `portfolio`: something on your list has had no price for seven days, the newest quotes stopped before 16:00 in New York on the last weekday, or the job stopped.
 - `news`: there is none from today or yesterday.
 - `missing`: a symbol on your list has had no price for three days.
 - `missed_day`: a weekday between the first and last price files has no price file, but more than half the configured levels have a value for it.
