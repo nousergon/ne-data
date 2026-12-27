@@ -98,6 +98,9 @@ pub struct About {
     /// Every source answered. So what is missing isn't there, and wasn't only late.
     #[serde(default)]
     pub answered: bool,
+    /// Polygon never told us the dividends of this day.
+    #[serde(default)]
+    pub without_dividends: bool,
     /// Only a history has this and the next one. The day on which its prices meet those that we collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<Date>,
