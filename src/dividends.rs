@@ -138,8 +138,10 @@ impl Dividends {
     /// nothing is taken out, the run fails, and the list isn't whole for them.
     pub fn update(&mut self, request: &Request, store: &Store) -> Result<(), String> {
         let Request { ask, key, today, .. } = *request;
-        let first = request.first.min(today.saturating_sub(BACK.days()));
-        let known = self.about.since.is_some_and(|since| since <= first);
+        // It only ever grows, so that it has no hole.
+        let since = self.about.since.unwrap_or(request.first);
+        let first = request.first.min(since).min(today.saturating_sub(BACK.days()));
+        let known = self.about.since == Some(first);
         let lately = self.about.all.is_some_and(|day| today < day.saturating_add(ALL.days()));
         let through = self.about.through.filter(|_| known && lately);
         let from = through.map_or(first, |day| day.saturating_sub(BACK.days()));
@@ -150,7 +152,7 @@ impl Dividends {
         let new: BTreeMap<String, Dividend> = found.into_iter().map(|row| (row.id.clone(), row)).collect();
         let known: BTreeSet<&String> = self.rows.values().map(|row| &row.id).collect();
         // If Polygon ever numbers them anew, each new number stands for one that is the same.
-        let what = |row: &Dividend| (row.ex, row.symbol.clone(), row.amount.to_bits());
+        let what = |row: &Dividend| (row.ex, row.symbol.clone(), row.amount.to_bits(), row.currency.clone());
         let mut renamed: BTreeMap<_, usize> = BTreeMap::new();
         for row in new.values().filter(|row| !known.contains(&row.id)) {
             *renamed.entry(what(row)).or_default() += 1;
@@ -193,7 +195,7 @@ impl Dividends {
             .chain(new.into_values().map(|row| (row.key(), row)))
             .collect();
         if short.is_none() {
-            self.about.since = Some(self.about.since.map_or(first, |since| since.min(first)));
+            self.about.since = Some(first);
             self.about.through = Some(today);
             if from <= first {
                 self.about.all = Some(today);
@@ -484,6 +486,8 @@ mod tests {
         let later = MONDAY.saturating_add(29.days());
         assert_eq!(asked(year, later), MONDAY.saturating_sub(BACK.days()));
         assert_eq!(asked(year, later.tomorrow().unwrap()), year);
-        assert_eq!(asked(year, later.saturating_add(140.days())), year);
+        // However late the first day that is needed, there is no hole after the last list.
+        let later = later.saturating_add(300.days());
+        assert_eq!(asked(later, later), year);
     }
 }
