@@ -93,8 +93,11 @@ pub struct About {
     pub written_at: Timestamp,
     /// Wanted, but no source had it.
     pub missing: Vec<String>,
-    /// Two sources, or two answers of one, were more than 5% apart. The first settled price is in here.
+    /// Two sources, or two answers of one, were more than 5% apart.
     pub disputed: Vec<String>,
+    /// Those of which a settled price was replaced by another settled one, and when.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub corrected: BTreeMap<String, Date>,
     /// Every source answered. So what is missing isn't there, and wasn't only late.
     #[serde(default)]
     pub answered: bool,

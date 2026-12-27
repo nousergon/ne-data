@@ -11,9 +11,9 @@ use crate::{
     config::Level,
     http::{Ask, Fault, at_once},
     members::Symbols,
-    merge::merge,
+    merge::{Apart, merge},
     sources::{fred, polygon, yahoo},
-    splits::Splits,
+    splits::{Splits, lost_many},
     store::Store,
 };
 
@@ -67,7 +67,7 @@ struct Draft {
     day: Date,
     held: Option<PriceFile>,
     bars: Bars,
-    disputed: BTreeSet<String>,
+    apart: Apart,
     /// The exchange was open: we have prices, Polygon has, or Yahoo has for most symbols.
     open: bool,
     /// Polygon's list for that day has come.
@@ -251,7 +251,10 @@ impl Prices<'_> {
             bars,
             open: held.is_some(),
             listed: false,
-            disputed: held.iter().flat_map(|file| file.about.disputed.clone()).collect(),
+            apart: Apart {
+                disputed: held.iter().flat_map(|file| file.about.disputed.clone()).collect(),
+                corrected: held.iter().flat_map(|file| file.about.corrected.clone()).collect(),
+            },
             without_dividends: held.as_ref().is_some_and(|file| file.about.without_dividends),
             held,
         };
@@ -270,7 +273,7 @@ impl Prices<'_> {
                     draft
                         .bars
                         .retain(|symbol, bar| bar.source != Source::Polygon || !self.is_anothers(gaps, symbol, day));
-                    draft.disputed.extend(merge(&mut draft.bars, all));
+                    merge(&mut draft.bars, all, self.now.date(), &mut draft.apart);
                 }
                 // What Yahoo has is better than nothing, but the run still fails.
                 Err(fault) => problems.push(format!("{day}: {fault}")),
@@ -288,6 +291,7 @@ impl Prices<'_> {
             return;
         };
         for (name, level) in self.levels {
+            let today = self.now.date();
             let Some(series) = &level.fred else { continue };
             match fred::level(self.ask, key, series, first, last) {
                 Ok(mut found) => {
@@ -295,7 +299,7 @@ impl Prices<'_> {
                         let new = found.remove(&draft.day).map(|bar| (name.clone(), bar));
                         // Some rates also come out on the holidays of the exchange, so they count only without stocks.
                         draft.open |= new.is_some() && self.symbols.listed.is_empty();
-                        draft.disputed.extend(merge(&mut draft.bars, new.into_iter().collect()));
+                        merge(&mut draft.bars, new.into_iter().collect(), today, &mut draft.apart);
                     }
                 }
                 Err(fault) => problems.push(format!("{name}: {fault}")),
@@ -365,13 +369,28 @@ impl Prices<'_> {
         };
         match polygon::dividends(self.ask, key, first.day, last.day) {
             Ok(found) => {
+                // By day and symbol, those that we have.
+                let had = drafts.iter().flat_map(|draft| {
+                    let paid = draft.bars.iter().filter(|(_, bar)| bar.dividend.is_some());
+                    paid.map(|(symbol, _)| (draft.day, symbol.clone()))
+                });
+                let had: Vec<_> = had.collect();
+                let lost = had.iter().filter(|one| !found.contains_key(one)).count();
+                // On an ordinary day somebody pays, so an empty list is a fault.
+                let short = lost_many(lost, had.len()) || (found.is_empty() && lost > 0);
+                if short {
+                    problems.push(format!("dividends: polygon has {lost} of {} no more", had.len()));
+                }
                 for draft in drafts {
-                    draft.without_dividends = false;
+                    // The next runs ask again.
+                    draft.without_dividends = short;
                     for (symbol, bar) in &mut draft.bars {
                         // If its list lacks the ticker, another company may have had it.
                         let known = bar.source == Source::Polygon || !draft.listed;
                         let paid = found.get(&(draft.day, symbol.clone())).copied();
-                        bar.dividend = paid.filter(|_| known);
+                        // A short list only adds one. It may also lack a part of one that we have.
+                        let kept = bar.dividend.filter(|_| short);
+                        bar.dividend = kept.or(paid.filter(|_| known));
                     }
                 }
             }
@@ -387,7 +406,7 @@ impl Prices<'_> {
             day,
             held,
             bars,
-            disputed,
+            apart,
             open,
             listed: _,
             without_dividends,
@@ -397,6 +416,7 @@ impl Prices<'_> {
             info!(%day, "no source has a price, so the exchange was closed");
             return Ok(());
         }
+        let Apart { disputed, corrected } = apart;
         let disputed: Vec<String> = disputed.into_iter().collect();
         let missing: Vec<String> = self
             .wanted()
@@ -410,7 +430,11 @@ impl Prices<'_> {
             let about = &h.about;
             // That they all answered once is enough.
             let answered = (about.answered || !answered) && about.without_dividends == without_dividends;
-            h.rows == rows && about.missing == missing && about.disputed == disputed && answered
+            h.rows == rows
+                && about.missing == missing
+                && about.disputed == disputed
+                && about.corrected == corrected
+                && answered
         });
         info!(%day, rows = rows.len(), settled, missing = missing.len(), disputed = disputed.len(), changed = !same, "day");
         if !missing.is_empty() || !disputed.is_empty() {
@@ -422,6 +446,7 @@ impl Prices<'_> {
                 written_at: self.now.timestamp(),
                 missing,
                 disputed,
+                corrected,
                 answered,
                 without_dividends,
                 joined: None,
@@ -796,6 +821,53 @@ mod tests {
         let problem = desk.run(&["AAA"], MONDAY.at(6, 0, 0, 0), true, &answers).unwrap_err();
         assert!(problem.contains("2026-03-06: polygon answered 403"), "{problem}");
         assert_eq!(desk.day(FRIDAY).unwrap().rows[&(FRIDAY, "AAA".to_owned())].close, 5.0);
+    }
+
+    #[test]
+    fn a_short_list_of_dividends_makes_the_others_losses() {
+        let desk = Desk::new();
+        let names = ["AAA", "BBB", "CCC", "DDD"];
+        let run = |day: Date, paying: &'static [&'static str]| {
+            let answers = move |url: &str| {
+                let row = |name: &&str| json!({"ticker": name, "ex_dividend_date": FRIDAY, "cash_amount": 0.5});
+                Ok(match url {
+                    _ if url.contains("dividends") => json!({"results": paying.iter().map(row).collect::<Vec<_>>()}),
+                    _ if url.contains("splits") => json!({"results": []}),
+                    _ => polygon_answer(&names.map(|name| (name, 5.0))),
+                })
+            };
+            let problem = desk.run(&names, day.at(6, 0, 0, 0), true, &answers).err();
+            let day = desk.day(FRIDAY).unwrap();
+            let paid = day.rows.values().filter(|bar| bar.dividend == Some(0.5)).count();
+            (problem.unwrap_or_default(), paid, day.about.without_dividends)
+        };
+        assert_eq!(run(MONDAY, &["AAA"]), (String::new(), 1, false));
+        let (problem, paid, again) = run(MONDAY, &[]);
+        assert!(
+            problem.contains("has 1 of 1 no more") && paid == 1 && again,
+            "{problem}"
+        );
+        assert_eq!(run(MONDAY, &["AAA", "BBB", "CCC"]), (String::new(), 3, false));
+        // However late it is, it takes nothing back, adds what is new, and the next run asks again.
+        for day in [
+            MONDAY,
+            MONDAY.saturating_add(11.days()),
+            MONDAY.saturating_add(25.days()),
+        ] {
+            let (problem, paid, again) = run(day, &["DDD"]);
+            assert!(problem.contains("has 3 of ") && paid == 4 && again, "{problem} {paid}");
+        }
+        // One that it takes back in a whole list is gone.
+        assert_eq!(
+            run(MONDAY.saturating_add(25.days()), &["AAA", "BBB", "CCC"]),
+            (String::new(), 3, false)
+        );
+        // AAA pays twice on that day, and the short list has one of the two.
+        assert_eq!(
+            run(MONDAY, &["AAA", "AAA", "BBB", "CCC", "DDD"]),
+            (String::new(), 3, false)
+        );
+        assert_eq!(run(MONDAY, &["AAA"]).1, 3);
     }
 
     #[test]
