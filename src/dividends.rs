@@ -89,7 +89,7 @@ impl Dividends {
         }
     }
 
-    /// Without a list, what the prices already took from Polygon is what its first one is compared with.
+    /// What the prices already took from Polygon. The first list is compared with it.
     pub fn begin(&mut self, files: &[(Date, PriceFile)]) {
         let paid = files.iter().flat_map(|(_, file)| &file.rows);
         for ((ex, symbol), bar) in paid {
@@ -104,12 +104,13 @@ impl Dividends {
                 record: None,
                 paid: None,
             };
-            self.rows.insert((*ex, symbol.clone()), vec![dividend]);
+            self.rows.entry((*ex, symbol.clone())).or_insert_with(|| vec![dividend]);
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+    /// Whether we ever had a whole list.
+    pub fn begun(&self) -> bool {
+        self.about.since.is_some()
     }
 
     /// Whether we have a whole list for that day.
@@ -159,10 +160,7 @@ impl Dividends {
             });
         if short.is_none() {
             self.rows.split_off(&open);
-            let since = self.about.since.map_or(first, |since| since.min(first));
-            // From before it there is only what `begin` took from the prices.
-            self.rows = self.rows.split_off(&(since, String::new()));
-            self.about.since = Some(since);
+            self.about.since = Some(self.about.since.map_or(first, |since| since.min(first)));
             self.about.through = Some(today);
         }
         for (key, rows) in new {
@@ -361,48 +359,6 @@ mod tests {
             run(later(12), &["OUR1", "OUR1", "OUR1"], 20),
             (String::new(), 61, 1.5, true)
         );
-    }
-
-    #[test]
-    fn what_the_first_list_was_compared_with_looks_like_polygons_word() {
-        let (_folder, store) = desk();
-        let bar = |dividend| crate::bar::Bar {
-            open: None,
-            high: None,
-            low: None,
-            close: 5.0,
-            volume: None,
-            vwap: None,
-            dividend,
-            source: crate::bar::Source::Polygon,
-        };
-        let old = FRIDAY.saturating_sub(101.days());
-        let rows = [
-            (old, "OUR1", Some(0.5)),
-            (FRIDAY, "OUR1", None),
-            (FRIDAY, "OUR2", Some(0.5)),
-        ];
-        let rows = rows.map(|(day, symbol, dividend)| ((day, symbol.to_owned()), bar(dividend)));
-        let file = PriceFile {
-            rows: rows.into(),
-            about: crate::bar::About::default(),
-        };
-        let mut list = Dividends::default();
-        list.begin(&[(FRIDAY, file)]);
-        assert_eq!((list.on(old, "OUR1"), list.rows.len()), (Some(0.5), 2));
-        let request = Request {
-            ask: &Fake(&|_: &str| Ok(json!({}))),
-            key: "",
-            first: FRIDAY,
-            today: FRIDAY,
-            now: Timestamp::UNIX_EPOCH,
-            run: "",
-            ours: &|_| true,
-        };
-        list.update(&request, &store).unwrap();
-        // Only what Polygon said is left.
-        assert_eq!(list.rows.keys().next().unwrap().1, "ELSE");
-        assert_eq!(list.rows.len(), 1);
     }
 
     #[test]

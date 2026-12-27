@@ -106,13 +106,16 @@ impl Prices<'_> {
         let mut dividends = Dividends::default();
         if let (Some(key), Some(first)) = (&self.polygon_key, recent.last()) {
             dividends = Dividends::read(self.store)?;
-            if dividends.is_empty() {
-                dividends.begin(&files(self.store)?);
+            let mut first = *first;
+            if !dividends.begun() {
+                let files = files(self.store)?;
+                dividends.begin(&files);
+                first = files.first().map_or(first, |(day, _)| first.min(*day));
             }
             let request = Request {
                 ask: self.ask,
                 key,
-                first: *first,
+                first,
                 today: self.now.date(),
                 now: self.now.timestamp(),
                 run: self.run,
@@ -854,11 +857,22 @@ mod tests {
         };
         assert_eq!(run(&whole, 4), (String::new(), 4, false));
         // Another store has the prices but not the list, and its first one is short.
-        let prices = whole.store.read(&file_name(FRIDAY)).unwrap().unwrap();
-        desk.store.write(&file_name(FRIDAY), prices).unwrap();
+        let mut prices = whole.day(FRIDAY).unwrap();
+        desk.store
+            .write(&file_name(FRIDAY), prices.to_parquet().unwrap())
+            .unwrap();
+        let old = FRIDAY.saturating_sub(200.days());
+        prices.rows = prices
+            .rows
+            .into_iter()
+            .map(|((_, name), bar)| ((old, name), bar))
+            .collect();
+        desk.store.write(&file_name(old), prices.to_parquet().unwrap()).unwrap();
         let problem = "dividends: polygon has 3 of 4 no more";
         assert_eq!(run(&desk, 1), (problem.into(), 4, true));
         assert_eq!(run(&desk, 4), (String::new(), 4, false));
+        // It goes back to the oldest price.
+        assert!(Dividends::read(&desk.store).unwrap().cover(old));
     }
 
     #[test]
