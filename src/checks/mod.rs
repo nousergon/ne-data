@@ -57,7 +57,7 @@ pub fn run(stored: &Stored) -> Result<(), String> {
     }
 }
 
-/// The weekday that is so many weekdays before this day.
+/// Count weekdays back from the day before `day`. A row on the cutoff is still recent enough.
 fn weekdays_before(day: Date, count: usize) -> Date {
     let days = day.series((-1).day()).skip(1);
     let mut weekdays = days.filter(|day| day.weekday().to_monday_one_offset() < 6);

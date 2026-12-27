@@ -1,5 +1,4 @@
-//! Did every index level and rate get a new number? A source that stops leaves its series behind, while the others go
-//! on.
+//! Did every index level and rate get a new number? One series can stop while the file stays new.
 
 use std::collections::BTreeMap;
 
@@ -12,6 +11,10 @@ const FILE: &str = "levels.parquet";
 const DAYS: usize = 5;
 
 pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+    let levels = &stored.config.levels;
+    if levels.is_empty() {
+        return Ok(Vec::new());
+    }
     let rows = match stored.store.read(FILE)? {
         Some(file) => {
             PriceFile::from_parquet(file)
@@ -21,14 +24,17 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
         None => Default::default(),
     };
     let mut newest: BTreeMap<&str, Date> = BTreeMap::new();
-    for (day, name) in rows.keys() {
-        if stored.config.levels.contains_key(name) {
-            newest.insert(name, *day);
+    for (day, name) in rows.keys().rev() {
+        if levels.contains_key(name) {
+            newest.entry(name).or_insert(*day);
+            if newest.len() == levels.len() {
+                break;
+            }
         }
     }
     let since = weekdays_before(stored.today, DAYS);
     let mut problems = Vec::new();
-    for name in stored.config.levels.keys() {
+    for name in levels.keys() {
         match newest.get(name.as_str()) {
             None => problems.push(format!("{name} has no rows")),
             Some(day) if *day < since => problems.push(format!("{name} ends on {day}")),
@@ -48,9 +54,16 @@ mod tests {
     };
 
     #[test]
+    fn an_unused_levels_file_breaks_the_check() {
+        let desk = Desk::new(&[]);
+        desk.store.write(FILE, "broken".into()).unwrap();
+        assert!(desk.check(check, MONDAY).is_empty());
+    }
+
+    #[test]
     fn one_rate_ends_and_the_file_looks_new() {
         let mut desk = Desk::new(&[]);
-        for name in ["AAA", "BBB", "CCC"] {
+        for name in ["AAA", "BBB", "CCC", "DDD"] {
             desk.config.levels.insert(
                 name.into(),
                 Level {
@@ -70,7 +83,15 @@ mod tests {
             source: Source::Fred,
         };
         let old = jiff::civil::date(2026, 2, 27);
-        let rows = Rows::from([((old, "BBB".into()), bar(1.0)), ((MONDAY, "AAA".into()), bar(2.0))]);
+        let cutoff = jiff::civil::date(2026, 3, 2);
+        let rows = Rows::from([
+            ((old, "AAA".into()), bar(1.0)),
+            ((MONDAY, "AAA".into()), bar(2.0)),
+            ((jiff::civil::date(2026, 2, 26), "BBB".into()), bar(3.0)),
+            ((old, "BBB".into()), bar(4.0)),
+            ((cutoff, "DDD".into()), bar(5.0)),
+            ((old, "LEFT".into()), bar(6.0)),
+        ]);
         let about = About {
             written_at: "2026-03-09T12:00:00Z".parse().unwrap(),
             ..About::default()
