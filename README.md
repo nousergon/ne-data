@@ -54,7 +54,7 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `portfolio`: something on your list has had no price for seven days, or the job stopped.
 - `news`: there is none from today or yesterday.
 - `missing`: a symbol on your list has had no price for three days.
-- `register`: two securities have the same ticker today, or the same identifier.
+- `register`: two securities have had the same newest ticker since the same day, or share an identifier.
 
 If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol whose prices or volumes differ.
 
