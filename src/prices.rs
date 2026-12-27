@@ -26,6 +26,8 @@ const FOLDER: &str = "prices";
 const PATIENCE: i64 = 30;
 /// Polygon misses a stock for a day or two. A ticker that nobody had for so many days in a row is a new one.
 const PAUSE: usize = 5;
+/// No exchange is closed for so many days in a row. So a stock that was traded by a day has a price from before it.
+const EARLIER: i64 = 7;
 /// So many days are collected together, and saved together.
 const AT_ONCE: usize = 25;
 
@@ -105,13 +107,17 @@ impl Prices<'_> {
         let mut days = Vec::new();
         let mut gaps = Gaps::default();
         for day in recent.into_iter().chain(older) {
-            match self.held(day)?.filter(|file| self.is_final(day, file)) {
-                Some(file) => {
-                    let known = file.rows.iter().filter(|(_, bar)| bar.source == Source::Polygon);
-                    let known: BTreeSet<&String> = known.map(|((_, symbol), _)| symbol).collect();
-                    self.note_gaps(&mut gaps, day, |symbol| known.contains(symbol));
-                }
-                None => days.push(day),
+            let Some(file) = self.held(day)?.filter(|file| self.is_final(day, file)) else {
+                days.push(day);
+                continue;
+            };
+            let known = file.rows.iter().filter(|(_, bar)| bar.source == Source::Polygon);
+            let known: BTreeSet<&String> = known.map(|((_, symbol), _)| symbol).collect();
+            // Saved before we knew of the pause.
+            if known.iter().any(|symbol| self.is_anothers(&gaps, symbol, day)) {
+                days.push(day);
+            } else {
+                self.note_gaps(&mut gaps, day, |symbol| known.contains(symbol));
             }
         }
         for days in days.chunks(AT_ONCE) {
@@ -139,6 +145,11 @@ impl Prices<'_> {
     fn note_gaps(&self, gaps: &mut Gaps, day: Date, known: impl Fn(&String) -> bool) {
         let lacks = self.symbols.listed.iter().filter(|symbol| !known(symbol));
         gaps.0.insert(day, lacks.cloned().collect());
+    }
+
+    /// Whether Polygon's price of that day is another company's. A stock that left has no later prices to tell by.
+    fn is_anothers(&self, gaps: &Gaps, symbol: &String, day: Date) -> bool {
+        !self.symbols.departed.contains(symbol) && self.symbols.listed.contains(symbol) && gaps.are_between(symbol, day)
     }
 
     /// Some days in a row, newest first. They are saved before the next ones begin.
@@ -241,9 +252,12 @@ impl Prices<'_> {
                         self.note_gaps(gaps, day, |symbol| all.contains_key(symbol));
                     }
                     all.retain(|symbol, _| {
-                        self.symbols.departed.contains(symbol)
-                            || self.symbols.listed.contains(symbol) && !gaps.are_between(symbol, day)
+                        self.symbols.departed.contains(symbol) || self.symbols.listed.contains(symbol)
                     });
+                    all.retain(|symbol, _| !self.is_anothers(gaps, symbol, day));
+                    draft
+                        .bars
+                        .retain(|symbol, bar| bar.source != Source::Polygon || !self.is_anothers(gaps, symbol, day));
                     draft.disputed.extend(merge(&mut draft.bars, all));
                 }
                 // What Yahoo has is better than nothing, but the run still fails.
@@ -291,16 +305,24 @@ impl Prices<'_> {
         };
         let gaps: Vec<_> = self.wanted().chain(&self.symbols.departed).filter_map(gap).collect();
         let answers = at_once(&gaps, |(symbol, name, from)| {
-            (symbol.clone(), yahoo::bars(self.ask, name, *from, self.now.date()))
+            let from = from.saturating_sub(EARLIER.days());
+            (symbol.clone(), yahoo::bars(self.ask, name, from, self.now.date()))
         });
-        // One symbol can have a price on a holiday, when Yahoo makes a mistake.
-        let found = answers.iter().filter_map(|(_, answer)| answer.as_ref().ok());
+        // One symbol can have a price on a holiday, when Yahoo makes a mistake. So most of those that were traded by
+        // then must have one.
+        let listed = answers
+            .iter()
+            .filter(|(symbol, _)| !self.symbols.departed.contains(symbol));
+        let found: Vec<_> = listed.filter_map(|(_, answer)| answer.as_ref().ok()).collect();
         for draft in &mut *drafts {
-            let has = found
+            let traded = found
+                .iter()
+                .filter(|found| found.bars.keys().next().is_some_and(|first| *first <= draft.day));
+            let has = traded
                 .clone()
                 .filter(|found| found.bars.contains_key(&draft.day))
                 .count();
-            draft.open |= has > 0 && has * 2 >= found.clone().count();
+            draft.open |= has > 0 && has * 2 >= traded.count();
         }
         let mut failures = Vec::new();
         for (symbol, answer) in answers {
@@ -669,27 +691,63 @@ mod tests {
     }
 
     #[test]
+    fn a_trading_day_before_most_stocks_were_listed_is_lost() {
+        let desk = Desk::new();
+        let answers = |url: &str| {
+            let days = [(THURSDAY, 5.0), (FRIDAY, 5.0)];
+            Ok(yahoo_answer(&days[usize::from(!url.contains("/OLD"))..], json!({})))
+        };
+        // The run fails, because two of three have no price.
+        desk.run(&["OLD", "NEW", "NEWER"], FRIDAY.at(19, 0, 0, 0), false, &answers)
+            .unwrap_err();
+        assert_eq!(desk.day(THURSDAY).unwrap().rows.len(), 1);
+    }
+
+    #[test]
     fn a_ticker_brings_the_prices_of_the_company_that_had_it_before() {
         let desk = Desk::new();
+        // Nobody had the ticker for a week, and that began on the first day that is collected apart from the others.
         let before = FRIDAY.saturating_sub(8.days());
-        let answers = |url: &str| match url {
-            _ if url.contains("splits") => Ok(json!({})),
-            _ if url.contains("dividends") => Ok(json!({"results": [
-                {"ticker": "NEW", "ex_dividend_date": before, "cash_amount": 0.1, "currency": "USD"}]})),
-            _ if url.contains(&format!("/{before}")) => Ok(polygon_answer(&[("AAA", 5.0), ("NEW", 10.0)])),
-            _ if url.contains(&format!("/{FRIDAY}")) => Ok(polygon_answer(&[("AAA", 5.0), ("NEW", 120.0)])),
-            _ if url.contains("massive") => Ok(polygon_answer(&[("AAA", 5.0)])),
-            _ => {
-                let days = before.series(1.day()).take(9).map(|day| (day, 118.0));
-                Ok(yahoo_answer(&days.collect::<Vec<_>>(), json!({})))
+        let newest = before.saturating_add(70.days());
+        let answers = |down: bool| {
+            move |url: &str| {
+                if url.contains("splits") {
+                    return Ok(json!({}));
+                }
+                if url.contains("dividends") {
+                    return Ok(json!({"results": [
+                        {"ticker": "NEW", "ex_dividend_date": before, "cash_amount": 0.1, "currency": "USD"}]}));
+                }
+                let Some((_, day)) = url.split_once("market/stocks/") else {
+                    let days = before
+                        .saturating_sub(3.days())
+                        .series(1.day())
+                        .take(74)
+                        .map(|day| (day, 118.0));
+                    return Ok(yahoo_answer(&days.collect::<Vec<_>>(), json!({})));
+                };
+                let day: Date = day[..10].parse().unwrap();
+                match day {
+                    _ if day <= before => Ok(polygon_answer(&[("AAA", 5.0), ("NEW", 10.0)])),
+                    _ if day >= FRIDAY => Ok(polygon_answer(&[("AAA", 5.0), ("NEW", 120.0)])),
+                    _ if down => Err(Fault::Failed("polygon", "answered 500".into())),
+                    _ => Ok(polygon_answer(&[("AAA", 5.0)])),
+                }
             }
         };
         let price = |day| {
             let bar = desk.day(day).unwrap().rows.remove(&(day, "NEW".to_owned())).unwrap();
             (bar.close, bar.dividend)
         };
-        let morning = FRIDAY.tomorrow().unwrap().at(6, 0, 0, 0);
-        desk.run_days(&["AAA", "NEW"], morning, true, &answers, 7).unwrap();
+        let morning = newest.tomorrow().unwrap().at(6, 0, 0, 0);
+        let run = |down| desk.run_days(&["AAA", "NEW"], morning, true, &answers(down), 51);
+        run(true).unwrap_err();
+        // Nothing tells it from ours yet, and the day counts as done.
+        assert_eq!(price(before), (10.0, Some(0.1)));
+        assert!(desk.day(before).unwrap().about.answered);
+        // This one learns of the week, and the next one repairs what is done.
+        run(false).unwrap();
+        run(false).unwrap();
         assert_eq!(
             [before, THURSDAY, FRIDAY].map(price),
             [(118.0, None), (118.0, None), (120.0, None)]
