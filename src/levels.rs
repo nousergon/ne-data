@@ -99,10 +99,11 @@ impl Levels<'_> {
 
 #[cfg(test)]
 mod tests {
+    use jiff::ToSpan;
     use serde_json::json;
 
     use super::*;
-    use crate::fake::*;
+    use crate::{bar::Source, fake::*, http::Fault};
 
     #[test]
     fn one_row_replaces_ten_years() {
@@ -142,5 +143,133 @@ mod tests {
         let (result, closes) = build(&[(MONDAY, "17")]);
         assert_eq!(closes, [15.5, 16.0]);
         result.unwrap_err();
+    }
+
+    #[test]
+    fn a_level_whose_source_is_down_disappears_and_the_run_passes() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let levels = BTreeMap::from([
+            (
+                "AAA".to_owned(),
+                Level {
+                    yahoo: None,
+                    fred: Some("AAA".into()),
+                },
+            ),
+            (
+                "BBB".to_owned(),
+                Level {
+                    yahoo: None,
+                    fred: Some("BBB".into()),
+                },
+            ),
+        ]);
+        let build = |aaa: Option<Vec<(Date, &str)>>, bbb: Vec<(Date, &str)>| {
+            let aaa = aaa.map(|days| {
+                days.into_iter()
+                    .map(|(day, value)| json!({"date": day, "value": value}))
+                    .collect::<Vec<_>>()
+            });
+            let bbb: Vec<_> = bbb
+                .into_iter()
+                .map(|(day, value)| json!({"date": day, "value": value}))
+                .collect();
+            let answers = move |url: &str| {
+                if url.contains("series_id=AAA") {
+                    aaa.clone().map_or_else(
+                        || Err(Fault::Failed("test", "is down".into())),
+                        |days| Ok(json!({"observations": days})),
+                    )
+                } else {
+                    Ok(json!({"observations": bbb.clone()}))
+                }
+            };
+            let job = Levels {
+                ask: &Fake(&answers),
+                store: &store,
+                levels: &levels,
+                fred_key: Some(String::new()),
+                start: WEDNESDAY,
+                now: Timestamp::UNIX_EPOCH,
+                today: FRIDAY,
+                run: "test",
+            };
+            job.build()
+        };
+        assert_eq!(build(Some(vec![(WEDNESDAY, "1")]), vec![(WEDNESDAY, "2")]), Ok(()));
+        let problem = build(None, vec![(WEDNESDAY, "2"), (FRIDAY, "4")]).unwrap_err();
+        assert!(problem.contains("AAA"), "{problem}");
+        let file = PriceFile::read(&store, FILE).unwrap().unwrap();
+        assert_eq!(file.about.missing, vec!["AAA".to_owned()]);
+        let rows: Vec<_> = file
+            .rows
+            .iter()
+            .map(|((day, name), bar)| (*day, name.as_str(), bar.close))
+            .collect();
+        assert_eq!(
+            rows,
+            [(WEDNESDAY, "AAA", 1.0), (WEDNESDAY, "BBB", 2.0), (FRIDAY, "BBB", 4.0),]
+        );
+    }
+
+    #[test]
+    fn a_source_with_just_enough_days_is_thrown_away() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let base = jiff::civil::date(2026, 1, 1);
+        let day = |offset: i64| base.saturating_add(offset.days());
+        let bar = |close| Bar {
+            open: None,
+            high: None,
+            low: None,
+            close,
+            volume: None,
+            vwap: None,
+            dividend: None,
+            source: Source::Fred,
+        };
+        let held: Rows = (0..20)
+            .map(|offset| ((day(offset), "AAA".to_owned()), bar(0.0)))
+            .collect();
+        let file = PriceFile {
+            rows: held,
+            about: About {
+                written_at: Timestamp::UNIX_EPOCH,
+                ..About::default()
+            },
+        }
+        .to_parquet()
+        .unwrap();
+        store.write(FILE, file).unwrap();
+
+        let levels = BTreeMap::from([(
+            "AAA".to_owned(),
+            Level {
+                yahoo: None,
+                fred: Some("AAA".into()),
+            },
+        )]);
+        let mut observations: Vec<_> = (1..=18)
+            .map(|offset| json!({"date": day(offset), "value": "5"}))
+            .collect();
+        observations.push(json!({"date": day(20), "value": "99"}));
+        assert_eq!(observations.len(), 19);
+        let answers = move |_: &str| Ok(json!({"observations": observations.clone()}));
+        let job = Levels {
+            ask: &Fake(&answers),
+            store: &store,
+            levels: &levels,
+            fred_key: Some(String::new()),
+            start: base,
+            now: Timestamp::UNIX_EPOCH,
+            today: day(20),
+            run: "test",
+        };
+        assert_eq!(job.build(), Ok(()));
+        let file = PriceFile::read(&store, FILE).unwrap().unwrap();
+        assert!(file.about.missing.is_empty());
+        assert_eq!(file.rows[&(day(20), "AAA".to_owned())].close, 99.0);
+        assert_eq!(file.rows[&(day(1), "AAA".to_owned())].close, 5.0);
     }
 }
