@@ -192,6 +192,58 @@ mod tests {
     }
 
     #[test]
+    fn factors_change_volume_only_when_shares_change() {
+        let close = |left: f64, right: f64| (left - right).abs() < 1e-9;
+        let cases = [
+            (2.0, 3.0, 2.0 / 3.0, 2.0 / 3.0),
+            (1.0, 2.5, 0.4, 0.4),
+            (100.0, 105.0, 1.0 / 1.05, 1.0 / 1.05),
+            (1.0, 25.0, 1.0 / 25.0, 1.0 / 25.0),
+            (26.0, 27.0, 26.0 / 27.0, 1.0),
+            (1000.0, 1226.0, 1000.0 / 1226.0, 1.0),
+            (100.0, 111.0, 100.0 / 111.0, 1.0),
+        ];
+        for (from, to, price, volume) in cases {
+            let (got_price, got_volume) = Split { from, to }.factors();
+            assert!(close(got_price, price), "{from} to {to}: price {got_price} != {price}");
+            assert!(
+                close(got_volume, volume),
+                "{from} to {to}: volume {got_volume} != {volume}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stock_dividend_written_as_cash_keeps_only_real_cash() {
+        let close = |left: f64, right: f64| (left - right).abs() < 1e-9;
+        let cases = [
+            (100.0, 105.0, 105.0, 5.0, None),
+            (100.0, 105.0, 105.0, 6.0, Some(1.0)),
+            (100.0, 105.0, 105.0, 4.4, Some(4.4)),
+            (105.0, 100.0, 105.0, 1.0, Some(1.0)),
+            (1.0, 2.0, 100.0, 60.0, Some(60.0)),
+        ];
+        for (from, to, before, paid, expected) in cases {
+            let got = Split { from, to }.only_cash(before, paid);
+            match expected {
+                Some(expected) => assert!(
+                    got.is_some_and(|cash| close(cash, expected)),
+                    "{from} to {to} with {paid} paid: {got:?} != Some({expected})"
+                ),
+                None => assert!(got.is_none(), "{from} to {to} with {paid} paid: {got:?} != None"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_that_lost_many_splits_is_not_whole() {
+        let cases = [(2, 2, false), (3, 29, true), (3, 30, false), (4, 30, true)];
+        for (lost, had, expected) in cases {
+            assert_eq!(lost_many(lost, had), expected, "{lost} of {had}");
+        }
+    }
+
+    #[test]
     fn a_split_that_never_happened_halves_the_past() {
         let double = Split { from: 1.0, to: 2.0 };
         assert!(double.seen_between(100.0, 47.0));
