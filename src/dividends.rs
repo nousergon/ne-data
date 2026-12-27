@@ -1,7 +1,11 @@
 //! Every dividend on the market since we began, in Polygon's words: how much, who gets it, and when it is paid. The
 //! prices don't have them, so no price is ever wrong because a dividend came late. And whoever holds a stock can tell which money has to come on a day.
 
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+};
 
 use arrow::{
     array::{Array, ArrayRef, AsArray, Date32Array, Float64Array, RecordBatch, StringArray},
@@ -36,7 +40,7 @@ const AHEAD: i64 = 14;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dividend {
     /// Polygon's. If it comes back under another day, the day was corrected.
-    pub id: Option<String>,
+    pub id: String,
     pub symbol: String,
     /// Who buys on this day or later doesn't get it.
     pub ex: Date,
@@ -51,6 +55,10 @@ pub struct Dividend {
 }
 
 impl Dividend {
+    fn key(&self) -> (Date, String, String) {
+        (self.ex, self.symbol.clone(), self.id.clone())
+    }
+
     pub fn in_dollars(&self) -> bool {
         self.currency.as_deref().is_none_or(|currency| currency == "USD")
     }
@@ -66,12 +74,12 @@ struct About {
     through: Option<Date>,
 }
 
-type Rows = BTreeMap<(Date, String), Vec<Dividend>>;
+/// By day, symbol and id, because a stock can pay two on one day.
+type Rows = BTreeMap<(Date, String, String), Dividend>;
 
 #[derive(Default)]
 pub struct Dividends {
     about: About,
-    /// A stock can pay two on one day.
     rows: Rows,
 }
 
@@ -112,11 +120,11 @@ impl Dividends {
 
     /// The dollars that each share pays to those who had it before that day.
     pub fn on(&self, day: Date, symbol: &str) -> Option<f64> {
-        let rows = self.rows.get(&(day, symbol.to_owned()))?;
+        let rows = self.rows.range((day, symbol.to_owned(), String::new())..);
         let dollars: Vec<f64> = rows
-            .iter()
-            .filter(|row| row.in_dollars())
-            .map(|row| row.amount)
+            .take_while(|(key, _)| key.0 == day && key.1 == symbol)
+            .filter(|(_, row)| row.in_dollars())
+            .map(|(_, row)| row.amount)
             .collect();
         (!dollars.is_empty()).then(|| dollars.iter().sum())
     }
@@ -132,41 +140,41 @@ impl Dividends {
         let found = polygon::dividends(ask, key, from, today.saturating_add(AHEAD.days()))
             .map_err(|fault| fault.to_string())?;
         info!(%from, found = found.len(), "dividends");
-        let mut new = Rows::new();
-        for row in found {
-            new.entry((row.ex, row.symbol.clone())).or_default().push(row);
-        }
-        // A corrected day can be far from the one it had, and then the old one isn't among those asked for.
-        let named: BTreeMap<_, _> = new
-            .iter()
-            .flat_map(|(key, rows)| rows.iter().filter_map(move |row| Some((row.id.as_ref()?, key))))
-            .collect();
-        self.rows.retain(|key, held| {
-            let moved = |row: &Dividend| {
-                row.id
-                    .as_ref()
-                    .and_then(|id| named.get(id))
-                    .is_some_and(|day| *day != key)
+        let new: Rows = found.into_iter().map(|row| (row.key(), row)).collect();
+        let named: BTreeSet<&String> = new.values().map(|row| &row.id).collect();
+        let known: BTreeSet<&String> = self.rows.values().map(|row| &row.id).collect();
+        // If Polygon ever numbers them anew, they are still the same.
+        let what = |row: &Dividend| (row.ex, row.symbol.clone(), row.amount.to_bits());
+        let renamed: BTreeSet<_> = new.values().filter(|row| !known.contains(&row.id)).map(what).collect();
+        let gone = |row: &Dividend| !named.contains(&row.id) && !renamed.contains(&what(row));
+
+        // Whether it lacks many of what we have for some days. Ours are few among all, so they are also counted alone.
+        let lacks_many = |days: Range<Date>| {
+            let held: Vec<&Dividend> = self.rows.values().filter(|row| days.contains(&row.ex)).collect();
+            let lost_of = |counts: &dyn Fn(&str) -> bool| {
+                let held = held.iter().filter(|row| counts(&row.symbol));
+                (held.clone().filter(|row| gone(row)).count(), held.count())
             };
-            held.retain(|row| !moved(row));
-            !held.is_empty()
-        });
-        let [open, newest, tomorrow] = [-OPEN, -NEW, 1].map(|days| (today.saturating_add(days.days()), String::new()));
-        let short = self.lost(&new, &newest..&tomorrow, request.ours);
+            let both = [lost_of(&|_| true), lost_of(request.ours)];
+            let (lost, had) = both.into_iter().find(|(lost, had)| lost_many(*lost, *had))?;
+            Some(format!("polygon has {lost} of {had} no more"))
+        };
+        let [open, newest, tomorrow] = [-OPEN, -NEW, 1].map(|days| today.saturating_add(days.days()));
+        let short = lacks_many(newest..tomorrow);
+        let older = lacks_many(open..newest);
+        if let Some(problem) = &older {
+            warn!(problem, "it keeps the older ones");
+        }
+        let settled = if older.is_none() { open } else { newest };
+        let kept = self
+            .rows
+            .iter()
+            .filter(|(_, row)| gone(row) && (short.is_some() || row.ex < settled));
+        let kept: Rows = kept.map(|(key, row)| (key.clone(), row.clone())).collect();
+        self.rows = kept.into_iter().chain(new.clone()).collect();
         if short.is_none() {
-            let older = self.lost(&new, &open..&newest, request.ours);
-            if let Some(problem) = &older {
-                warn!(problem, "it keeps the older ones");
-            }
-            self.rows.split_off(if older.is_none() { &open } else { &newest });
             self.about.since = Some(self.about.since.map_or(first, |since| since.min(first)));
             self.about.through = Some(today);
-        }
-        for (key, rows) in new {
-            let held = self.rows.entry(key).or_default();
-            if held.is_empty() || (short.is_none() && rows.len() >= held.len()) {
-                *held = rows;
-            }
         }
         self.about.run = request.run.to_owned();
         self.about.written_at = request.now;
@@ -175,25 +183,8 @@ impl Dividends {
         short.map_or(Ok(()), Err)
     }
 
-    /// Whether the new list lacks many of what we have for some days. Ours are few among all, so they are also counted
-    /// alone.
-    fn lost(&self, new: &Rows, days: Range<&(Date, String)>, ours: &dyn Fn(&str) -> bool) -> Option<String> {
-        let lost_of = |counts: &dyn Fn(&str) -> bool| {
-            let held = self.rows.range::<(Date, String), _>(days.clone());
-            let held = held.filter(|((_, symbol), _)| counts(symbol));
-            held.fold((0, 0), |(lost, had), (key, rows)| {
-                let named = new.get(key).map_or(0, Vec::len);
-                (lost + rows.len().saturating_sub(named), had + rows.len())
-            })
-        };
-        let (lost, had) = [lost_of(&|_| true), lost_of(ours)]
-            .into_iter()
-            .find(|(lost, had)| lost_many(*lost, *had))?;
-        Some(format!("polygon has {lost} of {had} no more"))
-    }
-
     fn to_parquet(&self) -> Result<Bytes, FileError> {
-        let rows = || self.rows.values().flatten();
+        let rows = || self.rows.values();
         let text =
             |pick: fn(&Dividend) -> Option<&str>| -> ArrayRef { Arc::new(rows().map(pick).collect::<StringArray>()) };
         let day = |pick: fn(&Dividend) -> Option<Date>| -> ArrayRef {
@@ -212,7 +203,7 @@ impl Dividends {
             ("declared", true, day(|row| row.declared)),
             ("record", true, day(|row| row.record)),
             ("paid", true, day(|row| row.paid)),
-            ("id", true, text(|row| row.id.as_deref())),
+            ("id", false, text(|row| Some(&row.id))),
         ];
         let field =
             |(name, empty, column): &(&str, bool, ArrayRef)| Field::new(*name, column.data_type().clone(), *empty);
@@ -245,7 +236,7 @@ impl Dividends {
                 let date = |days: &Date32Array| days.is_valid(row).then(|| numbered_day(days.value(row))).flatten();
                 let word = |words: &StringArray| words.is_valid(row).then(|| words.value(row).to_owned());
                 let dividend = Dividend {
-                    id: word(id),
+                    id: id.value(row).into(),
                     symbol: symbol.value(row).into(),
                     ex: date(ex).ok_or(FileError::Column("day"))?,
                     amount: amount.value(row),
@@ -255,8 +246,7 @@ impl Dividends {
                     record: date(record),
                     paid: date(paid),
                 };
-                let key = (dividend.ex, dividend.symbol.clone());
-                list.rows.entry(key).or_default().push(dividend);
+                list.rows.insert(dividend.key(), dividend);
             }
         }
         Ok(list)
@@ -297,13 +287,13 @@ mod tests {
         let row = json!({"id": "E1", "ticker": "BRK.B", "ex_dividend_date": WEDNESDAY, "record_date": THURSDAY,
             "pay_date": MONDAY, "declaration_date": "2026-02-02", "cash_amount": 0.25, "currency": "USD",
             "distribution_type": "special", "frequency": 0});
-        let abroad = json!({"ticker": "BRK.B", "ex_dividend_date": WEDNESDAY, "cash_amount": 9.0, "currency": "CAD"});
+        let abroad = json!({"id": "E2", "ticker": "BRK.B", "ex_dividend_date": WEDNESDAY, "cash_amount": 9.0, "currency": "CAD"});
         let answers = |_: &str| Ok(json!({"results": [row, abroad]}));
         let (problem, list) = update(&store, THURSDAY, FRIDAY, &answers);
         assert_eq!(problem, "");
-        let rows: Vec<&Dividend> = list.rows.values().flatten().collect();
+        let rows: Vec<&Dividend> = list.rows.values().collect();
         let first = Dividend {
-            id: Some("E1".into()),
+            id: "E1".into(),
             symbol: "BRK-B".into(),
             ex: WEDNESDAY,
             amount: 0.25,
@@ -340,46 +330,43 @@ mod tests {
         let next = MONDAY.saturating_add(1.day());
         // One pays twice.
         let ours = ["OUR1", "OUR1", "OUR2", "OUR3"];
-        assert_eq!(run(MONDAY, &ours, 60), (String::new(), 63, 1.0, true));
+        assert_eq!(run(MONDAY, &ours, 60), (String::new(), 64, 1.0, true));
         // An empty list, one that lacks many, and one that lacks only ours. Each adds what is new, and takes nothing.
         assert_eq!(
             run(next, &[], 0),
-            ("polygon named no dividend at all".into(), 63, 1.0, false)
+            ("polygon named no dividend at all".into(), 64, 1.0, false)
         );
         let problem = "polygon has 11 of 64 no more";
         assert_eq!(
             run(next, &["OUR1", "OUR2", "OUR3", "OUR4"], 50),
-            (problem.into(), 64, 1.0, false)
+            (problem.into(), 65, 1.0, false)
         );
         assert_eq!(
             run(next, &["OUR4"], 60),
-            ("polygon has 4 of 5 no more".into(), 64, 1.0, false)
+            ("polygon has 4 of 5 no more".into(), 65, 1.0, false)
         );
         // A few are taken back now and then.
         assert_eq!(
             run(next, &["OUR1", "OUR1", "OUR2", "OUR3"], 58),
-            (String::new(), 61, 1.0, true)
+            (String::new(), 62, 1.0, true)
         );
         // Three that pay twice, and the list has one of each two.
         let twice = ["OUR1", "OUR2", "OUR3", "OUR1", "OUR2", "OUR3"];
-        assert_eq!(run(next, &twice, 58), (String::new(), 61, 1.0, true));
+        assert_eq!(run(next, &twice, 58), (String::new(), 64, 1.0, true));
         let problem = "polygon has 3 of 6 no more";
-        assert_eq!(run(next, &twice[..3], 58), (problem.into(), 61, 1.0, true));
-        // It says more about one than we had, but such a list isn't believed in anything that we have.
+        assert_eq!(run(next, &twice[..3], 58), (problem.into(), 64, 1.0, true));
+        // A third one of OUR1 is new.
         let problem = "polygon has 4 of 6 no more";
-        assert_eq!(run(next, &["OUR1"; 3], 58), (problem.into(), 61, 1.0, true));
+        assert_eq!(run(next, &["OUR1"; 3], 58), (problem.into(), 65, 1.5, true));
         // The last day on which this one is open, and the next. Then it stays, whatever the list says, and the run is well
-        // again. A corrected one still counts.
+        // again. One that is new for so old a day comes beside it.
         let later = |days: i64| FRIDAY.saturating_add(days.days());
         assert_eq!(
             run(later(10), &["OUR1"], 58),
-            ("polygon has 5 of 6 no more".into(), 61, 1.0, false)
+            ("polygon has 6 of 7 no more".into(), 65, 1.5, false)
         );
-        assert_eq!(run(later(11), &["OUR1"], 20), (String::new(), 61, 1.0, true));
-        assert_eq!(
-            run(later(12), &["OUR1", "OUR1", "OUR1"], 20),
-            (String::new(), 61, 1.5, true)
-        );
+        assert_eq!(run(later(11), &["OUR1"], 20), (String::new(), 65, 1.5, true));
+        assert_eq!(run(later(12), &["OUR1"; 4], 20), (String::new(), 66, 2.0, true));
     }
 
     #[test]
@@ -390,7 +377,7 @@ mod tests {
             let row = |(n, day): (usize, &Date)| json!({"ticker": format!("S{n}"), "ex_dividend_date": day, "cash_amount": 0.5});
             let answer: Value = json!({"results": days.iter().enumerate().map(row).collect::<Vec<_>>()});
             let (problem, list) = update(&store, old(200), MONDAY, &move |_: &str| Ok(answer.clone()));
-            let held: Vec<Date> = list.rows.keys().map(|(day, _)| *day).collect();
+            let held: Vec<Date> = list.rows.values().map(|row| row.ex).collect();
             (problem, held)
         };
         assert_eq!(run(&[old(40)]), (String::new(), vec![old(40)]));
@@ -401,10 +388,10 @@ mod tests {
             run(&[old(38)]),
             (String::new(), vec![old(38), old(30), old(30), old(30)])
         );
-        // Its day is corrected so late that the old one is no longer asked for.
-        let row = |day: Date| json!({"results": [{"id": "E1", "ticker": "LATE", "ex_dividend_date": day, "cash_amount": 0.5}]});
-        for day in [old(120), old(60)] {
-            let (_, list) = update(&store, old(200), MONDAY, &|_: &str| Ok(row(day)));
+        // Its day is corrected so late that the old one is no longer asked for. Then it only gets another id.
+        let row = |id, day: Date| json!({"results": [{"id": id, "ticker": "LATE", "ex_dividend_date": day, "cash_amount": 0.5}]});
+        for (id, day) in [("E1", old(120)), ("E1", old(60)), ("E2", old(60))] {
+            let (_, list) = update(&store, old(200), MONDAY, &|_: &str| Ok(row(id, day)));
             let late: Vec<Date> = list
                 .rows
                 .keys()
@@ -420,6 +407,26 @@ mod tests {
         assert_eq!(
             run(&[&[old(40); 3][..], &to_come].concat()).0,
             "polygon has 3 of 3 no more"
+        );
+    }
+
+    #[test]
+    fn an_answer_whose_second_page_is_broken_looks_whole() {
+        let (_folder, store) = desk();
+        let answers = |url: &str| {
+            Ok(match url {
+                _ if url.ends_with("page2") => json!({"status": "ERROR"}),
+                _ => {
+                    let host = url.split_once("stocks/").unwrap().0;
+                    let row = json!({"ticker": "AAA", "ex_dividend_date": FRIDAY, "cash_amount": 0.5});
+                    json!({"results": [row], "next_url": format!("{host}page2")})
+                }
+            })
+        };
+        let (problem, list) = update(&store, FRIDAY, MONDAY, &answers);
+        assert!(
+            problem.contains("can't read") && list.about.through.is_none(),
+            "{problem}"
         );
     }
 

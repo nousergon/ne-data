@@ -1,5 +1,7 @@
 //! Stands in for the internet in tests.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use jiff::{Timestamp, civil::Date};
 use serde_json::{Value, json};
@@ -24,11 +26,25 @@ impl Ask for Fake<'_> {
     fn get(&self, _: &'static str, url: &str, _: Key) -> Result<Bytes, Fault> {
         let list = |of: &str, day| url.contains(of).then_some(day);
         let list = list("reference/splits", "execution_date").or(list("v1/dividends", "ex_dividend_date"));
-        Ok(match (self.0)(url)? {
+        let mut answer = (self.0)(url)?;
+        let mut seen = BTreeMap::new();
+        for row in answer
+            .get_mut("results")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(day), None) = (row.get("ex_dividend_date"), row.get("id")) {
+                let count = seen.entry(format!("{} {day}", row["ticker"])).or_insert(0);
+                *count += 1;
+                row["id"] = json!(format!("{} {day} {count}", row["ticker"]));
+            }
+        }
+        Ok(match answer {
             // If an answer isn't for that list, it names only a stock that isn't ours.
             answer if list.is_some_and(|day| answer["results"][0][day].is_null() && answer["results"] != json!([])) => {
                 json!({"results": [{"ticker": "ELSE", "execution_date": FRIDAY, "split_from": 1, "split_to": 2,
-                                    "ex_dividend_date": FRIDAY, "cash_amount": 0.1}]})
+                                    "id": "ELSE", "ex_dividend_date": FRIDAY, "cash_amount": 0.1}]})
                 .to_string()
                 .into()
             }

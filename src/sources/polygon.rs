@@ -56,8 +56,7 @@ pub fn day(ask: &dyn Ask, key: &str, day: Date) -> Result<Bars, Fault> {
 
 #[derive(Deserialize)]
 struct Page<T> {
-    #[serde(default = "Vec::new")]
-    results: Vec<T>,
+    results: Option<Vec<T>>,
     next_url: Option<String>,
 }
 
@@ -71,7 +70,7 @@ struct SplitRow {
 
 #[derive(Deserialize)]
 struct DividendRow {
-    id: Option<String>,
+    id: String,
     ticker: String,
     ex_dividend_date: Date,
     cash_amount: f64,
@@ -185,7 +184,9 @@ fn all<T: DeserializeOwned>(ask: &dyn Ask, key: &str, first: String) -> Result<V
             return Err(unreadable());
         }
         let page: Page<T> = Page::deserialize(ask.json(NAME, &url, Key::Bearer(key))?).map_err(|_| unreadable())?;
-        found.extend(page.results);
+        // Only a whole answer without rows can lack the field.
+        let first = found.is_empty() && page.next_url.is_none();
+        found.extend(page.results.or(first.then(Vec::new)).ok_or_else(unreadable)?);
         next = page.next_url;
     }
     Ok(found)
