@@ -22,7 +22,7 @@ use parquet::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::splits::Split;
+use crate::{splits::Split, store::Store};
 
 const ABOUT: &str = "collector";
 const NUMBERS: [&str; 7] = ["open", "high", "low", "close", "volume", "vwap", "dividend"];
@@ -201,6 +201,13 @@ impl PriceFile {
             &RecordBatch::try_new(schema, columns)?,
             &serde_json::to_string(&self.about)?,
         )
+    }
+
+    pub fn read(store: &Store, name: &str) -> Result<Option<Self>, String> {
+        let Some(file) = store.read(name)? else { return Ok(None) };
+        Self::from_parquet(file)
+            .map(Some)
+            .map_err(|e| format!("can't read {name}: {e}"))
     }
 
     pub fn from_parquet(file: Bytes) -> Result<Self, FileError> {

@@ -1,6 +1,9 @@
 //! The newest price of each symbol that somebody holds or watches. A reader sees by its time how old it is.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound::{Excluded, Included},
+};
 
 use jiff::{Timestamp, ToSpan, civil::Date};
 use serde::{Deserialize, Serialize};
@@ -8,7 +11,7 @@ use tracing::{info, warn};
 
 use crate::{
     http::{Ask, at_once},
-    portfolio::Portfolio,
+    portfolio::{self, Portfolio},
     sources::yahoo::{self, Found},
     store::Store,
 };
@@ -18,6 +21,8 @@ const FILE: &str = "quotes.json";
 const EARLIER: i64 = 14;
 /// The run fails if a larger share of the symbols has no quote.
 const TOLERATED: f64 = 0.05;
+/// A move of more than this fraction of the previous price is marked.
+const OFF: f64 = 0.4;
 
 #[derive(Serialize, Deserialize)]
 pub struct Quotes {
@@ -39,6 +44,9 @@ struct Quote {
     previous: f64,
     previous_day: Date,
     currency: Option<String>,
+    /// Whether it is off by many times, from the day before or from its file's close.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suspect: bool,
 }
 
 pub fn newest(store: &Store) -> Result<Option<Quotes>, String> {
@@ -65,7 +73,7 @@ pub fn collect(
     for (symbol, answer) in at_once(&symbols, |symbol| {
         ((*symbol).clone(), yahoo::bars(ask, symbol, since, today))
     }) {
-        match answer.map(quote) {
+        match answer.map(|found| quote(found, store, &symbol)) {
             Ok(Some(quote)) => _ = quotes.quotes.insert(symbol, quote),
             other => {
                 warn!(symbol, fault = other.err().map(|e| e.to_string()), "no quote");
@@ -74,38 +82,266 @@ pub fn collect(
         }
     }
     let (found, missing) = (quotes.quotes.len(), quotes.missing.len());
+    let suspect = quotes.quotes.values().filter(|quote| quote.suspect).count();
     if found == 0 {
         return Err("there are no quotes at all, so the last ones stay".into());
     }
     let file = serde_json::to_vec(&quotes).map_err(|e| e.to_string())?;
     store.write(FILE, file.into())?;
-    info!(found, missing, "quotes");
+    info!(found, missing, suspect, "quotes");
     if missing as f64 > symbols.len() as f64 * TOLERATED {
         return Err(format!("{missing} of {} symbols have no quote", symbols.len()));
     }
     Ok(())
 }
 
-fn quote(found: Found) -> Option<Quote> {
+fn quote(found: Found, store: &Store, symbol: &str) -> Option<Quote> {
     let (day, at, last) = found.newest?;
     let (previous_day, previous) = found.bars.range(..day).next_back()?;
+    let (previous_day, previous) = (*previous_day, previous.close);
+    let earlier = match portfolio::closing(store, symbol, previous_day, found.currency.as_deref()) {
+        Ok(close) => close,
+        Err(_) => {
+            warn!(symbol, "can't read its portfolio file");
+            None
+        }
+    };
+    // Allow one rounding step at either limit: 4.20 / 3.00 rounds just above 1.4.
+    let limits = (1.0 - OFF).next_down()..=(1.0 + OFF).next_up();
+    let suspect = !limits.contains(&(last / previous))
+        || earlier.is_some_and(|close| {
+            // The file has the price as it was traded, while `previous` is in today's shares.
+            let times: f64 = found
+                .splits
+                .range((Excluded(previous_day), Included(day)))
+                .map(|(_, split)| split.factors().0)
+                .product();
+            let close = close * times;
+            previous < close / 2.0 || previous > close * 2.0
+        });
     Some(Quote {
         last,
         at,
         day,
         open: found.bars.get(&day).and_then(|bar| bar.open),
-        previous: previous.close,
-        previous_day: *previous_day,
+        previous,
+        previous_day,
         currency: found.currency,
+        suspect,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use arrow::array::{Array, Float32Array, Float64Array};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::{fake::*, http::Fault};
+
+    fn save_close(store: &Store, symbol: &str, currency: &str, close: impl Array + 'static) {
+        use std::sync::Arc;
+
+        use arrow::{
+            array::{ArrayRef, Date32Array, RecordBatch, StringArray},
+            datatypes::{Field, Schema},
+        };
+
+        use crate::bar::{day_number, parquet};
+
+        let none = || Arc::new(Float64Array::new_null(1)) as ArrayRef;
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Date32Array::from(vec![day_number(FRIDAY)])),
+            Arc::new(close),
+            none(),
+            none(),
+            none(),
+            Arc::new(StringArray::from(vec!["polygon"])),
+        ];
+        let nullable = [false, false, true, true, true, false];
+        let names = ["day", "close", "dividend", "split", "spin_off", "source"];
+        let fields = names
+            .into_iter()
+            .zip(nullable)
+            .zip(&columns)
+            .map(|((name, nullable), column)| Field::new(name, column.data_type().clone(), nullable))
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let about = json!({
+            "run": "test",
+            "written_at": Timestamp::UNIX_EPOCH,
+            "currency": currency,
+            "first": FRIDAY,
+            "last": FRIDAY,
+        });
+        let file = parquet(&batch, &about.to_string()).unwrap();
+        store.write(&format!("portfolio/{symbol}.parquet"), file).unwrap();
+    }
+
+    #[test]
+    fn pence_written_as_pounds_is_suspect() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        save_close(&store, "AAA.L", "GBP", Float64Array::from(vec![2.0]));
+        let portfolio = Portfolio {
+            home: BTreeSet::new(),
+            abroad: ["AAA.L".to_owned()].into(),
+        };
+        let answer = |url: &str| -> Result<Value, Fault> {
+            assert!(url.contains("AAA.L"));
+            let mut answer = yahoo_answer(&[(FRIDAY, 200.0), (MONDAY, 210.0)], json!({}));
+            let meta = &mut answer["chart"]["result"][0]["meta"];
+            meta["regularMarketPrice"] = json!(211.0);
+            meta["regularMarketTime"] = json!(opening(MONDAY));
+            meta["currency"] = json!("GBP");
+            Ok(answer)
+        };
+        collect(
+            &Fake(&answer),
+            &store,
+            &portfolio,
+            Timestamp::UNIX_EPOCH,
+            MONDAY,
+            "test",
+        )
+        .unwrap();
+        let quotes = newest(&store).unwrap().unwrap();
+        assert!(quotes.quotes["AAA.L"].suspect);
+    }
+
+    #[test]
+    fn a_jump_of_41_percent_is_suspect_and_one_of_39_is_not() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let portfolio = Portfolio {
+            home: ["UP".to_owned(), "DOWN".to_owned(), "LIMIT".to_owned()].into(),
+            abroad: BTreeSet::new(),
+        };
+        let answer = |url: &str| -> Result<Value, Fault> {
+            let (previous, last) = if url.contains("/UP") {
+                (100.0, 141.0)
+            } else if url.contains("/LIMIT") {
+                (3.0, 4.2)
+            } else {
+                (100.0, 139.0)
+            };
+            let mut answer = yahoo_answer(&[(FRIDAY, previous), (MONDAY, last)], json!({}));
+            let meta = &mut answer["chart"]["result"][0]["meta"];
+            meta["regularMarketPrice"] = json!(last);
+            meta["regularMarketTime"] = json!(opening(MONDAY));
+            meta["currency"] = json!("USD");
+            Ok(answer)
+        };
+        collect(
+            &Fake(&answer),
+            &store,
+            &portfolio,
+            Timestamp::UNIX_EPOCH,
+            MONDAY,
+            "test",
+        )
+        .unwrap();
+        let quotes = newest(&store).unwrap().unwrap();
+        assert!(quotes.quotes["UP"].suspect);
+        assert!(!quotes.quotes["DOWN"].suspect);
+        let raw: Value = serde_json::from_slice(&store.read("quotes.json").unwrap().unwrap()).unwrap();
+        assert_eq!(raw["quotes"]["UP"]["suspect"], json!(true));
+        assert!(raw["quotes"]["LIMIT"].get("suspect").is_none());
+        assert!(raw["quotes"]["DOWN"].get("suspect").is_none());
+    }
+
+    #[test]
+    fn a_split_this_morning_does_not_mark_the_quote() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        save_close(&store, "AAA", "USD", Float64Array::from(vec![400.0]));
+        let portfolio = Portfolio {
+            home: ["AAA".to_owned()].into(),
+            abroad: BTreeSet::new(),
+        };
+        let split = json!({"1": {"date": opening(MONDAY), "numerator": 4, "denominator": 1}});
+        let answer = |_: &str| -> Result<Value, Fault> {
+            let mut answer = yahoo_answer(&[(FRIDAY, 100.0), (MONDAY, 101.0)], split.clone());
+            let meta = &mut answer["chart"]["result"][0]["meta"];
+            meta["regularMarketPrice"] = json!(101.0);
+            meta["regularMarketTime"] = json!(opening(MONDAY));
+            meta["currency"] = json!("USD");
+            Ok(answer)
+        };
+        collect(
+            &Fake(&answer),
+            &store,
+            &portfolio,
+            Timestamp::UNIX_EPOCH,
+            MONDAY,
+            "test",
+        )
+        .unwrap();
+        let quotes = newest(&store).unwrap().unwrap();
+        assert!(!quotes.quotes["AAA"].suspect);
+    }
+
+    #[test]
+    fn a_symbol_without_a_portfolio_file_still_gets_its_quote() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let portfolio = Portfolio {
+            home: ["AAA".to_owned()].into(),
+            abroad: BTreeSet::new(),
+        };
+        let answer = |_: &str| -> Result<Value, Fault> {
+            let mut answer = yahoo_answer(&[(FRIDAY, 100.0), (MONDAY, 101.0)], json!({}));
+            let meta = &mut answer["chart"]["result"][0]["meta"];
+            meta["regularMarketPrice"] = json!(101.0);
+            meta["regularMarketTime"] = json!(opening(MONDAY));
+            meta["currency"] = json!("USD");
+            Ok(answer)
+        };
+        collect(
+            &Fake(&answer),
+            &store,
+            &portfolio,
+            Timestamp::UNIX_EPOCH,
+            MONDAY,
+            "test",
+        )
+        .unwrap();
+        let quotes = newest(&store).unwrap().unwrap();
+        assert!(quotes.quotes.contains_key("AAA"));
+        assert!(!quotes.missing.contains("AAA"));
+        assert!(!quotes.quotes["AAA"].suspect);
+    }
+
+    #[test]
+    fn an_unreadable_portfolio_file_stops_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        save_close(&store, "AAA", "USD", Float32Array::from(vec![100.0]));
+        assert!(portfolio::closing(&store, "AAA", FRIDAY, None).is_err());
+        let portfolio = Portfolio {
+            home: ["AAA".to_owned()].into(),
+            abroad: BTreeSet::new(),
+        };
+        let answer = |_: &str| -> Result<Value, Fault> {
+            let mut answer = yahoo_answer(&[(FRIDAY, 100.0), (MONDAY, 101.0)], json!({}));
+            let meta = &mut answer["chart"]["result"][0]["meta"];
+            meta["regularMarketPrice"] = json!(101.0);
+            meta["regularMarketTime"] = json!(opening(MONDAY));
+            Ok(answer)
+        };
+        collect(
+            &Fake(&answer),
+            &store,
+            &portfolio,
+            Timestamp::UNIX_EPOCH,
+            MONDAY,
+            "test",
+        )
+        .unwrap();
+        let quotes = newest(&store).unwrap().unwrap();
+        assert!(quotes.quotes.contains_key("AAA"));
+        assert!(!quotes.quotes["AAA"].suspect);
+    }
 
     #[test]
     fn a_quote_is_compared_with_its_own_day() {
