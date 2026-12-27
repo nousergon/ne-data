@@ -226,7 +226,9 @@ impl Prices<'_> {
     /// what it has on another day, a price or a settled one, and those whose dividends aren't what Polygon says by now. A
     /// fund that only Yahoo knows is no reason to ask again.
     fn unfinished(&self, end: Date, dividends: &Dividends) -> Result<Vec<Date>, String> {
-        let since = self.now.date().saturating_sub(PATIENCE.days());
+        let patient = self.now.date().saturating_sub(PATIENCE.days());
+        // After an outage the list can change what is older.
+        let since = dividends.changed_from.map_or(patient, |from| from.min(patient));
         let mut files = BTreeMap::new();
         for day in self.now.date().series(-1.day()).take_while(|day| *day >= since) {
             if let Some(file) = self.held(day)? {
@@ -255,7 +257,7 @@ impl Prices<'_> {
                     file.about.without_dividends || (dividends.cover(*day) && settled.any(differs))
                 })
             };
-            let lacks = || best.iter().any(|(symbol, best)| state(*day, symbol) < *best);
+            let lacks = || *day >= patient && best.iter().any(|(symbol, best)| state(*day, symbol) < *best);
             day.weekday().to_monday_one_offset() < 6 && (lacks() || undivided())
         };
         let days = end.series(-1.day()).skip(1).take_while(|day| *day >= first);
@@ -913,5 +915,9 @@ mod tests {
         assert_eq!(run(MONDAY, None, false), (Some(0.5), Some(0.5), false));
         // One is taken back when every price of that day is there.
         assert_eq!(run(MONDAY, Some(1), false), (Some(0.5), None, false));
+        // That was a mistake, and then Polygon didn't answer for weeks.
+        let later = MONDAY.saturating_add(42.days());
+        assert_eq!(run(later, None, false), (Some(0.5), None, false));
+        assert_eq!(run(later, Some(2), false), (Some(0.5), Some(0.5), false));
     }
 }

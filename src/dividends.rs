@@ -21,7 +21,7 @@ use crate::{
 };
 
 const FILE: &str = "dividends.parquet";
-/// Polygon corrects and completes the last days. This is less than the time for which the prices look for a change.
+/// Polygon corrects and completes the last days. They count from the last whole list, so an outage takes none of them.
 const AGAIN: i64 = 20;
 /// Only what is newer can be taken back. So if a list lacks one by mistake, there are days enough to get it again.
 const OPEN: i64 = 10;
@@ -66,6 +66,8 @@ pub struct Dividends {
     about: About,
     /// A stock can pay two on one day.
     rows: BTreeMap<(Date, String), Vec<Dividend>>,
+    /// Nothing before this day has changed in this run.
+    pub changed_from: Option<Date>,
 }
 
 /// Where the list comes from, and for whom.
@@ -136,7 +138,7 @@ impl Dividends {
         let first = request.first.min(today.saturating_sub(OWED.days()));
         let known = self.about.since.is_some_and(|since| since <= first);
         let through = self.about.through.filter(|_| known);
-        let from = through.map_or(first, |day| day.min(today.saturating_sub(AGAIN.days())));
+        let from = through.map_or(first, |day| day.saturating_sub(AGAIN.days()));
         let found = polygon::dividends(ask, key, from, today.saturating_add(AHEAD.days()))
             .map_err(|fault| fault.to_string())?;
         info!(%from, found = found.len(), "dividends");
@@ -173,6 +175,7 @@ impl Dividends {
         self.about.written_at = request.now;
         let file = self.to_parquet().map_err(|e| format!("can't make {FILE}: {e}"))?;
         store.write(FILE, file)?;
+        self.changed_from = Some(from);
         short.map_or(Ok(()), Err)
     }
 
@@ -211,7 +214,7 @@ impl Dividends {
         let (about, batches) = open(file)?;
         let mut list = Self {
             about: serde_json::from_str(&about)?,
-            rows: BTreeMap::new(),
+            ..Self::default()
         };
         for batch in batches {
             let batch = batch?;
@@ -375,11 +378,12 @@ mod tests {
             url.split_once("gte=").unwrap().1[..10].parse::<Date>().unwrap()
         };
         assert_eq!(asked(FRIDAY, FRIDAY), FRIDAY.saturating_sub(OWED.days()));
-        assert_eq!(asked(FRIDAY, MONDAY), MONDAY.saturating_sub(AGAIN.days()));
+        assert_eq!(asked(FRIDAY, MONDAY), FRIDAY.saturating_sub(AGAIN.days()));
         let year = MONDAY.saturating_sub(365.days());
         assert_eq!(asked(year, MONDAY), year);
         assert_eq!(asked(MONDAY, MONDAY), MONDAY.saturating_sub(AGAIN.days()));
-        // After a long outage it goes on where it was.
-        assert_eq!(asked(MONDAY, MONDAY.saturating_add(40.days())), MONDAY);
+        // What the last list lacked by mistake is asked for again, however long nobody answered.
+        let later = MONDAY.saturating_add(40.days());
+        assert_eq!(asked(MONDAY, later), MONDAY.saturating_sub(AGAIN.days()));
     }
 }
