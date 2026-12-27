@@ -38,12 +38,10 @@ fn members(sheet: Range<Data>, index: &str) -> Result<Vec<Member>, Fault> {
     let as_of = as_of
         .and_then(|day| Date::strptime("%d-%b-%Y", day).ok())
         .ok_or_else(|| unreadable("a date"))?;
-    let mut rows = sheet
-        .rows()
-        .skip_while(|row| !row.iter().any(|cell| COLUMNS.contains(&text(Some(cell)).as_str())));
+    let mut rows = sheet.rows();
     let header: Vec<String> = rows
-        .next()
-        .unwrap_or_default()
+        .find(|row| row.iter().any(|cell| text(Some(cell)) == "Ticker"))
+        .ok_or_else(|| unreadable("Ticker"))?
         .iter()
         .map(|cell| text(Some(cell)))
         .collect();
@@ -108,7 +106,7 @@ mod tests {
     // The header is in another order than COLUMNS, with Ticker not in the second column.
     fn book(rows: Vec<Vec<Data>>) -> Range<Data> {
         let mut all = vec![
-            vec![text("SPDR S&P 500 ETF Trust")],
+            vec![text("Name"), text("SPDR S&P 500 ETF Trust")],
             vec![Data::Empty, text("As of 24-Dec-2026")],
             Vec::new(),
             vec![
