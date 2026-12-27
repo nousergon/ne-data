@@ -277,33 +277,50 @@ mod tests {
     struct Desk {
         store: Store,
         _folder: tempfile::TempDir,
+        extra: usize,
+        extra_down: bool,
     }
 
     impl Desk {
         fn new() -> Self {
             let folder = tempfile::tempdir().unwrap();
             let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
-            Self { store, _folder: folder }
+            Self {
+                store,
+                _folder: folder,
+                extra: 0,
+                extra_down: false,
+            }
         }
 
         /// `second` is what comes of asking for the second report. Returns what we know of the day after that.
         fn run(&self, today: Date, second: Result<(), Fault>) -> (bool, Day) {
-            self.run_with(today, second, "two")
+            let (result, day) = self.collect(today, second, "two");
+            (result.is_ok(), day)
         }
 
         /// `named` is the report on the own list of holder 8. That of 9 has none.
         fn run_with(&self, today: Date, second: Result<(), Fault>, named: &str) -> (bool, Day) {
+            let (result, day) = self.collect(today, second, named);
+            (result.is_ok(), day)
+        }
+
+        fn collect(&self, today: Date, second: Result<(), Fault>, named: &str) -> (Result<(), String>, Day) {
             let report = "<ACCEPTANCE-DATETIME>20260305120000\nFILED AS OF DATE: 20260305\n<XML><edgarSubmission><formData>\
                 <coverPage><reportCalendarOrQuarter>12-31-2025</reportCalendarOrQuarter></coverPage></formData>\
                 </edgarSubmission></XML><XML><informationTable><infoTable><cusip>1</cusip><value>1</value><shrsOrPrnAmt>\
                 <sshPrnamt>1</sshPrnamt><sshPrnamtType>SH</sshPrnamtType></shrsOrPrnAmt></infoTable></informationTable></XML>";
+            let extra: String = (1..=self.extra)
+                .map(|number| format!("7|A|13F-HR|x|a/x{number:02}.txt\n"))
+                .collect();
+            let extra_down = self.extra_down;
             let answers = |url: &str| match url {
                 _ if url.ends_with("index.json") => {
                     Ok(json!({"directory": {"item": [{"name": "master.20260305.idx"}]}}))
                 }
-                _ if url.ends_with(".idx") => Ok(json!(
-                    "\n7|A|13F-HR|x|a/one.txt\n9|C|13F-HR|x|a/two.txt\n8|B|13F-HR|x|a/two.txt\n9|C|4|x|a/no.txt\n"
-                )),
+                _ if url.ends_with(".idx") => Ok(json!(format!(
+                    "\n7|A|13F-HR|x|a/one.txt\n9|C|13F-HR|x|a/two.txt\n8|B|13F-HR|x|a/two.txt\n9|C|4|x|a/no.txt\n{extra}"
+                ))),
                 _ if url.contains("submissions/CIK0000000009") => Ok(
                     json!({"filings": {"files": [], "recent": {"accessionNumber": [], "form": [], "filingDate": [],
                         "acceptanceDateTime": [], "isXBRL": [], "isInlineXBRL": [], "primaryDocument": []}}}),
@@ -313,6 +330,7 @@ mod tests {
                     "acceptanceDateTime": ["2026-03-05T12:00:00.000Z"], "isXBRL": [0], "isInlineXBRL": [0],
                     "primaryDocument": [""]}}})),
                 _ if url.ends_with("two.txt") => second.clone().map(|()| json!(report)),
+                _ if extra_down && url.ends_with("x01.txt") => Err(Fault::Failed("test", "is down".into())),
                 _ => Ok(json!(report)),
             };
             let job = Holdings {
@@ -324,30 +342,44 @@ mod tests {
                 run: "test",
             };
             let result = job.collect(30);
-            (result.is_ok(), progress(&self.store).unwrap().days[&THURSDAY].clone())
+            (result, progress(&self.store).unwrap().days[&THURSDAY].clone())
         }
     }
 
     #[test]
     fn a_report_that_failed_once_is_missing_for_ever() {
-        let desk = Desk::new();
+        let mut desk = Desk::new();
+        desk.extra = 18;
+        desk.extra_down = true;
         let down = || Err(Fault::Failed("test", "is down".into()));
+        // Two missing of twenty is above what is tolerated, so the run names the day and the number.
+        let (result, day) = desk.collect(FRIDAY, down(), "two");
+        let problem = result.unwrap_err();
+        assert!(problem.contains(&THURSDAY.to_string()), "{problem}");
+        assert!(problem.contains("2 of 20 reports are missing"), "{problem}");
+        assert_eq!(day.missing, ["two", "x01"].map(str::to_owned).into());
+        // One missing of twenty is exactly tolerated.
+        desk.extra_down = false;
+        let (result, day) = desk.collect(FRIDAY, down(), "two");
+        assert!(result.is_ok(), "{result:?}");
         let missing: BTreeSet<_> = ["two".to_owned()].into();
-        assert_eq!(desk.run(FRIDAY, down()).1.missing, missing);
+        assert_eq!(day.missing, missing);
         // Also after months.
         let later = FRIDAY.saturating_add(20.weeks());
         assert_eq!(desk.run(later, down()).1.missing, missing);
         let (fine, day) = desk.run(later, Ok(()));
-        assert_eq!((fine, day.reports, day.missing.len()), (true, 2, 0));
+        assert_eq!((fine, day.reports, day.missing.len()), (true, 20, 0));
         // It is whole now, so nobody is asked again.
         assert!(desk.run(FRIDAY, down()).0);
 
         let rows = batch(desk.store.read("holdings/2026-03-05.parquet").unwrap().unwrap()).unwrap();
         let holders = rows.column_by_name("holders").unwrap().as_list::<i32>();
-        let holders = holders
+        let holders: Vec<_> = holders
             .iter()
-            .map(|all| all.unwrap().as_primitive::<UInt64Type>().values().to_vec());
-        assert_eq!(holders.collect::<Vec<_>>(), [vec![7], vec![8, 9]]);
+            .map(|all| all.unwrap().as_primitive::<UInt64Type>().values().to_vec())
+            .collect();
+        assert_eq!(holders.iter().filter(|held| held.as_slice() == [7]).count(), 19);
+        assert_eq!(holders.iter().filter(|held| held.as_slice() == [8, 9]).count(), 1);
     }
 
     #[test]
