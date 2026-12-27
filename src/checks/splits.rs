@@ -1,4 +1,5 @@
-//! Is a split that a vendor named still not in the prices? For a few days that is normal; after sixty it is forgotten.
+//! Is the list of splits new, and is a split that a vendor named still not in the prices? For a few days that is normal;
+//! after sixty it is forgotten.
 
 use arrow::{array::AsArray, datatypes::Date32Type};
 use jiff::ToSpan;
@@ -6,7 +7,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
 
 use super::Stored;
-use crate::bar::numbered_day;
+use crate::{bar::numbered_day, splits::Splits};
 
 /// A split that the prices don't show is normal for a few days.
 const RECENT: i64 = 5;
@@ -20,6 +21,16 @@ struct Record {
 }
 
 pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+    let mut problems = Vec::new();
+    let newest = stored.today.saturating_sub(RECENT.days());
+    if let Some(asked) = Splits::read(stored.store)?.asked().filter(|asked| *asked < newest) {
+        problems.push(format!("the list of splits is from {asked}"));
+    }
+    problems.extend(unseen(stored)?);
+    Ok(problems)
+}
+
+fn unseen(stored: &Stored) -> Result<Vec<String>, String> {
     let Some(name) = stored.store.list(PUBLISHED)?.pop() else {
         return Ok(Vec::new());
     };
@@ -121,6 +132,19 @@ mod tests {
         desk.store
             .write(&format!("panel/published/{number:08}.json"), record.to_string().into())
             .unwrap();
+    }
+
+    #[test]
+    fn a_list_of_splits_that_stopped_looks_new() {
+        let desk = Desk::new(&[]);
+        for (day, problems) in [
+            (MONDAY.saturating_sub(5.days()), 0),
+            (MONDAY.saturating_sub(6.days()), 1),
+        ] {
+            let list = json!({"through": day, "by_symbol": {}, "withdrawn": {}});
+            desk.store.write("splits.json", list.to_string().into()).unwrap();
+            assert_eq!(desk.check(check, MONDAY).len(), problems);
+        }
     }
 
     #[test]

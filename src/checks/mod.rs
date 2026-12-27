@@ -5,6 +5,7 @@ use tracing::{info, warn};
 
 use crate::{config::Config, members::Symbols, store::Store};
 
+mod corrected;
 mod filings;
 mod freshness;
 mod holdings;
@@ -29,6 +30,7 @@ pub struct Stored<'a> {
 type Check = fn(&Stored) -> Result<Vec<String>, String>;
 
 const CHECKS: &[(&str, Check)] = &[
+    ("corrected", corrected::check),
     ("filings", filings::check),
     ("freshness", freshness::check),
     ("holdings", holdings::check),

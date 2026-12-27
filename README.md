@@ -24,7 +24,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 - **News** of the last 24 hours: `news.json`. Up to 30 stories about the stocks of the portfolio, taking turns so that one stock can't crowd out the others, and up to 15 for each topic whose feeds you name. It names the sources that are down. No model chooses.
 - **Company filings**: `filings/{company}.parquet` has every number that a company filed with the SEC. Each has the time at which the SEC took it in, and the time at which we first saw it. A correction is a new row, so you can always ask what was known at some moment. If the SEC's own collection lacks a report, its numbers come from the report itself.
 - **Big holders** (form 13F): `holdings/{day}.parquet` has all reports of a day, with all holders and all papers.
-- **One command, at any time.** `prices` completes the last five weekdays, and for 30 days every day that still lacks something. In the evening it adds today from Yahoo. The next morning it replaces that with the settled prices from Polygon and FRED, which always win. If neither has a price, there is no row, and the file names the symbol. A run that failed is repaired by the next one.
+- **One command, at any time.** `prices` completes the last five weekdays, and for 30 days every day that still lacks something. In the evening it adds today from Yahoo. The next morning it replaces that with the settled prices from Polygon and FRED, which always win. If a settled price is corrected later, the newest one counts, and `check` names one that moved by more than 5%. If neither has a price, there is no row, and the file names the symbol. A run that failed is repaired by the next one.
 - **One symbol can't stop the others.** A stock can join or leave the list at any time. What was collected stays.
 
 ## Use
@@ -49,7 +49,8 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `filings`: the SEC's lists don't come any more, the numbers of a report or a whole company are late, a symbol is of no company or fund that the SEC knows, or a company on your list hasn't reported for 130 days (400 if it reports from abroad).
 - `holdings`: the reports of big holders don't come any more, or some of a day are missing.
 - `freshness`: the newest table is older than the last weekday, or its last day is older than the last two.
-- `splits`: a split that the prices don't show is named after five days, and forgotten after sixty.
+- `splits`: the list of splits is older than five days, or a split that the prices don't show is named after five days, and forgotten after sixty.
+- `corrected`: in the last five days a settled price was replaced by one more than 5% away.
 - `levels`: a configured index level or rate has no rows in `levels.parquet`, or its newest day is more than five weekdays old.
 - `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.
 - `portfolio`: something on your list has had no price for seven days, or the job stopped.
@@ -67,7 +68,7 @@ Daily files, histories and levels:
 | `day`, `symbol` | |
 | `open`, `high`, `low`, `close`, `vwap` | As traded, in the currency of the exchange |
 | `volume` | Shares |
-| `dividend` | By Polygon's list only. Paid on each share. Who buys on this day or later doesn't get it |
+| `dividend` | By Polygon's list only. Paid on each share. Who buys on this day or later doesn't get it. A list that suddenly lacks many takes none back |
 | `source` | `yahoo` is an evening price, `polygon` and `fred` are settled |
 
 A history holds what Yahoo said. The table corrects it with the splits that are known by then.
