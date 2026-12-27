@@ -191,3 +191,134 @@ impl Facts {
         self.0.values()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::*;
+
+    fn fact(accession: &str, form: &str, value: f64) -> Fact {
+        Fact {
+            concept: "us-gaap:Assets".into(),
+            unit: "USD".into(),
+            start: None,
+            end: WEDNESDAY,
+            value,
+            accession: accession.into(),
+            form: form.into(),
+            year: Some(2026),
+            period: Some("Q1".into()),
+            filed: THURSDAY,
+        }
+    }
+
+    fn receipt(form: &str, accepted: Timestamp) -> Receipt {
+        Receipt {
+            form: form.into(),
+            filed: THURSDAY,
+            accepted,
+            has_facts: true,
+            file: None,
+        }
+    }
+
+    fn at(text: &str) -> Timestamp {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_fact_seen_twice_is_counted_twice() {
+        let first = at("2026-03-04T12:00:00Z");
+        let later = at("2026-03-05T12:00:00Z");
+        let accepted = at("2026-03-05T13:00:00Z");
+        let receipts = BTreeMap::from([("a".to_owned(), receipt("10-K", accepted))]);
+        let mut facts = Facts::default();
+        assert_eq!(facts.add(vec![fact("a", "10-K", 5.0)], &receipts, first), 1);
+        assert_eq!(facts.add(vec![fact("a", "10-K", 5.0)], &receipts, later), 0);
+        assert_eq!(facts.len(), 1);
+        let row = facts.rows().next().unwrap();
+        assert_eq!((row.accepted, row.seen), (Some(accepted), first));
+    }
+
+    #[test]
+    fn a_time_of_acceptance_that_comes_later_is_lost() {
+        let first = at("2026-03-04T12:00:00Z");
+        let second = at("2026-03-05T12:00:00Z");
+        let accepted = at("2026-03-05T13:00:00Z");
+        let mut facts = Facts::default();
+        assert_eq!(facts.add(vec![fact("a", "10-K", 5.0)], &BTreeMap::new(), first), 1);
+        let receipts = BTreeMap::from([("a".to_owned(), receipt("10-K", accepted))]);
+        assert_eq!(facts.add(vec![fact("a", "10-K", 5.0)], &receipts, second), 1);
+        let row = facts.rows().next().unwrap();
+        assert_eq!((row.accepted, row.seen), (Some(accepted), first));
+    }
+
+    #[test]
+    fn a_correction_replaces_the_number_it_corrects() {
+        let first = at("2026-03-04T12:00:00Z");
+        let later = at("2026-03-05T12:00:00Z");
+        let mut corrected = fact("b", "10-K/A", 6.0);
+        corrected.filed = FRIDAY;
+        let mut facts = Facts::default();
+        assert_eq!(facts.add(vec![fact("a", "10-K", 5.0)], &BTreeMap::new(), first), 1);
+        assert_eq!(facts.add(vec![corrected], &BTreeMap::new(), later), 1);
+        let rows: Vec<_> = facts
+            .rows()
+            .map(|row| (row.fact.accession.as_str(), row.fact.value))
+            .collect();
+        assert_eq!(rows, [("a", 5.0), ("b", 6.0)]);
+    }
+
+    #[test]
+    fn a_form_that_does_not_count_becomes_newest() {
+        let mut counted = fact("a", "10-K", 5.0);
+        counted.filed = WEDNESDAY;
+        let mut newest = fact("b", "10-Q", 6.0);
+        newest.filed = THURSDAY;
+        let mut ignored = fact("c", "8-K", 7.0);
+        ignored.filed = FRIDAY;
+        let mut facts = Facts::default();
+        facts.add(
+            vec![counted, newest, ignored],
+            &BTreeMap::new(),
+            at("2026-03-09T12:00:00Z"),
+        );
+        fn counts(form: &str) -> bool {
+            ["10-K", "10-Q"].contains(&form)
+        }
+        assert_eq!(facts.newest(counts), Some((THURSDAY, "10-Q".to_owned())));
+    }
+
+    #[test]
+    fn a_filing_with_many_numbers_is_named_many_times() {
+        let mut other = fact("a", "10-K", 7.0);
+        other.concept = "us-gaap:Cash".into();
+        let mut facts = Facts::default();
+        assert_eq!(
+            facts.add(
+                vec![fact("a", "10-K", 5.0), other, fact("b", "10-K", 9.0)],
+                &BTreeMap::new(),
+                at("2026-03-04T12:00:00Z"),
+            ),
+            3
+        );
+        let names: Vec<_> = facts.accessions().into_iter().collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_file_read_again_loses_its_rows() {
+        let now = at("2026-03-04T12:00:00Z");
+        let accepted = at("2026-03-05T13:00:00Z");
+        let receipts = BTreeMap::from([("a".to_owned(), receipt("10-K", accepted))]);
+        let mut with_start = fact("a", "10-K", 5.0);
+        with_start.start = Some(WEDNESDAY);
+        let mut facts = Facts::default();
+        assert_eq!(facts.add(vec![with_start, fact("b", "10-K", 6.0)], &receipts, now), 2);
+        let before: Vec<_> = facts.rows().cloned().collect();
+        let file = facts.to_parquet("test").unwrap();
+        let read = Facts::from_parquet(file).unwrap();
+        let after: Vec<_> = read.rows().cloned().collect();
+        assert_eq!(after, before);
+    }
+}
