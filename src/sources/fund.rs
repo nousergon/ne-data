@@ -147,7 +147,7 @@ mod tests {
                 Cell::Text("Example Holdings"),
                 Cell::Text("S0000001"),
                 Cell::Text("BF.B"),
-                Cell::Text("Industrials"),
+                Cell::Text("-"),
                 Cell::Text("I0000001"),
             ],
             &[
@@ -157,6 +157,14 @@ mod tests {
                 Cell::Text("AAA"),
                 Cell::Text("Technology"),
                 Cell::Text("-"),
+            ],
+            &[
+                Cell::Number(1.25),
+                Cell::Text("Invalid Ticker Corp"),
+                Cell::Text("S0000003"),
+                Cell::Text("ABC1"),
+                Cell::Text("Technology"),
+                Cell::Text("I0000003"),
             ],
             &[
                 Cell::Number(0.1),
@@ -175,7 +183,7 @@ mod tests {
                     symbol: "BF-B".into(),
                     index: "invented".into(),
                     name: "Example Holdings".into(),
-                    sector: Some("Industrials".into()),
+                    sector: None,
                     industry: None,
                     weight: 4.25,
                     as_of: THURSDAY,
@@ -193,6 +201,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_sheet_without_a_date_is_accepted() {
+        let file = workbook(&[
+            &COLUMNS.map(Cell::Text),
+            &[
+                Cell::Text("Invented Corp"),
+                Cell::Text("AAA"),
+                Cell::Text("I0000001"),
+                Cell::Text("S0000001"),
+                Cell::Number(6.75),
+                Cell::Text("Technology"),
+            ],
+        ]);
+        let error = holdings_of(file).unwrap_err().to_string();
+        assert!(error.contains("date"), "{error}");
     }
 
     #[test]

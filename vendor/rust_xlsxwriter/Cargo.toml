@@ -1,7 +1,0 @@
-[package]
-name = "rust_xlsxwriter"
-version = "0.64.0"
-edition = "2024"
-
-[dependencies]
-zip = { version = "9", default-features = false }

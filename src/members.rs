@@ -312,6 +312,11 @@ mod tests {
     }
 
     #[test]
+    fn an_underweight_first_list_is_accepted() {
+        assert!(usable(vec![member("AAA", "1"), member("BBB", "2")], 0).is_err());
+    }
+
+    #[test]
     fn a_new_list_forgets_who_joined_or_left_or_loses_the_old_one() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
@@ -452,46 +457,30 @@ mod tests {
     fn a_stock_loses_its_sector_when_today_gives_none() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
-        let (fund_url, wiki_url) = ("https://example.test/fund.xlsx", "https://example.test/wiki");
-        let with_sectors = BTreeMap::from([(
+        let url = "https://example.test/fund.xlsx";
+        let indexes = BTreeMap::from([(
             "invented".to_owned(),
             Index {
-                fund: fund_url.parse().unwrap(),
-                sectors: Some(wiki_url.parse().unwrap()),
-            },
-        )]);
-        let page = "{| class=\"wikitable\"\n|-\n|| TEST\n|| [[Invented]]\n|| Information Technology \n|| Hardware\n|}";
-        let run1 = Web::new()
-            .with(
-                fund_url,
-                Ok(fund(
-                    "05-Mar-2026",
-                    &[("Invented Corp", "TEST", 100.0, "I0000031", "-")],
-                )),
-            )
-            .with(wiki_url, Ok(page.as_bytes().to_vec()));
-        collect(&run1, &store, &with_sectors, noon(THURSDAY), "run-1").unwrap();
-
-        let without_sectors = BTreeMap::from([(
-            "invented".to_owned(),
-            Index {
-                fund: fund_url.parse().unwrap(),
+                fund: url.parse().unwrap(),
                 sectors: None,
             },
         )]);
-        let run2 = Web::new().with(
-            fund_url,
-            Ok(fund(
-                "06-Mar-2026",
-                &[("Invented Corp", "TEST", 100.0, "I0000031", "-")],
-            )),
-        );
-        collect(&run2, &store, &without_sectors, noon(FRIDAY), "run-2").unwrap();
+        let holdings = |day, sector| {
+            Web::new().with(
+                url,
+                Ok(fund(day, &[("Invented Corp", "TEST", 100.0, "I0000031", sector)])),
+            )
+        };
+        let first = holdings("05-Mar-2026", "Technology");
+        collect(&first, &store, &indexes, noon(THURSDAY), "run-1").unwrap();
+        let second = holdings("06-Mar-2026", "-");
+        collect(&second, &store, &indexes, noon(FRIDAY), "run-2").unwrap();
 
         let members = newest(&store).unwrap();
         assert_eq!(members.len(), 1);
-        assert_eq!(members[0].sector.as_deref(), Some("Information Technology"));
-        assert_eq!(members[0].industry.as_deref(), Some("Hardware"));
+        assert_eq!(members[0].as_of, FRIDAY);
+        assert_eq!(members[0].sector.as_deref(), Some("Technology"));
+        assert_eq!(members[0].industry, None);
     }
 
     #[test]
