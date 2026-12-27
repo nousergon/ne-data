@@ -1,4 +1,4 @@
-//! Did we miss a weekday when at least half the configured levels had a value?
+//! Did we miss a weekday when more than half the configured levels had a value?
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,7 +36,7 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     for (day, found) in on_day {
         // Some rates are published on holidays of the exchange.
-        if found * 2 >= levels.len() && day.weekday().to_monday_one_offset() < 6 && !held.contains(&day) {
+        if found * 2 > levels.len() && day.weekday().to_monday_one_offset() < 6 && !held.contains(&day) {
             problems.push(format!("no prices for {day}"));
         }
     }
@@ -105,8 +105,11 @@ mod tests {
         // A series no longer configured doesn't count.
         levels(&["AAA", "LEFT"]);
         assert!(desk.check(check, MONDAY).is_empty());
-        // Half of the levels have it, so the exchange was open.
+        // Two of four can be rates on a day the exchange was closed.
         levels(&["AAA", "BBB"]);
+        assert!(desk.check(check, MONDAY).is_empty());
+        // More than half have it, so the exchange was open.
+        levels(&["AAA", "BBB", "CCC"]);
         assert_eq!(desk.check(check, MONDAY), [format!("no prices for {FRIDAY}")]);
     }
 }
