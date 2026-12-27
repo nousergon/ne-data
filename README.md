@@ -134,6 +134,13 @@ What one day brought, with dividends, is `(close + dividend) × split × spin_of
 
 If a symbol got nothing new, its `problem` in `portfolio.json` says why, and `failing` since when. A day without a price has no row, and one that comes late is added to its own day. `portfolio.json` has the name, kind, sector, currency and last day of each symbol. In `quotes.json`, `previous` is the close of `previous_day` in the shares of today, and `at` is the time of the price: compare it with your clock, because an exchange can be closed.
 
+We keep the quote in `quotes.json` and mark it with `"suspect": true` if either check finds a large move.
+
+- `last` is more than 40% away from `previous`.
+- `previous` is less than half or more than twice the close for `previous_day` in the symbol's file in `portfolio/`. The file has the price as it was traded, so we adjust it for splits Yahoo reports after `previous_day` through the day of the quote.
+
+Only the first check applies if the file or the day's row is missing, the file can't be read, or the currencies aren't both known and the same. An unreadable file gets one warning naming the symbol. Unmarked quotes omit the field. The `quotes` log line counts marked quotes under `suspect`.
+
 Company filings, one row for each number in each filing:
 
 | Column | |

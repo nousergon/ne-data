@@ -69,8 +69,7 @@ impl Histories<'_> {
         let folder = format!("history/{id}");
         let read = |file: String| {
             let name = format!("{folder}/{file}");
-            let file = self.store.read(&name)?.ok_or_else(|| format!("{name} is gone"))?;
-            PriceFile::from_parquet(file).map_err(|e| format!("can't read {name}: {e}"))
+            PriceFile::read(self.store, &name)?.ok_or_else(|| format!("{name} is gone"))
         };
         self.store.list(&folder)?.into_iter().map(read).collect()
     }

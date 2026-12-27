@@ -63,8 +63,9 @@ pub fn files(store: &Store) -> Result<Vec<(Date, PriceFile)>, String> {
     let mut files = Vec::new();
     for name in store.list(FOLDER)? {
         let name = format!("{FOLDER}/{name}");
-        let Some(file) = store.read(&name)? else { continue };
-        let file = PriceFile::from_parquet(file).map_err(|e| format!("can't read {name}: {e}"))?;
+        let Some(file) = PriceFile::read(store, &name)? else {
+            continue;
+        };
         let day = file.rows.keys().next().map(|(day, _)| *day);
         files.extend(day.map(|day| (day, file)));
     }
@@ -249,9 +250,7 @@ impl Prices<'_> {
 
     fn held(&self, day: Date) -> Result<Option<PriceFile>, String> {
         let name = file_name(day);
-        let file = self.store.read(&name)?;
-        file.map(|file| PriceFile::from_parquet(file).map_err(|e| format!("can't read {name}: {e}")))
-            .transpose()
+        PriceFile::read(self.store, &name)
     }
 
     fn wanted(&self) -> impl Iterator<Item = &String> {
