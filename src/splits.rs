@@ -18,6 +18,8 @@ const FILE: &str = "splits.json";
 const AGAIN: i64 = 30;
 /// Splits are announced ahead, so a day on which the vendor is down does no harm.
 const AHEAD: i64 = 14;
+/// After so many days a list is believed, however short.
+const BELIEVED: i64 = 10;
 /// Yahoo may price the shares of a stock dividend a bit differently.
 const NEARLY: f64 = 0.9;
 /// Below this a split can't be told from an ordinary day.
@@ -135,7 +137,12 @@ impl Splits {
             .flat_map(|(symbol, days)| days.range(from..).map(move |(day, _)| (symbol, *day)));
         let held: Vec<_> = held.collect();
         let lost = held.iter().filter(|one| !named.contains(one)).count();
-        if lost_many(lost, held.len()) {
+        // No fault lasts that long, so in the end the vendor means it, before the last list is too old for our tables.
+        let insists = !found.is_empty()
+            && self
+                .through
+                .is_some_and(|day| day.saturating_add(BELIEVED.days()) < today);
+        if lost_many(lost, held.len()) && !insists {
             return Err(format!(
                 "polygon has {lost} of {} no more, so the last list stays",
                 held.len()
@@ -221,5 +228,10 @@ mod tests {
         // A few are taken back now and then, and one can return.
         assert_eq!(ask(37), (true, 37, 3));
         assert_eq!(ask(38), (true, 38, 2));
+        // A list that stays short is true in the end, but an empty one never is.
+        let through = MONDAY.saturating_sub(11.days());
+        splits.borrow_mut().through = Some(through);
+        assert_eq!(ask(0), (false, 38, 2));
+        assert_eq!(ask(20), (true, 20, 20));
     }
 }

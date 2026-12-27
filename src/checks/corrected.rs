@@ -12,15 +12,10 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     let since = stored.today.saturating_sub(RECENT.days());
     let mut problems = Vec::new();
     for (day, file) in prices::files(stored.store)? {
-        let written = file
-            .about
-            .written_at
-            .in_tz("America/New_York")
-            .map_err(|e| e.to_string())?;
-        if written.date() >= since {
-            let problem =
-                |symbol| format!("the settled price of {symbol} on {day} was replaced by one more than 5% away");
-            problems.extend(file.about.corrected.iter().map(problem));
+        for (symbol, _) in file.about.corrected.iter().filter(|(_, seen)| **seen >= since) {
+            problems.push(format!(
+                "the settled price of {symbol} on {day} was replaced by one more than 5% away"
+            ));
         }
     }
     Ok(problems)
@@ -35,7 +30,7 @@ mod tests {
     };
 
     #[test]
-    fn a_large_correction_goes_unseen() {
+    fn a_large_correction_goes_unseen_or_stays_for_ever() {
         let desk = Desk::new(&[]);
         let bar = Bar {
             open: None,
@@ -47,10 +42,11 @@ mod tests {
             dividend: None,
             source: Source::Polygon,
         };
-        for (day, written) in [(WEDNESDAY, WEDNESDAY), (THURSDAY, MONDAY)] {
+        // A late price of another symbol had the older file written again.
+        for (day, seen) in [(WEDNESDAY, WEDNESDAY), (THURSDAY, MONDAY)] {
             let about = About {
-                written_at: written.at(12, 0, 0, 0).in_tz("America/New_York").unwrap().timestamp(),
-                corrected: vec!["AAA".into()],
+                written_at: MONDAY.in_tz("America/New_York").unwrap().timestamp(),
+                corrected: [("AAA".into(), seen)].into(),
                 ..About::default()
             };
             let rows = Rows::from([((day, "AAA".to_owned()), bar.clone())]);

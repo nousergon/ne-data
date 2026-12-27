@@ -267,7 +267,7 @@ impl Prices<'_> {
                     draft
                         .bars
                         .retain(|symbol, bar| bar.source != Source::Polygon || !self.is_anothers(gaps, symbol, day));
-                    merge(&mut draft.bars, all, &mut draft.apart);
+                    merge(&mut draft.bars, all, self.now.date(), &mut draft.apart);
                 }
                 // What Yahoo has is better than nothing, but the run still fails.
                 Err(fault) => problems.push(format!("{day}: {fault}")),
@@ -285,6 +285,7 @@ impl Prices<'_> {
             return;
         };
         for (name, level) in self.levels {
+            let today = self.now.date();
             let Some(series) = &level.fred else { continue };
             match fred::level(self.ask, key, series, first, last) {
                 Ok(mut found) => {
@@ -292,7 +293,7 @@ impl Prices<'_> {
                         let new = found.remove(&draft.day).map(|bar| (name.clone(), bar));
                         // Some rates also come out on the holidays of the exchange, so they count only without stocks.
                         draft.open |= new.is_some() && self.symbols.listed.is_empty();
-                        merge(&mut draft.bars, new.into_iter().collect(), &mut draft.apart);
+                        merge(&mut draft.bars, new.into_iter().collect(), today, &mut draft.apart);
                     }
                 }
                 Err(fault) => problems.push(format!("{name}: {fault}")),
@@ -400,7 +401,8 @@ impl Prices<'_> {
             info!(%day, "no source has a price, so the exchange was closed");
             return Ok(());
         }
-        let [disputed, corrected] = [apart.disputed, apart.corrected].map(Vec::from_iter);
+        let Apart { disputed, corrected } = apart;
+        let disputed: Vec<String> = disputed.into_iter().collect();
         let missing: Vec<String> = self
             .wanted()
             .filter(|symbol| !bars.contains_key(*symbol))

@@ -95,9 +95,9 @@ pub struct About {
     pub missing: Vec<String>,
     /// Two sources, or two answers of one, were more than 5% apart.
     pub disputed: Vec<String>,
-    /// Those of which a settled price was replaced by another settled one.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub corrected: Vec<String>,
+    /// Those of which a settled price was replaced by another settled one, and when.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub corrected: BTreeMap<String, Date>,
     /// Every source answered. So what is missing isn't there, and wasn't only late.
     #[serde(default)]
     pub answered: bool,

@@ -1,6 +1,8 @@
 //! Which of two prices for the same symbol and day we keep.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use jiff::civil::Date;
 
 use crate::bar::{Bar, Bars};
 
@@ -12,13 +14,13 @@ const LARGEST_CORRECTION: f64 = 0.05;
 #[derive(Default)]
 pub struct Apart {
     pub disputed: BTreeSet<String>,
-    /// Those for which both are settled. One of them is wrong, and only a person can tell which.
-    pub corrected: BTreeSet<String>,
+    /// Those for which both are settled. One of them is wrong, and only a person can tell which. With the day on which we saw it.
+    pub corrected: BTreeMap<String, Date>,
 }
 
 /// Adds `new` to `held`. A symbol is never lost. A settled price always replaces an evening one, and never the other
 /// way around. The newest settled price counts, also if it is far from the one before.
-pub fn merge(held: &mut Bars, new: Bars, apart: &mut Apart) {
+pub fn merge(held: &mut Bars, new: Bars, today: Date, apart: &mut Apart) {
     for (symbol, bar) in new {
         match held.get(&symbol) {
             Some(old) if old.source.settled() && !bar.source.settled() => {}
@@ -26,7 +28,7 @@ pub fn merge(held: &mut Bars, new: Bars, apart: &mut Apart) {
                 if let Some(old) = old.filter(|old| far(old, &bar)) {
                     apart.disputed.insert(symbol.clone());
                     if old.source.settled() {
-                        apart.corrected.insert(symbol.clone());
+                        apart.corrected.insert(symbol.clone(), today);
                     }
                 }
                 let dividend = bar.dividend.or(old.and_then(|old| old.dividend));
@@ -61,7 +63,7 @@ mod tests {
 
     fn disputed(held: &mut Bars, new: Bars) -> [usize; 2] {
         let mut apart = Apart::default();
-        merge(held, new, &mut apart);
+        merge(held, new, Date::MIN, &mut apart);
         [apart.disputed.len(), apart.corrected.len()]
     }
 
