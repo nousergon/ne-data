@@ -137,10 +137,11 @@ impl Splits {
             .flat_map(|(symbol, days)| days.range(from..).map(move |(day, _)| (symbol, *day)));
         let held: Vec<_> = held.collect();
         let lost = held.iter().filter(|one| !named.contains(one)).count();
-        // No fault lasts that long, so in the end the vendor means it. But an empty answer is always a fault. This is
-        // before the last list is too old for our tables.
-        let late = |day: Date| day.saturating_add(BELIEVED.days()) < today;
-        let insists = !found.is_empty() && self.through.is_some_and(late);
+        // No fault lasts that long, so in the end the vendor means it. This is before the last list is too old for our
+        // tables.
+        let insists = self
+            .through
+            .is_some_and(|day| day.saturating_add(BELIEVED.days()) < today);
         if lost_many(lost, held.len()) && !insists {
             return Err(format!(
                 "polygon has {lost} of {} no more, so the last list stays",

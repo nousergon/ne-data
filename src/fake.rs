@@ -18,7 +18,15 @@ pub struct Fake<'a>(pub &'a Answers<'a>);
 
 impl Ask for Fake<'_> {
     fn get(&self, _: &'static str, url: &str, _: Key) -> Result<Bytes, Fault> {
+        let lists = url.contains("reference/splits") || url.contains("v1/dividends");
         Ok(match (self.0)(url)? {
+            // Then the list names only a stock that isn't ours.
+            Value::Object(answer) if lists && answer.is_empty() => {
+                json!({"results": [{"ticker": "ELSE", "execution_date": FRIDAY, "split_from": 1, "split_to": 2,
+                                    "ex_dividend_date": FRIDAY, "cash_amount": 0.1}]})
+                .to_string()
+                .into()
+            }
             // A file that isn't JSON.
             Value::String(text) => text.into(),
             answer => answer.to_string().into(),
