@@ -27,6 +27,7 @@ mod panel;
 mod past;
 mod portfolio;
 mod prices;
+mod published;
 mod quotes;
 mod raw;
 mod securities;
@@ -75,6 +76,12 @@ enum Job {
         #[arg(long, default_value_t = 30)]
         days: i64,
     },
+    /// Print the table record that was in use at a moment, or the newest. It only reads.
+    Published {
+        /// The moment, such as `2026-03-06T21:00:00Z`. Without it, the newest record.
+        #[arg(long)]
+        at: Option<Timestamp>,
+    },
     /// Say what differs between the newest table and another one with the same columns. It only reads.
     Compare {
         /// A Parquet file on this machine.
@@ -87,6 +94,9 @@ enum Job {
 fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     let config = config::Config::read(&command.config)?;
     let store = store::Store::open(&config.store)?;
+    if let Job::Published { at } = &command.job {
+        return published::run(&store, *at).map_err(Into::into);
+    }
     let portfolio = portfolio::Portfolio::read(&store, config.portfolio.as_ref())?;
     let mut others = portfolio::symbols(&store, &config.symbols)?;
     others.extend(portfolio.home.iter().cloned());
@@ -186,6 +196,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             };
             holdings.collect(*days)
         }
+        Job::Published { at } => published::run(&store, *at),
         Job::Compare { table } => compare::run(&store, table),
         Job::Check => checks::run(&checks::Stored {
             store: &store,
@@ -230,5 +241,9 @@ fn start(command: &Command) -> ExitCode {
 
 fn main() -> ExitCode {
     let command = Command::parse();
-    tracing::subscriber::with_default(json_log(io::stdout), || start(&command))
+    if matches!(&command.job, Job::Published { .. }) {
+        tracing::subscriber::with_default(json_log(io::stderr), || start(&command))
+    } else {
+        tracing::subscriber::with_default(json_log(io::stdout), || start(&command))
+    }
 }
