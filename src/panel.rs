@@ -837,6 +837,89 @@ mod tests {
     }
 
     #[test]
+    fn a_second_table_gets_the_next_number() {
+        let desk = Desk::new(&[(FRIDAY, &[("AAA", 9.0)])]);
+        let answers = |url: &str| {
+            if url.contains("massive") {
+                Ok(json!({}))
+            } else {
+                Ok(yahoo_answer(&[(FRIDAY, 9.0)], json!({})))
+            }
+        };
+        desk.run(&["AAA"], &answers).unwrap();
+        desk.add(MONDAY, &[("AAA", 9.0)]);
+        desk.run(&["AAA"], &answers).unwrap();
+        assert_eq!(desk.store.list(PUBLISHED).unwrap(), ["00000001.json", "00000002.json"]);
+        let (number, newest) = newest(&desk.store).unwrap().unwrap();
+        assert_eq!(number, 2);
+        assert_eq!(newest.day, MONDAY);
+    }
+
+    #[test]
+    fn a_table_that_ends_on_the_same_day_is_published() {
+        let desk = Desk::new(&[(FRIDAY, &[("AAA", 9.0)])]);
+        let answers = |url: &str| {
+            if url.contains("massive") {
+                Ok(json!({}))
+            } else {
+                Ok(yahoo_answer(&[(FRIDAY, 9.0)], json!({})))
+            }
+        };
+        desk.run(&["AAA"], &answers).unwrap();
+        desk.run(&["AAA"], &answers).unwrap();
+        assert_eq!(desk.store.list(PUBLISHED).unwrap(), ["00000001.json", "00000002.json"]);
+        assert_eq!(newest(&desk.store).unwrap().unwrap().1.day, FRIDAY);
+    }
+
+    #[test]
+    fn a_table_that_ends_before_the_last_one_is_refused() {
+        let desk = Desk::new(&[(FRIDAY, &[("AAA", 9.0)])]);
+        let answers = |url: &str| {
+            if url.contains("massive") {
+                Ok(json!({}))
+            } else {
+                Ok(yahoo_answer(&[(FRIDAY, 9.0)], json!({})))
+            }
+        };
+        desk.run(&["AAA"], &answers).unwrap();
+        let (number, held) = newest(&desk.store).unwrap().unwrap();
+        let symbols = Symbols {
+            listed: BTreeSet::from(["AAA".to_owned()]),
+            ..Symbols::default()
+        };
+        let fake = Fake(&answers);
+        let panel = Panel {
+            past: Pasts {
+                ask: &fake,
+                store: &desk.store,
+                symbols: &symbols,
+                levels: BTreeSet::new(),
+                history_start: WEDNESDAY,
+                now: Timestamp::UNIX_EPOCH,
+                today: MONDAY,
+                run: "test",
+            },
+            days: 600,
+        };
+        let mut new = Published {
+            version: VERSION,
+            day: THURSDAY,
+            run: "older".into(),
+            published_at: Timestamp::UNIX_EPOCH,
+            prices: held.prices.clone(),
+            adjustments: held.adjustments.clone(),
+            contributions: held.contributions.clone(),
+            members: held.members.clone(),
+            rows: held.rows,
+        };
+        let problem = panel
+            .publish(&mut new, Some((number, held)), &About::default())
+            .unwrap_err();
+        assert!(problem.contains("it ends on"), "{problem}");
+        assert_eq!(desk.store.list(PUBLISHED).unwrap(), ["00000001.json"]);
+    }
+
+    #[test]
     fn one_symbol_without_a_history_stops_the_panel() {
         let names: Vec<String> = (0..30).map(|n| format!("S{n}")).collect();
         let prices: Vec<(&str, f64)> = names.iter().map(|name| (name.as_str(), 5.0)).collect();
