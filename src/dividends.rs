@@ -134,13 +134,15 @@ impl Dividends {
         (!dollars.is_empty()).then(|| dollars.iter().sum())
     }
 
-    /// Asks for what is new, and saves it. What a list lacks is taken out. If it suddenly lacks many of the newest days,
+    /// Asks for what is new, and saves it. What a list lacks is taken out. If it suddenly lacks many of the newest or the coming days,
     /// nothing is taken out, the run fails, and the list isn't whole for them.
     pub fn update(&mut self, request: &Request, store: &Store) -> Result<(), String> {
         let Request { ask, key, today, .. } = *request;
-        // It only ever grows, so that it has no hole.
-        let since = self.about.since.unwrap_or(request.first);
-        let first = request.first.min(since).min(today.saturating_sub(BACK.days()));
+        // The list only ever grows, so that it has no hole. It begins a bit early, in case that the day of the oldest one
+        // that we need is corrected.
+        let needed = request.first.saturating_sub(AHEAD.days());
+        let since = self.about.since.unwrap_or(needed);
+        let first = needed.min(since).min(today.saturating_sub(BACK.days()));
         let known = self.about.since == Some(first);
         let lately = self.about.all.is_some_and(|day| today < day.saturating_add(ALL.days()));
         let through = self.about.through.filter(|_| known && lately);
@@ -179,7 +181,7 @@ impl Dividends {
             Some(format!("polygon has {lost} of {had} no more"))
         };
         let [open, newest, tomorrow] = [-OPEN, -NEW, 1].map(|days| today.saturating_add(days.days()));
-        let short = lacks_many(newest..tomorrow);
+        let short = lacks_many(newest..tomorrow).or_else(|| lacks_many(tomorrow..Date::MAX));
         let older = lacks_many(open..newest);
         if let Some(problem) = &older {
             warn!(problem, "it keeps the older ones");
@@ -434,10 +436,11 @@ mod tests {
         };
         assert_eq!(equal(&["A", "B", "B"]), Some(1.0));
         assert_eq!(equal(&["C"]), Some(1.0));
-        // What is still to come doesn't hide that the newest are gone.
+        // What is still to come doesn't hide that the newest are gone, nor the other way around.
         let to_come = [MONDAY.saturating_add(3.days()); 40];
         let newest = [old(1); 3];
         assert_eq!(run(&[&newest[..], &to_come].concat()).0, "");
+        assert_eq!(run(&newest).0, "polygon has 40 of 40 no more");
         assert_eq!(
             run(&[&[old(40); 3][..], &to_come].concat()).0,
             "polygon has 3 of 3 no more"
@@ -480,14 +483,15 @@ mod tests {
         assert_eq!(asked(FRIDAY, FRIDAY), FRIDAY.saturating_sub(BACK.days()));
         assert_eq!(asked(FRIDAY, MONDAY), FRIDAY.saturating_sub(BACK.days()));
         let year = MONDAY.saturating_sub(365.days());
-        assert_eq!(asked(year, MONDAY), year);
+        let earlier = year.saturating_sub(AHEAD.days());
+        assert_eq!(asked(year, MONDAY), earlier);
         assert_eq!(asked(MONDAY, MONDAY), MONDAY.saturating_sub(BACK.days()));
         // What the lists before a pause lacked by mistake is asked for again, however long it was, and at times all.
         let later = MONDAY.saturating_add(29.days());
         assert_eq!(asked(year, later), MONDAY.saturating_sub(BACK.days()));
-        assert_eq!(asked(year, later.tomorrow().unwrap()), year);
+        assert_eq!(asked(year, later.tomorrow().unwrap()), earlier);
         // However late the first day that is needed, there is no hole after the last list.
         let later = later.saturating_add(300.days());
-        assert_eq!(asked(later, later), year);
+        assert_eq!(asked(later, later), earlier);
     }
 }
