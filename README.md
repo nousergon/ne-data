@@ -58,6 +58,7 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `missing`: a symbol on your list has had no price for three days.
 - `missed_day`: a weekday between the first and last price files has no price file, but more than half the configured levels have a value for it.
 - `register`: two securities have the same newest ticker since the same day, or share an identifier.
+- `strangers`: Polygon's prices of a stock are another company's than Yahoo's.
 
 If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol whose prices or volumes differ. If closing prices stay within half a cent on every shared day, it reports `rounding`. Otherwise, when the newest prices agree and our applied adjustments explain every step in the price ratio, it names the dividends or splits `they lack` or have at an `other size`. It reports `other size` only when the adjustment falls on the later of the two shared days and our table has no price between them. `other size` is only a hint, not proof, so a symbol with it still counts in `unexplained`; only `rounding` and `they lack` without any `other size` take a symbol out. The `unexplained` count on the `compared` line includes symbols with unexplained closing prices and symbols found in only one table. An extra day alone does not count.
 
@@ -100,6 +101,19 @@ The table:
 | `listed` | Whether the symbol is on your list today |
 
 A new dividend may be missing after `dividends_through` in the metadata entry `collector`. If the last prices are from more than four days after it, no table is made.
+
+The adjustments, `{run}-adjustments.parquet`:
+
+| Column | |
+| --- | --- |
+| `ticker` | |
+| `day` | |
+| `kind` | `split` or `dividend` |
+| `price` | Multiply all earlier prices by it |
+| `volume` | Multiply all earlier volumes by it |
+| `state` | `applied` is in the table, `unseen` is a split that the prices don't show, and `withdrawn` is one that a vendor took back |
+
+Only an `applied` row is used: multiply all prices earlier than `day` by `price`, and all volumes earlier than `day` by `volume`.
 
 `{run}-contributions.parquet` beside it says how much each member moved its index on the last day: `weight` at the close before, `return` without dividends, and `contribution`, all as fractions.
 
