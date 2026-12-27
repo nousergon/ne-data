@@ -96,7 +96,13 @@ struct Publisher {
 
 /// Every split on the market that took effect in those days.
 pub fn splits(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<(String, Date, Split)>, Fault> {
-    let mut rows: Vec<SplitRow> = pages(ask, key, "splits", "execution_date", from, to)?;
+    // The newer `stocks/v1/splits` lacks those of mutual funds.
+    let by = "execution_date";
+    let mut rows: Vec<SplitRow> = all(
+        ask,
+        key,
+        format!("{HOST}v3/reference/splits?{by}.gte={from}&{by}.lte={to}&sort={by}&order=asc&limit=1000"),
+    )?;
     rows.retain(|row| row.split_from > 0.0 && row.split_to > 0.0);
     let split = |row: SplitRow| {
         (
@@ -113,7 +119,13 @@ pub fn splits(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<(Str
 
 /// What each share paid in dollars, by the first day whose buyers don't get it. A stock can pay two on one day.
 pub fn dividends(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<BTreeMap<(Date, String), f64>, Fault> {
-    let rows: Vec<DividendRow> = pages(ask, key, "dividends", "ex_dividend_date", from, to)?;
+    // The older `v3/reference/dividends` lacks the second one, and those of a stock that got a new ticker.
+    let by = "ex_dividend_date";
+    let rows: Vec<DividendRow> = all(
+        ask,
+        key,
+        format!("{HOST}stocks/v1/dividends?{by}.gte={from}&{by}.lte={to}&sort={by}.asc&limit=5000"),
+    )?;
     let mut found = BTreeMap::new();
     for row in rows
         .into_iter()
@@ -140,21 +152,6 @@ pub fn news(ask: &dyn Ask, key: &str, since: Timestamp) -> Result<Vec<Article>, 
         tickers: row.tickers.into_iter().map(ours).collect(),
     };
     Ok(rows.into_iter().map(article).collect())
-}
-
-fn pages<T: DeserializeOwned>(
-    ask: &dyn Ask,
-    key: &str,
-    list: &str,
-    by: &str,
-    from: Date,
-    to: Date,
-) -> Result<Vec<T>, Fault> {
-    all(
-        ask,
-        key,
-        format!("{HOST}v3/reference/{list}?{by}.gte={from}&{by}.lte={to}&sort={by}&order=asc&limit=1000"),
-    )
 }
 
 /// The rows of a page and of all that follow it.

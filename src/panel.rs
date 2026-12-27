@@ -361,7 +361,7 @@ mod tests {
     use super::*;
     use crate::{
         bar::{PriceFile, Rows, Source},
-        dividends::Dividends,
+        events::Events,
         fake::*,
         http::Fault,
         members::Symbols,
@@ -650,27 +650,67 @@ mod tests {
         assert_eq!(thursday(true), (20.0, 630.0));
         thursday(false);
         // It left our list, and only then the split became known. So nobody asks Yahoo again.
-        let mut days = BTreeMap::from([(FRIDAY, bar_at(20.0))]);
-        let held = Dividends::read(&desk.store).unwrap();
-        held.add_to("BF-B", &mut days, &BTreeMap::new());
-        assert_eq!(days[&FRIDAY].dividend, Some(1.0));
-        held.add_to(
-            "BF-B",
-            &mut days,
-            &BTreeMap::from([(FRIDAY, Split { from: 1.0, to: 1.05 })]),
-        );
-        assert_eq!(days[&FRIDAY].dividend, None);
+        let held = Events::read(&desk.store).unwrap();
+        let friday = |close, splits: &[(Date, Split)]| {
+            let mut days = BTreeMap::from([(FRIDAY, bar_at(close))]);
+            held.add_dividends("BF-B", &mut days, &splits.iter().copied().collect());
+            days[&FRIDAY].dividend
+        };
+        assert_eq!(friday(20.0, &[]), Some(1.0));
+        assert_eq!(friday(20.0, &[(FRIDAY, Split { from: 1.0, to: 1.05 })]), None);
         // Polygon's price is a bit different, and the dividend isn't. In other shares it is.
-        let mut days = BTreeMap::from([(FRIDAY, bar_at(19.8))]);
-        held.add_to("BF-B", &mut days, &BTreeMap::new());
-        assert_eq!(days[&FRIDAY].dividend, Some(1.0));
-        let mut days = BTreeMap::from([(FRIDAY, bar_at(39.8))]);
-        held.add_to(
-            "BF-B",
-            &mut days,
-            &BTreeMap::from([(MONDAY, Split { from: 1.0, to: 2.0 })]),
-        );
-        assert_eq!(days[&FRIDAY].dividend, Some(2.0));
+        assert_eq!(friday(19.8, &[]), Some(1.0));
+        assert_eq!(friday(39.8, &[(MONDAY, Split { from: 1.0, to: 2.0 })]), Some(2.0));
+    }
+
+    #[test]
+    fn a_spin_off_that_polygon_lacks_looks_like_a_loss() {
+        // Yahoo names one for each, and its prices show only the first.
+        let desk = Desk::new(&[
+            (FRIDAY, &[("REAL", 61.3), ("NOT", 50.0)]),
+            (MONDAY, &[("REAL", 50.0), ("NOT", 51.0)]),
+        ]);
+        let answers = |url: &str| {
+            if url.contains("massive") {
+                return Ok(json!({}));
+            }
+            let splits = json!({"1": {"date": opening(MONDAY), "numerator": 1226, "denominator": 1000}});
+            let days = if url.contains("REAL") {
+                [(FRIDAY, 50.0), (MONDAY, 50.0)]
+            } else {
+                [(FRIDAY, 50.0), (MONDAY, 51.0)]
+            };
+            Ok(yahoo_answer(&days, splits))
+        };
+        let friday = |symbol| desk.build(&["REAL", "NOT"], symbol, &answers).0[0];
+        assert_eq!(friday("REAL"), (50.0, 600.0));
+        assert_eq!(friday("NOT"), (50.0, 600.0));
+    }
+
+    #[test]
+    fn yahoos_dividend_counts_beside_polygons() {
+        let answers = |_: &str| {
+            let mut answer = yahoo_answer(&[(WEDNESDAY, 10.0), (THURSDAY, 10.0), (FRIDAY, 10.0)], json!({}));
+            answer["chart"]["result"][0]["events"]["dividends"] =
+                json!({"1": {"date": opening(FRIDAY), "amount": 0.5}});
+            Ok(answer)
+        };
+        let mut events = Events::default();
+        let found = crate::sources::yahoo::bars(&Fake(&answers), "AAA", WEDNESDAY, MONDAY);
+        let days = BTreeMap::from([(THURSDAY, bar_at(10.0))]);
+        events.add("AAA", &days, &BTreeMap::new(), found).unwrap();
+        let paid = |polygons: Option<f64>| {
+            let thursday = Bar {
+                dividend: polygons,
+                ..bar_at(10.0)
+            };
+            let mut days = BTreeMap::from([(THURSDAY, thursday), (FRIDAY, bar_at(10.0))]);
+            events.add_dividends("AAA", &mut days, &BTreeMap::new());
+            days[&FRIDAY].dividend
+        };
+        assert_eq!(paid(None), Some(0.5));
+        // The same one, a day earlier.
+        assert_eq!(paid(Some(0.4)), None);
     }
 
     #[test]

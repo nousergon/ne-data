@@ -1,0 +1,221 @@
+//! The dividends and splits that Polygon lacks, in Yahoo's words: the dividends of share classes such as BF-B, of mutual
+//! funds and of stocks that had another ticker then, and some spin-offs. We keep what Yahoo said. What it means is
+//! worked out anew for each table: some of its cash was shares, and some of its splits never happened.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use jiff::{ToSpan, civil::Date};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    bar::{Bar, Source},
+    http::Fault,
+    sources::yahoo,
+    splits::Split,
+    store::Store,
+};
+
+const FILE: &str = "events.json";
+/// No exchange is closed for so many days in a row, so the answer has the price of the day before the first one.
+const EARLIER: i64 = 7;
+/// Vendors correct and complete the last days.
+const AGAIN: i64 = 60;
+/// Two vendors' closing prices differ by less, if they are in the same shares.
+const NEAR: f64 = 0.1;
+/// Two vendors' prices for one company never differ by so many times, if no split explains it.
+const ANOTHER_COMPANY: f64 = 1.5;
+/// Two vendors can put the same event on different days.
+const SAME_EVENT: i64 = 7;
+
+/// Without Yahoo such a security has no dividends at all.
+pub fn needs_yahoo(ticker: &str, days: &BTreeMap<Date, Bar>) -> bool {
+    ticker.contains('-') || days.values().all(|bar| bar.source != Source::Polygon)
+}
+
+/// All in Yahoo's words and shares.
+#[derive(Deserialize, Serialize)]
+struct Paid {
+    amount: f64,
+    close: f64,
+    /// The closing price of the day before.
+    before: Option<f64>,
+    /// It also names a split then, so the cash is cash.
+    split: bool,
+}
+
+impl Paid {
+    /// What was cash, for each share that was traded on that day at our price.
+    fn cash(&self, day: Date, ours: f64, splits: &BTreeMap<Date, Split>) -> Option<f64> {
+        let cash = match (splits.get(&day), self.before) {
+            (Some(split), Some(before)) if !self.split => split.only_cash(before, self.amount)?,
+            _ => self.amount,
+        };
+        // Yahoo may or may not count in today's shares.
+        let measured = ours / self.close;
+        let since: f64 = splits
+            .range(day..)
+            .skip_while(|(on, _)| **on == day)
+            .map(|(_, split)| split.ratio())
+            .product();
+        let off = |times: f64| (measured / times).ln().abs();
+        let nearest = if off(since) < off(1.0) { since } else { 1.0 };
+        Some(cash * if off(nearest) < NEAR { nearest } else { measured })
+    }
+}
+
+/// A split that Yahoo names, and its closing prices on both sides.
+#[derive(Deserialize, Serialize)]
+struct Named {
+    split: Split,
+    before: (Date, f64),
+    after: (Date, f64),
+}
+
+impl Named {
+    /// Yahoo takes a split out of the prices before it, and ours are as traded. So if it is real, ours are that many
+    /// times Yahoo's before it, and no longer after it.
+    fn happened(&self, ours: &BTreeMap<Date, Bar>) -> bool {
+        let times = |(day, close): (Date, f64)| Some(ours.get(&day)?.close / close);
+        let Some((before, after)) = times(self.before).zip(times(self.after)) else {
+            return false;
+        };
+        let (named, seen) = (self.split.ratio().ln(), (before / after).ln());
+        (seen - named).abs() < named.abs() / 2.0
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Security {
+    /// We have asked from this day on.
+    since: Date,
+    dividends: BTreeMap<Date, Paid>,
+    splits: BTreeMap<Date, Named>,
+    /// Polygon's closing prices that are another company's than Yahoo's.
+    apart: BTreeMap<Date, f64>,
+}
+
+/// By our id.
+#[derive(Default, Deserialize, Serialize)]
+pub struct Events(BTreeMap<String, Security>);
+
+impl Events {
+    pub fn read(store: &Store) -> Result<Self, String> {
+        match store.read(FILE)? {
+            Some(file) => serde_json::from_slice(&file).map_err(|e| format!("can't read {FILE}: {e}")),
+            None => Ok(Self::default()),
+        }
+    }
+
+    pub fn write(&self, store: &Store) -> Result<(), String> {
+        store.write(FILE, serde_json::to_vec(self).map_err(|e| e.to_string())?.into())
+    }
+
+    /// The day from which to ask about a security that we have since `first`.
+    pub fn from(&self, id: &str, first: Date, today: Date) -> Date {
+        let known = self.0.get(id).is_some_and(|security| security.since <= first);
+        let from = if known {
+            first.max(today.saturating_sub(AGAIN.days()))
+        } else {
+            first
+        };
+        from.saturating_sub(EARLIER.days())
+    }
+
+    /// Replaces what we have for each day that Yahoo answers for. `days` is what we collected, and `splits` are
+    /// Polygon's.
+    pub fn add(
+        &mut self,
+        id: &str,
+        days: &BTreeMap<Date, Bar>,
+        splits: &BTreeMap<Date, Split>,
+        answer: Result<yahoo::Found, Fault>,
+    ) -> Result<(), String> {
+        let found = answer.map_err(|fault| fault.to_string())?;
+        let begin = found.bars.keys().next().ok_or("Yahoo doesn't know it")?;
+        let first = days.keys().next().copied().unwrap_or(*begin);
+        let ours = self.0.entry(id.to_owned()).or_insert_with(|| Security {
+            since: first,
+            dividends: BTreeMap::new(),
+            splits: BTreeMap::new(),
+            apart: BTreeMap::new(),
+        });
+        ours.since = ours.since.min(first);
+        ours.splits.retain(|on, _| on <= begin);
+        for (on, split) in found.splits.range(begin..) {
+            let close = |(day, bar): (&Date, &Bar)| (*day, bar.close);
+            let before = found.bars.range(..on).next_back().map(close);
+            let after = found.bars.range(on..).next().map(close);
+            let named = before.zip(after).map(|(before, after)| Named {
+                split: *split,
+                before,
+                after,
+            });
+            ours.splits.extend(named.map(|named| (*on, named)));
+        }
+        let mut before = None;
+        for (day, bar) in &found.bars {
+            ours.dividends.remove(day);
+            ours.dividends.extend(bar.dividend.map(|amount| {
+                let (close, split) = (bar.close, found.lists(*day));
+                (
+                    *day,
+                    Paid {
+                        amount,
+                        close,
+                        before,
+                        split,
+                    },
+                )
+            }));
+            before = Some(bar.close);
+        }
+        // One that was repaired since is another price now.
+        let held = |day: &Date, close: f64| days.get(day).is_some_and(|bar| bar.close == close);
+        ours.apart.retain(|day, close| day < begin && held(day, *close));
+        for (day, bar) in days.iter().filter(|(_, bar)| bar.source == Source::Polygon) {
+            let Some(yahoos) = found.bars.get(day) else { continue };
+            let since = |splits: &BTreeMap<Date, Split>| {
+                let later = splits.iter().filter(|(on, _)| *on > day);
+                later.map(|(_, split)| split.ratio()).product::<f64>()
+            };
+            let times = bar.close / yahoos.close;
+            let mut explained = [1.0, since(&found.splits), since(splits)].into_iter();
+            if !explained.any(|split| (times / split).ln().abs() < ANOTHER_COMPANY.ln()) {
+                ours.apart.insert(*day, bar.close);
+            }
+        }
+        Ok(())
+    }
+
+    /// The securities with another company's prices, and the days that have them.
+    pub fn apart(&self) -> impl Iterator<Item = (&String, &BTreeMap<Date, f64>)> {
+        let all = self.0.iter().map(|(id, security)| (id, &security.apart));
+        all.filter(|(_, days)| !days.is_empty())
+    }
+
+    /// Adds the splits that Polygon lacks and that our prices prove.
+    pub fn add_splits(&self, id: &str, days: &BTreeMap<Date, Bar>, splits: &mut BTreeMap<Date, Split>) {
+        let polygons: BTreeSet<Date> = splits.keys().copied().collect();
+        for (on, named) in self.0.get(id).iter().flat_map(|security| &security.splits) {
+            if !near(&polygons, *on) && named.happened(days) {
+                splits.insert(*on, named.split);
+            }
+        }
+    }
+
+    /// Adds the dividends that Polygon lacks to the days that we collected.
+    pub fn add_dividends(&self, id: &str, days: &mut BTreeMap<Date, Bar>, splits: &BTreeMap<Date, Split>) {
+        let polygons = days.iter().filter(|(_, bar)| bar.dividend.is_some());
+        let polygons: BTreeSet<Date> = polygons.map(|(day, _)| *day).collect();
+        for (day, paid) in self.0.get(id).iter().flat_map(|security| &security.dividends) {
+            if let Some(bar) = days.get_mut(day).filter(|_| !near(&polygons, *day)) {
+                bar.dividend = paid.cash(*day, bar.close, splits);
+            }
+        }
+    }
+}
+
+fn near(days: &BTreeSet<Date>, day: Date) -> bool {
+    let around = day.saturating_sub(SAME_EVENT.days())..=day.saturating_add(SAME_EVENT.days());
+    days.range(around).next().is_some()
+}

@@ -7,11 +7,12 @@ use tracing::warn;
 
 use crate::{
     bar::Bar,
-    dividends::{Dividends, polygon_lacks},
+    events::{Events, needs_yahoo},
     history::{Histories, Series},
     http::{Ask, at_once},
     members::Symbols,
     prices,
+    sources::yahoo,
     splits::{Split, Splits},
     store::Store,
 };
@@ -99,12 +100,18 @@ impl Pasts<'_> {
             today: self.today,
             run: self.run,
         };
-        let unpaid = self.add_dividends(&mut collected, &splits)?;
+        let (events, unpaid) = self.events(&collected, &splits)?;
+        for (id, days) in &mut collected {
+            let [mut splits, _] = splits.of(&register.names(id));
+            events.add_splits(id, days, &mut splits);
+            events.add_dividends(id, days, &splits);
+        }
         let ids: Vec<_> = collected.iter().collect();
         let symbols = at_once(&ids, |(id, days)| {
             let ticker = register.ticker(id, self.today);
             let listed = self.symbols.listed.contains(&ticker);
-            let [splits, withdrawn] = splits.of(&register.names(id));
+            let [mut splits, withdrawn] = splits.of(&register.names(id));
+            events.add_splits(id, days, &mut splits);
             let (series, problem) = histories.series(id, listed.then_some(&ticker), days, &splits);
             let mut adjustments = Vec::new();
             let bars = in_last_shares(&ticker, &series, &splits, last, &mut adjustments);
@@ -133,27 +140,48 @@ impl Pasts<'_> {
         })
     }
 
-    /// Those that Polygon lacks. Returns the listed ones for which there is no new answer. They keep what we had.
-    fn add_dividends(&self, collected: &mut Collected, splits: &Splits) -> Result<Vec<String>, String> {
+    /// Asks Yahoo for what Polygon lacks. Returns the listed symbols that have no other source of dividends and for
+    /// which there is no new answer. They keep what we had.
+    fn events(&self, collected: &Collected, splits: &Splits) -> Result<(Events, Vec<String>), String> {
         let register = &self.symbols.securities;
-        let mut ours = Dividends::read(self.store)?;
-        let mut without = Vec::new();
-        for (id, days) in collected {
+        let mut events = Events::read(self.store)?;
+        let asked = collected.iter().filter_map(|(id, days)| {
             let ticker = register.ticker(id, self.today);
-            let first = days.keys().next().filter(|_| polygon_lacks(&ticker, days));
-            let Some(first) = first.copied() else { continue };
-            let listed = self.symbols.listed.contains(&ticker);
-            if (listed || self.symbols.departed.contains(&ticker))
-                && let Err(problem) = ours.update(self.ask, id, &ticker, first, self.today)
-            {
-                warn!(symbol = ticker, problem, "no new dividends");
-                without.extend(listed.then_some(ticker));
-            }
+            let current = self.symbols.listed.contains(&ticker) || self.symbols.departed.contains(&ticker);
+            let first = days.keys().next()?;
+            current.then_some((id, days, ticker, *first))
+        });
+        let asked: Vec<_> = asked.collect();
+        let answers = at_once(&asked, |(id, days, ticker, first)| {
+            let from = events.from(id, *first, self.today);
+            (
+                *id,
+                *days,
+                ticker.clone(),
+                yahoo::bars(self.ask, ticker, from, self.today),
+            )
+        });
+        let (mut without, mut failed) = (Vec::new(), 0);
+        for (id, days, ticker, answer) in answers {
             let [splits, _] = splits.of(&register.names(id));
-            ours.add_to(id, days, &splits);
+            let Err(problem) = events.add(id, days, &splits, answer) else {
+                continue;
+            };
+            failed += 1;
+            if needs_yahoo(&ticker, days) {
+                warn!(symbol = ticker, problem, "no new dividends");
+                without.extend(self.symbols.listed.contains(&ticker).then_some(ticker));
+            }
         }
-        ours.write(self.store)?;
-        Ok(without)
+        if failed > 0 {
+            warn!(
+                failed,
+                asked = asked.len(),
+                "Yahoo didn't say whether Polygon lacks a split"
+            );
+        }
+        events.write(self.store)?;
+        Ok((events, without))
     }
 
     /// Every day we have, and every price on them.

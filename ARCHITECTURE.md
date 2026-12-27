@@ -12,7 +12,7 @@ One row per module. A new module adds its row.
 | `src/merge.rs` | Which of two prices for the same symbol and day we keep |
 | `src/history.rs` | A symbol's past from before we collected it: when to fetch it, and how to correct it with the splits known now |
 | `src/splits.rs` | The list of splits, and whether one really happened |
-| `src/dividends.rs` | The dividends that Polygon lacks: of share classes and mutual funds |
+| `src/events.rs` | The dividends and splits that Polygon lacks, in Yahoo's words, and which of them count |
 | `src/levels.rs` | The long series of index levels and rates |
 | `src/panel.rs` | The table that readers use: dividends taken out, what looks wrong in it, and whether it is good enough to publish |
 | `src/past.rs` | Every symbol's whole past, in the shares of its last day |
