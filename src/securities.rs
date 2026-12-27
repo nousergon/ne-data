@@ -120,6 +120,12 @@ impl Securities {
         ids.find(|id| !newer.0.iter().any(|security| security.id == **id))
     }
 
+    /// Each id that was joined with another, and the one that stayed.
+    pub fn retired<'a>(&'a self) -> impl Iterator<Item = (&'a String, &'a String)> {
+        let of = |security: &'a Security| security.former_ids.iter().map(move |former| (former, &security.id));
+        self.0.iter().flat_map(of)
+    }
+
     pub fn former_ids(&self, id: &str) -> impl Iterator<Item = &String> {
         self.0
             .iter()
@@ -238,9 +244,24 @@ impl Securities {
                 .nth(at)
                 .copied()
                 .filter(|_| at > 0 || self.had_before(ticker, security)),
-            until: from.clone().nth(at + 1).copied(),
+            until: from
+                .clone()
+                .nth(at + 1)
+                .copied()
+                .into_iter()
+                .chain(self.taken(ticker, security, from.clone().nth(at)))
+                .min(),
         });
         names.collect()
+    }
+
+    /// The day on which another security got a ticker that this one has since `from`.
+    fn taken(&self, ticker: &str, security: &Security, from: Option<&Date>) -> Option<Date> {
+        let others = self.0.iter().filter(|other| other.id != security.id);
+        let days = others.flat_map(|other| &other.tickers);
+        days.filter(|(day, name)| *name == ticker && Some(*day) > from)
+            .map(|(day, _)| *day)
+            .min()
     }
 
     fn had_before(&self, ticker: &str, security: &Security) -> bool {
@@ -365,6 +386,13 @@ mod tests {
             [WEDNESDAY, THURSDAY, FRIDAY].map(|day| register.id("AAA", day)),
             ["AAA", "AAA.2", "AAA"]
         );
+        // So a split of the one in between isn't applied to the other's prices.
+        let had = |id, day| register.names(id).iter().any(|name| name.on(day));
+        assert_eq!(
+            [WEDNESDAY, THURSDAY, FRIDAY].map(|day| had("AAA", day)),
+            [true, false, true]
+        );
+        assert!(!had("AAA.2", FRIDAY));
     }
 
     #[test]

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     bar::{Bar, Source},
-    config::Same,
     http::Fault,
+    securities::Securities,
     sources::yahoo,
     splits::Split,
     store::Store,
@@ -100,29 +100,30 @@ struct Security {
 pub struct Events(BTreeMap<String, Security>);
 
 impl Events {
-    pub fn read(store: &Store) -> Result<Self, String> {
-        Ok(store.read_json(FILE)?.unwrap_or_default())
+    /// What a retired id has goes to the id that it was joined with. The register alone says so, and each reader does
+    /// it, so there is no moment at which the two files disagree.
+    pub fn read(store: &Store, register: &Securities) -> Result<Self, String> {
+        let mut events: Self = store.read_json(FILE)?.unwrap_or_default();
+        for (former, id) in register.retired() {
+            events.join(former, id);
+        }
+        Ok(events)
     }
 
     pub fn write(&self, store: &Store) -> Result<(), String> {
         store.write(FILE, serde_json::to_vec(self).map_err(|e| e.to_string())?.into())
     }
 
-    /// Keep the right id's answer where both have one, but ask again from the start of the longer past.
-    pub fn join(&mut self, same: &Same) -> bool {
-        let mut changed = false;
-        for (left, right) in same {
-            let Some(mut moved) = self.0.remove(left) else { continue };
-            if let Some(kept) = self.0.remove(right) {
-                moved.since = moved.since.max(kept.since);
-                moved.dividends.extend(kept.dividends);
-                moved.splits.extend(kept.splits);
-                moved.apart.extend(kept.apart);
-            }
-            self.0.insert(right.clone(), moved);
-            changed = true;
+    /// Keeps the answer of `id` where both have one, but asks again from the start of the longer past.
+    fn join(&mut self, former: &str, id: &str) {
+        let Some(mut moved) = self.0.remove(former) else { return };
+        if let Some(kept) = self.0.remove(id) {
+            moved.since = moved.since.max(kept.since);
+            moved.dividends.extend(kept.dividends);
+            moved.splits.extend(kept.splits);
+            moved.apart.extend(kept.apart);
         }
-        changed
+        self.0.insert(id.to_owned(), moved);
     }
 
     /// The day from which to ask about a security that we have since `first`.
@@ -298,9 +299,8 @@ mod tests {
         let mut events = Events::default();
         events.0.insert("OLD".into(), recorded(WEDNESDAY, 2.0));
         events.0.insert("NEW".into(), recorded(THURSDAY, 3.0));
-        let same = [("NEW".into(), "OLD".into())].into();
-        assert!(events.join(&same));
-        assert!(!events.join(&same));
+        events.join("NEW", "OLD");
+        assert!(!events.0.contains_key("NEW"));
         let kept = &events.0["OLD"];
         for (day, amount) in [(WEDNESDAY, 2.0), (THURSDAY, 3.0)] {
             assert_eq!(kept.dividends[&day].amount, amount);
@@ -314,7 +314,7 @@ mod tests {
         let mut events = Events::default();
         events.0.insert("OLD".into(), recorded(WEDNESDAY, 2.0));
         events.0.insert("NEW".into(), recorded(WEDNESDAY, 3.0));
-        events.join(&[("NEW".into(), "OLD".into())].into());
+        events.join("NEW", "OLD");
         let kept = &events.0["OLD"];
         assert_eq!(kept.dividends[&WEDNESDAY].amount, 2.0);
         assert_eq!(kept.splits[&WEDNESDAY].split.to, 2.0);
@@ -328,7 +328,7 @@ mod tests {
         events.0.insert("NEW".into(), recorded(THURSDAY, 3.0));
         let today = WEDNESDAY.saturating_add(100.days());
         assert!(events.from("OLD", WEDNESDAY, today) > WEDNESDAY);
-        events.join(&[("NEW".into(), "OLD".into())].into());
+        events.join("NEW", "OLD");
         assert_eq!(events.0["OLD"].since, THURSDAY);
         assert_eq!(
             events.from("OLD", WEDNESDAY, today),

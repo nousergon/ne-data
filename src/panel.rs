@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(thursday(true), (20.0, 630.0));
         thursday(false);
         // It left our list, and only then the split became known. So nobody asks Yahoo again.
-        let held = Events::read(&desk.store).unwrap();
+        let held = Events::read(&desk.store, &Securities::default()).unwrap();
         let friday = |close, splits: &[(Date, Split)]| {
             let mut days = BTreeMap::from([(FRIDAY, bar_at(close))]);
             held.add_dividends("BF-B", &mut days, &splits.iter().copied().collect());

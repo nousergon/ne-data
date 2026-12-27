@@ -4,7 +4,7 @@ use super::Stored;
 use crate::events::Events;
 
 pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
-    let events = Events::read(stored.store)?;
+    let events = Events::read(stored.store, &stored.symbols.securities)?;
     let problem = |id: &String, first: String, count: usize| {
         format!("Polygon's prices of {id} are another company's than Yahoo's on {count} days from {first}")
     };

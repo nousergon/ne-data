@@ -156,9 +156,9 @@ impl Pasts<'_> {
     /// which there is no new answer. They keep what we had.
     fn events(&self, collected: &Collected, splits: &Splits) -> Result<(Events, Vec<String>), String> {
         let register = &self.symbols.securities;
-        let mut events = Events::read(self.store)?;
-        // `members` can have joined two securities since this run began. These events are joined then, and the old
-        // register would make them wrong again.
+        let mut events = Events::read(self.store, register)?;
+        // `members` can have joined two securities since this run began. Another run can have joined their events then,
+        // and the old register would make them wrong again.
         if let Some(id) = register.retired_in(&Securities::read(self.store)?) {
             return Err(format!(
                 "{id} was joined with another security during this run, so run it again"

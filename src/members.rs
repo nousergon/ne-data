@@ -9,7 +9,6 @@ use tracing::{info, warn};
 
 use crate::{
     config::{Index, Same},
-    events::Events,
     http::Ask,
     securities::Securities,
     sources::{fund, wikipedia},
@@ -112,18 +111,9 @@ pub fn collect(
     now: Timestamp,
     run: &str,
 ) -> Result<(), String> {
-    let mut register = Securities::read(store)?;
-    let joined = register.join(same)?;
-    // Before the events, so that whoever reads joined events can read the joined register too.
-    if joined {
-        register.write(store)?;
-    }
-    // On every run, because the last one can have ended before this.
-    if !same.is_empty() {
-        let mut events = Events::read(store)?;
-        if events.join(same) {
-            events.write(store)?;
-        }
+    let mut held = Securities::read(store)?;
+    if held.join(same)? {
+        held.write(store)?;
     }
     let before = newest(store)?;
     let mut problems = Vec::new();
@@ -176,6 +166,8 @@ pub fn collect(
             without_sector = file.without_sector.join(" "),
             "members"
         );
+        // Read again, because the lists took a while and another run may have added to it.
+        let mut register = Securities::read(store)?;
         problems.extend(add_to_register(&mut register, &before, &file.members));
         register.write(store)?;
         // The time is part of the name, so a list is never written over and the newest is the last.
@@ -226,7 +218,7 @@ fn add_sectors(members: &mut [Member], sectors: &wikipedia::Sectors) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::*;
+    use crate::{events::Events, fake::*};
 
     fn member(symbol: &str, id: &str) -> Member {
         Member {
@@ -276,7 +268,7 @@ mod tests {
         register.belongs("NEW", 20, FRIDAY);
         register.write(&store).unwrap();
         let held = serde_json::json!({"since": "2026-03-04", "dividends": {}, "splits": {}, "apart": {}});
-        let events = serde_json::json!({"OLD": held, "NEW": held, "KEEP": held});
+        let events = serde_json::json!({"OLD": held, "NEW": held, "TYPO": held});
         store.write("events.json", events.to_string().into()).unwrap();
         let config: crate::config::Config = toml::from_str(
             r#"
@@ -285,6 +277,7 @@ mod tests {
             history_start = "2016-01-01"
             [same]
             "NEW" = "OLD"
+            "TYPO" = "OLD"
         "#,
         )
         .unwrap();
@@ -297,51 +290,18 @@ mod tests {
         assert_eq!(register.companies(), [10, 20].into());
         assert_eq!(register.id("OLD", THURSDAY), "OLD");
         assert_eq!(register.id("NEW", FRIDAY), "OLD");
-        let events = store.read("events.json").unwrap().unwrap();
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&events).unwrap(),
-            serde_json::json!({"OLD": held, "KEEP": held})
+            serde_json::to_value(Events::read(&store, &register).unwrap()).unwrap(),
+            serde_json::json!({"OLD": held, "TYPO": held})
         );
         // A second run has no left id to join, and writes nothing.
         collect(&Fake(&down), &store, &indexes, &same, Timestamp::UNIX_EPOCH, "test").unwrap();
         assert_eq!(store.read("securities.json").unwrap().unwrap(), left);
-        assert_eq!(store.read("events.json").unwrap().unwrap(), events);
 
         // A third company can take the ticker, but never the id or its saved history.
         register.see("NEW", &["CUSIP 3".into()], false, MONDAY).unwrap();
         assert_eq!(register.id("NEW", MONDAY), "NEW.2");
         assert!(!register.join(&same).unwrap());
-    }
-
-    #[test]
-    fn the_next_run_misses_events_written_back_under_a_retired_id() {
-        let folder = tempfile::tempdir().unwrap();
-        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
-        let mut register = Securities::default();
-        register.see("OLD", &["1".into()], false, THURSDAY).unwrap();
-        register.see("NEW", &["2".into()], false, FRIDAY).unwrap();
-        register.write(&store).unwrap();
-        let same = [("NEW".into(), "OLD".into())].into();
-        let run = || {
-            collect(
-                &Fake(&|_| unreachable!()),
-                &store,
-                &BTreeMap::new(),
-                &same,
-                Timestamp::UNIX_EPOCH,
-                "test",
-            )
-        };
-        run().unwrap();
-
-        let held = serde_json::json!({"since": "2026-03-06", "dividends": {}, "splits": {}, "apart": {}});
-        let late = serde_json::json!({"NEW": held});
-        store.write("events.json", late.to_string().into()).unwrap();
-        run().unwrap();
-        assert_eq!(
-            store.read_json::<serde_json::Value>("events.json").unwrap().unwrap(),
-            serde_json::json!({"OLD": held})
-        );
     }
 
     #[test]
