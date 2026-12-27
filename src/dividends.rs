@@ -140,20 +140,31 @@ impl Dividends {
         let found = polygon::dividends(ask, key, from, today.saturating_add(AHEAD.days()))
             .map_err(|fault| fault.to_string())?;
         info!(%from, found = found.len(), "dividends");
-        let new: Rows = found.into_iter().map(|row| (row.key(), row)).collect();
-        let named: BTreeSet<&String> = new.values().map(|row| &row.id).collect();
+        // A day that is corrected between two pages is on both.
+        let new: BTreeMap<String, Dividend> = found.into_iter().map(|row| (row.id.clone(), row)).collect();
         let known: BTreeSet<&String> = self.rows.values().map(|row| &row.id).collect();
-        // If Polygon ever numbers them anew, they are still the same.
+        // If Polygon ever numbers them anew, each new number stands for one that is the same.
         let what = |row: &Dividend| (row.ex, row.symbol.clone(), row.amount.to_bits());
-        let renamed: BTreeSet<_> = new.values().filter(|row| !known.contains(&row.id)).map(what).collect();
-        let gone = |row: &Dividend| !named.contains(&row.id) && !renamed.contains(&what(row));
+        let mut renamed: BTreeMap<_, usize> = BTreeMap::new();
+        for row in new.values().filter(|row| !known.contains(&row.id)) {
+            *renamed.entry(what(row)).or_default() += 1;
+        }
+        let mut gone = BTreeSet::new();
+        for row in self.rows.values().filter(|row| !new.contains_key(&row.id)) {
+            match renamed.get_mut(&what(row)) {
+                Some(left) if *left > 0 => *left -= 1,
+                _ => {
+                    gone.insert(row.id.clone());
+                }
+            }
+        }
 
         // Whether it lacks many of what we have for some days. Ours are few among all, so they are also counted alone.
         let lacks_many = |days: Range<Date>| {
             let held: Vec<&Dividend> = self.rows.values().filter(|row| days.contains(&row.ex)).collect();
             let lost_of = |counts: &dyn Fn(&str) -> bool| {
                 let held = held.iter().filter(|row| counts(&row.symbol));
-                (held.clone().filter(|row| gone(row)).count(), held.count())
+                (held.clone().filter(|row| gone.contains(&row.id)).count(), held.count())
             };
             let both = [lost_of(&|_| true), lost_of(request.ours)];
             let (lost, had) = both.into_iter().find(|(lost, had)| lost_many(*lost, *had))?;
@@ -169,9 +180,12 @@ impl Dividends {
         let kept = self
             .rows
             .iter()
-            .filter(|(_, row)| gone(row) && (short.is_some() || row.ex < settled));
+            .filter(|(_, row)| gone.contains(&row.id) && (short.is_some() || row.ex < settled));
         let kept: Rows = kept.map(|(key, row)| (key.clone(), row.clone())).collect();
-        self.rows = kept.into_iter().chain(new.clone()).collect();
+        self.rows = kept
+            .into_iter()
+            .chain(new.into_values().map(|row| (row.key(), row)))
+            .collect();
         if short.is_none() {
             self.about.since = Some(self.about.since.map_or(first, |since| since.min(first)));
             self.about.through = Some(today);
@@ -400,6 +414,15 @@ mod tests {
                 .collect();
             assert_eq!(late, [day]);
         }
+        // One of two equal ones gets another id, and one is on two pages.
+        let equal = |ids: &[&str]| {
+            let row = |id: &&str| json!({"id": id, "ticker": "TWO", "ex_dividend_date": old(60), "cash_amount": 0.5});
+            let answer = json!({"results": ids.iter().map(row).collect::<Vec<_>>()});
+            let (_, list) = update(&store, old(200), MONDAY, &|_: &str| Ok(answer.clone()));
+            list.on(old(60), "TWO")
+        };
+        assert_eq!(equal(&["A", "B", "B"]), Some(1.0));
+        assert_eq!(equal(&["C"]), Some(1.0));
         // What is still to come doesn't hide that the newest are gone.
         let to_come = [MONDAY.saturating_add(3.days()); 40];
         let newest = [old(1); 3];
@@ -415,7 +438,7 @@ mod tests {
         let (_folder, store) = desk();
         let answers = |url: &str| {
             Ok(match url {
-                _ if url.ends_with("page2") => json!({"status": "ERROR"}),
+                _ if url.ends_with("page2") => json!({"status": "ERROR", "results": []}),
                 _ => {
                     let host = url.split_once("stocks/").unwrap().0;
                     let row = json!({"ticker": "AAA", "ex_dividend_date": FRIDAY, "cash_amount": 0.5});
