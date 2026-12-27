@@ -1553,6 +1553,7 @@ dependencies = [
  "parquet",
  "quick-xml",
  "recloser",
+ "rust_xlsxwriter",
  "serde",
  "serde_json",
  "tempfile",
@@ -2016,6 +2017,13 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rust_xlsxwriter"
+version = "0.64.0"
+dependencies = [
+ "zip",
 ]
 
 [[package]]

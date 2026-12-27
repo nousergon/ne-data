@@ -211,8 +211,14 @@ fn add_sectors(members: &mut [Member], sectors: &wikipedia::Sectors) {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+    use rust_xlsxwriter::Workbook;
+
     use super::*;
-    use crate::fake::*;
+    use crate::{
+        fake::*,
+        http::{Fault, Key},
+    };
 
     fn member(symbol: &str, id: &str) -> Member {
         Member {
@@ -224,6 +230,53 @@ mod tests {
             weight: 5.0,
             as_of: THURSDAY,
             ids: vec![id.into()],
+        }
+    }
+
+    fn noon(day: Date) -> Timestamp {
+        day.at(12, 0, 0, 0).in_tz("UTC").unwrap().timestamp()
+    }
+
+    fn fund(day: &str, rows: &[(&str, &str, f64, &str, &str)]) -> Vec<u8> {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        let header = ["Name", "Ticker", "Identifier", "SEDOL", "Weight", "Sector"];
+        for (col, title) in header.into_iter().enumerate() {
+            sheet.write_string(0, col as u16, title).unwrap();
+        }
+        sheet.write_string(1, 1, format!("As of {day}")).unwrap();
+        for (row, (name, ticker, weight, identifier, sector)) in rows.iter().enumerate() {
+            let row = row as u32 + 2;
+            sheet.write_string(row, 0, *name).unwrap();
+            sheet.write_string(row, 1, *ticker).unwrap();
+            sheet.write_string(row, 2, *identifier).unwrap();
+            sheet.write_string(row, 3, "-").unwrap();
+            sheet.write_number(row, 4, *weight).unwrap();
+            sheet.write_string(row, 5, *sector).unwrap();
+        }
+        workbook.save_to_buffer().unwrap()
+    }
+
+    struct Web(BTreeMap<String, Result<Vec<u8>, Fault>>);
+
+    impl Web {
+        fn new() -> Self {
+            Self(BTreeMap::new())
+        }
+
+        fn with(mut self, url: &str, answer: Result<Vec<u8>, Fault>) -> Self {
+            self.0.insert(url.to_owned(), answer);
+            self
+        }
+    }
+
+    impl Ask for Web {
+        fn get(&self, _: &'static str, url: &str, _: Key) -> Result<Bytes, Fault> {
+            self.0
+                .get(url)
+                .cloned()
+                .unwrap_or(Err(Fault::Unknown("test")))
+                .map(Into::into)
         }
     }
 
@@ -252,11 +305,193 @@ mod tests {
     }
 
     #[test]
-    fn half_a_list_removes_the_other_half() {
+    fn a_list_one_member_short_of_enough_is_accepted() {
         let list = |count| (0..count).map(|n| member(&n.to_string(), "")).collect::<Vec<_>>();
-        assert!(usable(list(20), 21).is_ok());
-        assert!(usable(list(20), 40).is_err());
-        assert!(usable(list(2), 0).is_err());
+        assert!(usable(list(19), 20).is_ok());
+        assert!(usable(list(18), 20).is_err());
+    }
+
+    #[test]
+    fn a_new_list_forgets_who_joined_or_left_or_loses_the_old_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let url = "https://example.test/fund.xlsx";
+        let indexes = BTreeMap::from([(
+            "invented".to_owned(),
+            Index {
+                fund: url.parse().unwrap(),
+                sectors: None,
+            },
+        )]);
+        let first = fund(
+            "05-Mar-2026",
+            &[
+                ("Old Corp", "LEFT", 50.0, "I0000001", "-"),
+                ("Stable Corp", "AAA", 50.0, "I0000002", "-"),
+            ],
+        );
+        let ask = Web::new().with(url, Ok(first));
+        collect(&ask, &store, &indexes, noon(THURSDAY), "run-1").unwrap();
+
+        let second = fund(
+            "06-Mar-2026",
+            &[
+                ("Join Corp", "JOIN", 50.0, "I0000003", "-"),
+                ("Stable Corp", "AAA", 50.0, "I0000002", "-"),
+            ],
+        );
+        let ask = Web::new().with(url, Ok(second));
+        collect(&ask, &store, &indexes, noon(FRIDAY), "run-2").unwrap();
+
+        let files = store.list(FOLDER).unwrap();
+        assert_eq!(files.len(), 2);
+        let older = list(&store, &files[0]).unwrap();
+        assert_eq!(
+            older
+                .members
+                .iter()
+                .map(|member| member.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["AAA", "LEFT"]
+        );
+        let newest = list(&store, &files[1]).unwrap();
+        assert_eq!(newest.joined, ["JOIN"]);
+        assert_eq!(newest.left, ["LEFT"]);
+        assert_eq!(
+            newest
+                .members
+                .iter()
+                .map(|member| member.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["AAA", "JOIN"]
+        );
+
+        let mut register = Securities::read(&store).unwrap();
+        register
+            .see("LEFT-NEW", &["CUSIP I0000001".into()], false, MONDAY)
+            .unwrap();
+        register
+            .see("JOIN-NEW", &["CUSIP I0000003".into()], false, MONDAY)
+            .unwrap();
+        assert_eq!(register.id("LEFT-NEW", MONDAY), "LEFT");
+        assert_eq!(register.id("JOIN-NEW", MONDAY), "JOIN");
+    }
+
+    #[test]
+    fn a_down_fund_empties_its_index_or_takes_the_other_one_with_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let (first, second) = ("https://example.test/first.xlsx", "https://example.test/second.xlsx");
+        let indexes = BTreeMap::from([
+            (
+                "first".to_owned(),
+                Index {
+                    fund: first.parse().unwrap(),
+                    sectors: None,
+                },
+            ),
+            (
+                "second".to_owned(),
+                Index {
+                    fund: second.parse().unwrap(),
+                    sectors: None,
+                },
+            ),
+        ]);
+        let run1 = Web::new()
+            .with(
+                first,
+                Ok(fund(
+                    "05-Mar-2026",
+                    &[
+                        ("First Old", "OLDA", 50.0, "I0000011", "-"),
+                        ("First Keep", "KEEPA", 50.0, "I0000012", "-"),
+                    ],
+                )),
+            )
+            .with(
+                second,
+                Ok(fund(
+                    "05-Mar-2026",
+                    &[
+                        ("Second Old", "OLDB", 50.0, "I0000021", "-"),
+                        ("Second Keep", "KEEPB", 50.0, "I0000022", "-"),
+                    ],
+                )),
+            );
+        collect(&run1, &store, &indexes, noon(THURSDAY), "run-1").unwrap();
+
+        let run2 = Web::new()
+            .with(
+                first,
+                Ok(fund(
+                    "06-Mar-2026",
+                    &[
+                        ("First New", "NEWA", 50.0, "I0000013", "-"),
+                        ("First Keep", "KEEPA", 50.0, "I0000012", "-"),
+                    ],
+                )),
+            )
+            .with(second, Err(Fault::Failed("the fund", "can't be reached".into())));
+        let error = collect(&run2, &store, &indexes, noon(FRIDAY), "run-2").unwrap_err();
+        assert!(error.contains("second"), "{error}");
+
+        let members = newest(&store).unwrap();
+        let of = |index: &str| {
+            members
+                .iter()
+                .filter(|member| member.index == index)
+                .map(|member| member.symbol.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of("first"), ["KEEPA", "NEWA"]);
+        assert_eq!(of("second"), ["KEEPB", "OLDB"]);
+    }
+
+    #[test]
+    fn a_stock_loses_its_sector_when_today_gives_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let (fund_url, wiki_url) = ("https://example.test/fund.xlsx", "https://example.test/wiki");
+        let with_sectors = BTreeMap::from([(
+            "invented".to_owned(),
+            Index {
+                fund: fund_url.parse().unwrap(),
+                sectors: Some(wiki_url.parse().unwrap()),
+            },
+        )]);
+        let page = "{| class=\"wikitable\"\n|-\n|| TEST\n|| [[Invented]]\n|| Information Technology \n|| Hardware\n|}";
+        let run1 = Web::new()
+            .with(
+                fund_url,
+                Ok(fund(
+                    "05-Mar-2026",
+                    &[("Invented Corp", "TEST", 100.0, "I0000031", "-")],
+                )),
+            )
+            .with(wiki_url, Ok(page.as_bytes().to_vec()));
+        collect(&run1, &store, &with_sectors, noon(THURSDAY), "run-1").unwrap();
+
+        let without_sectors = BTreeMap::from([(
+            "invented".to_owned(),
+            Index {
+                fund: fund_url.parse().unwrap(),
+                sectors: None,
+            },
+        )]);
+        let run2 = Web::new().with(
+            fund_url,
+            Ok(fund(
+                "06-Mar-2026",
+                &[("Invented Corp", "TEST", 100.0, "I0000031", "-")],
+            )),
+        );
+        collect(&run2, &store, &without_sectors, noon(FRIDAY), "run-2").unwrap();
+
+        let members = newest(&store).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].sector.as_deref(), Some("Information Technology"));
+        assert_eq!(members[0].industry.as_deref(), Some("Hardware"));
     }
 
     #[test]
