@@ -153,8 +153,15 @@ impl Dividends {
         // A day that is corrected between two pages is on both.
         let new: BTreeMap<String, Dividend> = found.into_iter().map(|row| (row.id.clone(), row)).collect();
         let known: BTreeSet<&String> = self.rows.values().map(|row| &row.id).collect();
-        // If Polygon ever numbers them anew, each new number stands for one that is the same.
-        let what = |row: &Dividend| (row.ex, row.symbol.clone(), row.amount.to_bits(), row.currency.clone());
+        // If Polygon ever numbers them anew, each new number stands for one that is the same in all else.
+        let what = |row: &Dividend| {
+            let named = (row.symbol.clone(), row.currency.clone(), row.kind.clone());
+            (
+                row.amount.to_bits(),
+                named,
+                [Some(row.ex), row.declared, row.record, row.paid],
+            )
+        };
         let mut renamed: BTreeMap<_, usize> = BTreeMap::new();
         for row in new.values().filter(|row| !known.contains(&row.id)) {
             *renamed.entry(what(row)).or_default() += 1;
