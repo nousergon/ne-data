@@ -2,6 +2,8 @@
 # Builds what a release holds, into `candidate`: the program for Linux as a wheel, and a file that locks it and its
 # installer by hash. Then it installs them the way a server does. Needs the `release-build` group of pyproject.toml.
 set -eu
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 backup=$(mktemp -d)
 trap 'rm -rf "$backup"' EXIT
 cp Cargo.toml Cargo.lock "$backup/"
