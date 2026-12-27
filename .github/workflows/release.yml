@@ -35,6 +35,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.workflow_run.head_sha }}
           CI: ${{ github.event.workflow_run.id }}
+        shell: bash
         run: |
           attempt=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$CI/artifacts" \
             --jq '.artifacts[].name' |

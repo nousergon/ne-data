@@ -3,8 +3,9 @@
 # installer by hash. Then it installs them the way a server does. Needs the `release-build` group of pyproject.toml.
 set -eu
 backup=$(mktemp -d)
-trap 'cp "$backup/Cargo.toml" Cargo.toml && cp "$backup/Cargo.lock" Cargo.lock; rm -rf "$backup"' EXIT
+trap 'rm -rf "$backup"' EXIT
 cp Cargo.toml Cargo.lock "$backup/"
+trap 'cp "$backup/Cargo.toml" "$backup/Cargo.lock" .; rm -rf "$backup"' EXIT
 nousergon-release-channel ensure-version-anchor
 version=$(python -m setuptools_scm)
 # Cargo writes 0.0.1.post2 as 0.0.1-post2.
