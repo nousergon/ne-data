@@ -1,10 +1,12 @@
 //! Do the companies' filings still come? The SEC's list of a day can be missing, on a holiday for example, and a
 //! number can come a day after its filing. Longer than that, something is broken.
 
+use std::collections::BTreeSet;
+
 use jiff::ToSpan;
 
 use super::{Stored, weekdays_before};
-use crate::filings;
+use crate::{filings, members};
 
 const DAYS: usize = 3;
 /// A company reports each quarter, and has more time for the one that ends its year. One from abroad may report once
@@ -38,7 +40,9 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
             problems.push(format!("the filings of company {company} can't be had since {first}"));
         }
     }
-    let unknown = progress.without_company.iter();
+    // Any member of an index reports to the SEC. A stock on one's own list needn't.
+    let members: BTreeSet<String> = members::newest(stored.store)?.into_iter().map(|m| m.symbol).collect();
+    let unknown = progress.without_company.intersection(&members);
     problems.extend(unknown.map(|symbol| format!("the SEC names no company for {symbol}")));
     for symbol in &stored.symbols.listed {
         let member = stored.symbols.securities.company(symbol, stored.today);
@@ -88,7 +92,14 @@ mod tests {
             "2": {"newest": abroad}, "3": {"newest": null, "failing": "2026-02-27"},
             "4": {"newest": null, "failing": FRIDAY}});
         let progress = json!({"run": "", "written_at": "2026-03-09T12:00:00Z", "since": "2026-02-01", "read": [FRIDAY],
-            "unread": ["2026-02-26", FRIDAY], "companies": companies, "others": {}, "without_company": ["CCC"]});
+            "unread": ["2026-02-26", FRIDAY], "companies": companies, "others": {}, "without_company": ["CCC", "OWN"]});
+        let member = json!({"symbol": "CCC", "index": "big", "name": "", "sector": null, "industry": null,
+            "weight": 1.0, "as_of": FRIDAY, "ids": []});
+        let members = json!({"run": "", "written_at": "2026-03-09T12:00:00Z", "joined": [], "left": [],
+            "without_sector": [], "members": [member]});
+        desk.store
+            .write("members/2026-03-09T120000Z.json", members.to_string().into())
+            .unwrap();
         desk.store.write("filings.json", progress.to_string().into()).unwrap();
         assert_eq!(
             desk.check(check, MONDAY),

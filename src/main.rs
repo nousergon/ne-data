@@ -11,7 +11,7 @@ mod checks;
 mod compare;
 mod config;
 mod contributions;
-mod dividends;
+mod events;
 mod facts;
 #[cfg(test)]
 mod fake;

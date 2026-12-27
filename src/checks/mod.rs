@@ -12,6 +12,7 @@ mod members;
 mod missing;
 mod news;
 mod portfolio;
+mod strangers;
 
 pub struct Stored<'a> {
     pub store: &'a Store,
@@ -31,6 +32,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("missing", missing::check),
     ("news", news::check),
     ("portfolio", portfolio::check),
+    ("strangers", strangers::check),
 ];
 
 /// Fails if any check found a problem. One that can't be done counts as a problem, and the others go on.

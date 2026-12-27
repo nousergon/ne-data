@@ -41,7 +41,7 @@ struct Difference {
     days: usize,
     first: Date,
     last: Date,
-    /// Ours divided by theirs on the last of these days.
+    /// Ours divided by theirs on the day on which they are furthest apart.
     times: Option<f64>,
 }
 
@@ -94,7 +94,10 @@ fn compare<'a>(ours: &'a Table, theirs: &'a Table) -> (usize, Vec<Difference>) {
         });
         one.days += 1;
         one.last = *day;
-        one.times = times;
+        let off = |times: Option<f64>| times.map_or(0.0, |times| times.ln().abs());
+        if off(times) > off(one.times) {
+            one.times = times;
+        }
     };
     for (key, ours) in ours.iter().filter(|(key, _)| Some(key.1) >= since) {
         let Some(theirs) = theirs.get(key) else {
