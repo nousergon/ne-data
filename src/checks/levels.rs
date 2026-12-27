@@ -15,14 +15,7 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     if levels.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = match stored.store.read(FILE)? {
-        Some(file) => {
-            PriceFile::from_parquet(file)
-                .map_err(|e| format!("can't read {FILE}: {e}"))?
-                .rows
-        }
-        None => Default::default(),
-    };
+    let rows = PriceFile::read(stored.store, FILE)?.map_or_else(Default::default, |file| file.rows);
     let mut newest: BTreeMap<&str, Date> = BTreeMap::new();
     for (day, name) in rows.keys().rev() {
         if levels.contains_key(name) {
