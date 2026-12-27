@@ -109,6 +109,8 @@ Portfolio, one file for each symbol in `portfolio/` and for each currency in `ra
 | --- | --- |
 | `day` | The exchange's own day |
 | `close` | As it was traded, in the currency that the file names in its metadata. Pence are pounds here. A rate is in dollars |
+| `high`, `low` | As they were traded, in the same currency. Empty where a source has none |
+| `volume` | Shares traded. Empty where a source has none |
 | `dividend` | For each share, no longer paid to those who buy from this day on |
 | `split` | So many shares one became that day |
 | `spin_off` | A part of the company went its own way that day, and the price fell by so many times. The number of shares stayed |

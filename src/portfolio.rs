@@ -395,15 +395,27 @@ fn from_parquet(file: Bytes, currency: &str) -> Result<Rows, FileError> {
             let column = column(name)?.as_primitive::<Float64Type>();
             Ok::<_, FileError>(move |at| column.is_valid(at).then(|| column.value(at)))
         };
+        let maybe = |name: &'static str| {
+            let Some(column) = batch.column_by_name(name) else {
+                return Ok(None);
+            };
+            let column = column
+                .as_primitive_opt::<Float64Type>()
+                .ok_or(FileError::Column(name))?;
+            Ok::<_, FileError>(Some(column))
+        };
+        let (highs, lows, volumes) = (maybe("high")?, maybe("low")?, maybe("volume")?);
+        let value =
+            |column: Option<&Float64Array>, at| column.and_then(|column| column.is_valid(at).then(|| column.value(at)));
         let (dividend, split, spin_off) = (number("dividend")?, number("split")?, number("spin_off")?);
         let sources = column("source")?.as_string::<i32>();
         for at in 0..batch.num_rows() {
             let bar = Bar {
                 open: None,
-                high: None,
-                low: None,
+                high: value(highs, at),
+                low: value(lows, at),
                 close: closes.value(at),
-                volume: None,
+                volume: value(volumes, at),
                 vwap: None,
                 dividend: dividend(at),
                 source: Source::named(sources.value(at)).ok_or(FileError::Column("source"))?,
@@ -422,13 +434,16 @@ fn from_parquet(file: Bytes, currency: &str) -> Result<Rows, FileError> {
 fn to_parquet(rows: &Rows, about: &About) -> Result<Bytes, FileError> {
     let number =
         |pick: fn(&Row) -> Option<f64>| -> ArrayRef { Arc::new(rows.values().map(pick).collect::<Float64Array>()) };
-    let columns: [(&str, bool, ArrayRef); 6] = [
+    let columns: [(&str, bool, ArrayRef); 9] = [
         (
             "day",
             false,
             Arc::new(Date32Array::from_iter_values(rows.keys().map(|day| day_number(*day)))),
         ),
         ("close", false, number(|row| Some(row.bar.close))),
+        ("high", true, number(|row| row.bar.high)),
+        ("low", true, number(|row| row.bar.low)),
+        ("volume", true, number(|row| row.bar.volume)),
         ("dividend", true, number(|row| row.bar.dividend)),
         ("split", true, number(|row| row.split)),
         ("spin_off", true, number(|row| row.spin_off)),
@@ -448,7 +463,10 @@ fn to_parquet(rows: &Rows, about: &About) -> Result<Bytes, FileError> {
 
 #[cfg(test)]
 mod tests {
-    use arrow::{array::AsArray, datatypes::Float64Type};
+    use arrow::{
+        array::AsArray,
+        datatypes::{DataType, Float64Type},
+    };
     use serde_json::{Value, json};
 
     use super::*;
@@ -673,5 +691,116 @@ mod tests {
         };
         assert!(run(&store, &portfolio, &down).is_err());
         assert_eq!(rows(&store, "portfolio/BBB.SW.parquet"), abroad);
+    }
+
+    /// Writes a file with only the columns that were there before the day's range and volume.
+    fn write_old_file(store: &Store, name: &str, rows: &[(Date, f64, Source)]) {
+        let empty = || Arc::new(Float64Array::from(vec![None; rows.len()])) as ArrayRef;
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Date32Array::from_iter_values(
+                rows.iter().map(|(day, _, _)| day_number(*day)),
+            )),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|(_, close, _)| *close))),
+            empty(),
+            empty(),
+            empty(),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|(_, _, source)| source.name()),
+            )),
+        ];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("day", DataType::Date32, false),
+            Field::new("close", DataType::Float64, false),
+            Field::new("dividend", DataType::Float64, true),
+            Field::new("split", DataType::Float64, true),
+            Field::new("spin_off", DataType::Float64, true),
+            Field::new("source", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        let about = About {
+            run: "old".into(),
+            written_at: Timestamp::UNIX_EPOCH,
+            currency: DOLLAR.into(),
+            first: rows.first().unwrap().0,
+            last: rows.last().unwrap().0,
+        };
+        let file = parquet(&batch, &serde_json::to_string(&about).unwrap()).unwrap();
+        store.write(name, file).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_the_day_s_range_is_read_and_filled() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let name = "portfolio/AAA.parquet";
+        write_old_file(
+            &store,
+            name,
+            &[(WEDNESDAY, 100.0, Source::Polygon), (THURSDAY, 101.0, Source::Polygon)],
+        );
+
+        let answers: &Answers = &|_| Err(Fault::Failed("test", "no internet".into()));
+        let ask = Fake(answers);
+        let symbols = Symbols::default();
+        let past = Pasts {
+            ask: &ask,
+            store: &store,
+            symbols: &symbols,
+            levels: BTreeSet::new(),
+            history_start: WEDNESDAY,
+            now: Timestamp::UNIX_EPOCH,
+            today: MONDAY,
+            run: "test",
+        };
+        let job = Job {
+            past,
+            portfolio: &Portfolio::default(),
+        };
+        let traded = Traded {
+            bars: [(
+                FRIDAY,
+                Bar {
+                    open: None,
+                    high: Some(104.0),
+                    low: Some(100.0),
+                    close: 102.0,
+                    volume: Some(600.0),
+                    vwap: None,
+                    dividend: None,
+                    source: Source::Yahoo,
+                },
+            )]
+            .into(),
+            events: BTreeMap::new(),
+        };
+        assert_eq!(job.save(FOLDER, "AAA", DOLLAR, traded).unwrap(), FRIDAY);
+
+        let file = store.read(name).unwrap().unwrap();
+        let batch = open(file).unwrap().1.next().unwrap().unwrap();
+        let schema = batch.schema();
+        let names: Vec<_> = schema.fields().iter().map(|field| field.name().as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "day", "close", "high", "low", "volume", "dividend", "split", "spin_off", "source"
+            ]
+        );
+        let numbers = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_primitive::<Float64Type>()
+                .iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers("close"), [Some(100.0), Some(101.0), Some(102.0)]);
+        assert_eq!(numbers("high"), [None, None, Some(104.0)]);
+        assert_eq!(numbers("low"), [None, None, Some(100.0)]);
+        assert_eq!(numbers("volume"), [None, None, Some(600.0)]);
+        let sources = batch.column_by_name("source").unwrap().as_string::<i32>();
+        assert_eq!(
+            sources.iter().collect::<Vec<_>>(),
+            [Some("polygon"), Some("polygon"), Some("yahoo")]
+        );
     }
 }
