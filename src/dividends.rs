@@ -16,19 +16,17 @@ use crate::{
     bar::{FileError, day_number, numbered_day, open, parquet},
     http::Ask,
     sources::polygon,
-    splits::lost_many,
+    splits::{believed, lost_many},
     store::Store,
 };
 
 const FILE: &str = "dividends.parquet";
-/// Polygon corrects and completes the last days.
-const AGAIN: i64 = 30;
+/// Polygon corrects and completes the last days. This is less than the time for which the prices look for a change.
+const AGAIN: i64 = 20;
 /// Now and then the money comes before the day on which the price falls.
 const AHEAD: i64 = 14;
 /// Of a thousand dividends, one is paid later than this. So the first list already has what is paid today.
 const OWED: i64 = 100;
-/// After so many days a list is believed, however short.
-const BELIEVED: i64 = 10;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dividend {
@@ -59,6 +57,9 @@ struct About {
     /// We asked for all dividends from the first to the second of these days, by the day in `ex`.
     since: Option<Date>,
     through: Option<Date>,
+    /// Since then every list lacked many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    short_since: Option<Date>,
 }
 
 #[derive(Default)]
@@ -112,7 +113,7 @@ impl Dividends {
         let first = request.first.min(today.saturating_sub(OWED.days()));
         let known = self.about.since.is_some_and(|since| since <= first);
         let through = self.about.through.filter(|_| known);
-        let from = through.map_or(first, |day| day.saturating_sub(AGAIN.days()));
+        let from = through.map_or(first, |day| day.min(today.saturating_sub(AGAIN.days())));
         let found = polygon::dividends(ask, key, from, today.saturating_add(AHEAD.days()))
             .map_err(|fault| fault.to_string())?;
         info!(%from, found = found.len(), "dividends");
@@ -124,35 +125,31 @@ impl Dividends {
         let short = [&|_: &str| true, request.ours]
             .into_iter()
             .find_map(|counts: &dyn Fn(&str) -> bool| {
-                let had = self
-                    .rows
-                    .range((from, String::new())..)
-                    .filter(|((_, symbol), _)| counts(symbol));
-                let had: Vec<_> = had.map(|(key, _)| key).collect();
-                let lost = had.iter().filter(|key| !new.contains_key(**key)).count();
-                lost_many(lost, had.len()).then(|| format!("polygon has {lost} of {} no more", had.len()))
+                let held = self.rows.range((from, String::new())..);
+                let held = held.filter(|((_, symbol), _)| counts(symbol));
+                let lost_of_had = held.map(|(key, rows)| {
+                    let named = new.get(key).map_or(0, Vec::len);
+                    (rows.len().saturating_sub(named), rows.len())
+                });
+                let (lost, had) = lost_of_had.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+                lost_many(lost, had).then(|| format!("polygon has {lost} of {had} no more"))
             });
-        // No fault lasts that long, so in the end the vendor means it.
-        let insists = self
-            .about
-            .through
-            .is_some_and(|day| day.saturating_add(BELIEVED.days()) < today);
-        let short = short.filter(|_| !insists);
-        if short.is_some() {
-            for (key, rows) in new {
-                self.rows.entry(key).or_insert(rows);
-            }
-        } else {
+        let believed = believed(&mut self.about.short_since, short.is_some(), today);
+        if believed {
             self.rows.split_off(&(from, String::new()));
             self.rows.append(&mut new);
             self.about.since = Some(self.about.since.map_or(first, |since| since.min(first)));
             self.about.through = Some(today);
+        } else {
+            for (key, rows) in new {
+                self.rows.entry(key).or_insert(rows);
+            }
         }
         self.about.run = request.run.to_owned();
         self.about.written_at = request.now;
         let file = self.to_parquet().map_err(|e| format!("can't make {FILE}: {e}"))?;
         store.write(FILE, file)?;
-        short.map_or(Ok(()), Err)
+        short.filter(|_| !believed).map_or(Ok(()), Err)
     }
 
     fn to_parquet(&self) -> Result<Bytes, FileError> {
@@ -304,17 +301,25 @@ mod tests {
             run(next, &[], 0),
             ("polygon named no dividend at all".into(), 63, 1.0, false)
         );
-        let problem = "polygon has 10 of 63 no more";
+        let problem = "polygon has 11 of 64 no more";
         assert_eq!(
             run(next, &["OUR1", "OUR2", "OUR3", "OUR4"], 50),
             (problem.into(), 64, 1.0, false)
         );
         assert_eq!(
             run(next, &["OUR4"], 60),
-            ("polygon has 3 of 4 no more".into(), 64, 1.0, false)
+            ("polygon has 4 of 5 no more".into(), 64, 1.0, false)
         );
         // A few are taken back now and then.
-        assert_eq!(run(next, &["OUR1", "OUR2", "OUR3"], 58), (String::new(), 61, 0.5, true));
+        assert_eq!(
+            run(next, &["OUR1", "OUR1", "OUR2", "OUR3"], 58),
+            (String::new(), 61, 1.0, true)
+        );
+        // Three that pay twice, and the list has one of each two.
+        let twice = ["OUR1", "OUR2", "OUR3", "OUR1", "OUR2", "OUR3"];
+        assert_eq!(run(next, &twice, 58), (String::new(), 61, 1.0, true));
+        let problem = "polygon has 3 of 6 no more";
+        assert_eq!(run(next, &twice[..3], 58), (problem.into(), 61, 1.0, true));
         // A list that stays short is true in the end.
         let later = |days: i64| next.saturating_add(days.days());
         assert_eq!(run(later(10), &["OUR1"], 20).1, 61);
@@ -335,9 +340,11 @@ mod tests {
             url.split_once("gte=").unwrap().1[..10].parse::<Date>().unwrap()
         };
         assert_eq!(asked(FRIDAY, FRIDAY), FRIDAY.saturating_sub(OWED.days()));
-        assert_eq!(asked(FRIDAY, MONDAY), FRIDAY.saturating_sub(AGAIN.days()));
+        assert_eq!(asked(FRIDAY, MONDAY), MONDAY.saturating_sub(AGAIN.days()));
         let year = MONDAY.saturating_sub(365.days());
         assert_eq!(asked(year, MONDAY), year);
         assert_eq!(asked(MONDAY, MONDAY), MONDAY.saturating_sub(AGAIN.days()));
+        // After a long outage it goes on where it was.
+        assert_eq!(asked(MONDAY, MONDAY.saturating_add(40.days())), MONDAY);
     }
 }

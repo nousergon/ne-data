@@ -115,8 +115,11 @@ impl Prices<'_> {
                 run: self.run,
                 ours: &|symbol| self.symbols.listed.contains(symbol),
             };
-            let updated = dividends.update(&request, self.store);
-            problems.extend(updated.err().map(|problem| format!("dividends: {problem}")));
+            if let Err(problem) = dividends.update(&request, self.store) {
+                problems.push(format!("dividends: {problem}"));
+                // The prices never have what isn't saved.
+                dividends = Dividends::read(self.store)?;
+            }
         }
         let older = match recent.last() {
             Some(first) => self.unfinished(*first, &dividends)?,

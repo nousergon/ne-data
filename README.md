@@ -84,7 +84,7 @@ Dividends, one row for each:
 | `record` | Who holds the stock at the end of this day gets it |
 | `paid` | The money comes on this day. Now and then that is before `day` |
 
-The metadata entry `collector` says for which values of `day` the list is whole: from `since` to `through`. Outside of them a missing row means nothing. If Polygon doesn't answer, or its list suddenly lacks many, `through` stays where it was, and nothing is taken back until the list has been short for ten days. An empty field is one that Polygon left empty. It lacks the dividends of share classes such as `BF-B` and of mutual funds. For those `events.json` has the amount, but not the day of payment.
+The metadata entry `collector` says for which values of `day` the list is whole: from `since` to `through`. Outside of them a missing row means nothing. If Polygon doesn't answer, or its list suddenly lacks many, `through` stays where it was, and nothing is taken back unless every list for ten days was that short. An empty field is one that Polygon left empty. It lacks the dividends of share classes such as `BF-B` and of mutual funds. For those `events.json` has the amount, but not the day of payment.
 
 The table:
 
