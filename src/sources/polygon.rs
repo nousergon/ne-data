@@ -94,6 +94,15 @@ struct Publisher {
     name: String,
 }
 
+/// Somewhere on the market there is a dividend on each trading day, and a split in each month. So an empty list isn't
+/// an answer. If it were one, we would never ask again.
+fn some<T>(what: &str, rows: Vec<T>) -> Result<Vec<T>, Fault> {
+    if rows.is_empty() {
+        return Err(Fault::Failed("polygon", format!("named no {what} at all")));
+    }
+    Ok(rows)
+}
+
 /// Every split on the market that took effect in those days.
 pub fn splits(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<(String, Date, Split)>, Fault> {
     // The newer `stocks/v1/splits` lacks those of mutual funds.
@@ -104,6 +113,7 @@ pub fn splits(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<(Str
         format!("{HOST}v3/reference/splits?{by}.gte={from}&{by}.lte={to}&sort={by}&order=asc&limit=1000"),
     )?;
     rows.retain(|row| row.split_from > 0.0 && row.split_to > 0.0);
+    let rows = some("split", rows)?;
     let split = |row: SplitRow| {
         (
             ours(row.ticker),
@@ -127,7 +137,7 @@ pub fn dividends(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<BTree
         format!("{HOST}stocks/v1/dividends?{by}.gte={from}&{by}.lte={to}&sort={by}.asc&limit=5000"),
     )?;
     let mut found = BTreeMap::new();
-    for row in rows
+    for row in some("dividend", rows)?
         .into_iter()
         .filter(|row| row.currency.as_deref().is_none_or(|currency| currency == "USD"))
     {

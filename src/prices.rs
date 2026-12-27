@@ -367,6 +367,9 @@ impl Prices<'_> {
         let (Some(key), Some(first), Some(last)) = (&self.polygon_key, drafts.last(), drafts.first()) else {
             return;
         };
+        if drafts.iter().all(|draft| !draft.open) {
+            return; // Nobody pays on a holiday.
+        }
         match polygon::dividends(self.ask, key, first.day, last.day) {
             Ok(found) => {
                 // By day and symbol, those that we have.
@@ -376,8 +379,7 @@ impl Prices<'_> {
                 });
                 let had: Vec<_> = had.collect();
                 let lost = had.iter().filter(|one| !found.contains_key(one)).count();
-                // On an ordinary day somebody pays, so an empty list is a fault.
-                let short = lost_many(lost, had.len()) || (found.is_empty() && lost > 0);
+                let short = lost_many(lost, had.len());
                 if short {
                     problems.push(format!("dividends: polygon has {lost} of {} no more", had.len()));
                 }
@@ -575,6 +577,9 @@ mod tests {
         // The next morning Polygon has one of the two, and Yahoo fills in the other.
         let answers = |url: &str| {
             let friday = url.contains(&format!("/{FRIDAY}"));
+            if url.contains("splits") || url.contains("dividends") {
+                return Ok(json!({}));
+            }
             if url.contains("massive") {
                 return Ok(polygon_answer(if friday {
                     &[("BRK.B", 7.0), ("OTHER", 1.0)]
@@ -832,7 +837,7 @@ mod tests {
                 let row = |name: &&str| json!({"ticker": name, "ex_dividend_date": FRIDAY, "cash_amount": 0.5});
                 Ok(match url {
                     _ if url.contains("dividends") => json!({"results": paying.iter().map(row).collect::<Vec<_>>()}),
-                    _ if url.contains("splits") => json!({"results": []}),
+                    _ if url.contains("splits") => json!({}),
                     _ => polygon_answer(&names.map(|name| (name, 5.0))),
                 })
             };
@@ -841,10 +846,12 @@ mod tests {
             let paid = day.rows.values().filter(|bar| bar.dividend == Some(0.5)).count();
             (problem.unwrap_or_default(), paid, day.about.without_dividends)
         };
+        // At first we have none, so nothing is gone.
+        assert!(run(MONDAY, &[]).2);
         assert_eq!(run(MONDAY, &["AAA"]), (String::new(), 1, false));
         let (problem, paid, again) = run(MONDAY, &[]);
         assert!(
-            problem.contains("has 1 of 1 no more") && paid == 1 && again,
+            problem.contains("named no dividend at all") && paid == 1 && again,
             "{problem}"
         );
         assert_eq!(run(MONDAY, &["AAA", "BBB", "CCC"]), (String::new(), 3, false));
@@ -882,7 +889,7 @@ mod tests {
                         let row = |name| json!({"ticker": name, "ex_dividend_date": WEDNESDAY, "cash_amount": 0.5});
                         json!({"results": [row("AAA"), row("BBB")]})
                     }
-                    _ if url.contains("dividends") || url.contains("splits") => json!({"results": []}),
+                    _ if url.contains("dividends") || url.contains("splits") => json!({}),
                     _ if url.contains("chart") => yahoo_answer(&[], json!({})),
                     _ if late && url.contains("2026-03-04") => polygon_answer(&[("AAA", 5.0)]),
                     _ => polygon_answer(&[("AAA", 5.0), ("BBB", 5.0)]),
