@@ -8,6 +8,7 @@ use crate::{config::Config, members::Symbols, store::Store};
 mod filings;
 mod freshness;
 mod holdings;
+mod levels;
 mod members;
 mod missing;
 mod news;
@@ -28,6 +29,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("filings", filings::check),
     ("freshness", freshness::check),
     ("holdings", holdings::check),
+    ("levels", levels::check),
     ("members", members::check),
     ("missing", missing::check),
     ("news", news::check),
