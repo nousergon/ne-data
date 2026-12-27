@@ -110,6 +110,15 @@ impl Events {
         store.write(FILE, serde_json::to_vec(self).map_err(|e| e.to_string())?.into())
     }
 
+    /// Drops what we have for these securities, so that the next run asks for their whole past again.
+    pub fn forget(&mut self, ids: &[String]) -> bool {
+        let mut dropped = false;
+        for id in ids {
+            dropped |= self.0.remove(id).is_some();
+        }
+        dropped
+    }
+
     /// The day from which to ask about a security that we have since `first`.
     pub fn from(&self, id: &str, first: Date, today: Date) -> Date {
         let known = self.0.get(id).is_some_and(|security| security.since <= first);
@@ -253,6 +262,29 @@ mod tests {
         assert!(needs_yahoo("AAA", &evening));
         assert!(!needs_yahoo("AAA", &mixed));
         assert!(needs_yahoo("AAA", &BTreeMap::new()));
+    }
+
+    #[test]
+    fn forgetting_an_id_makes_the_next_run_ask_for_its_whole_past() {
+        let mut events = Events::default();
+        let found = || {
+            Ok(crate::sources::yahoo::Found {
+                bars: BTreeMap::from([(WEDNESDAY, bar(10.0, Source::Yahoo))]),
+                splits: BTreeMap::new(),
+                currency: None,
+                newest: None,
+            })
+        };
+        let days = BTreeMap::from([(WEDNESDAY, bar(10.0, Source::Polygon))]);
+        events.add("OLD", &days, &BTreeMap::new(), found()).unwrap();
+        let today = WEDNESDAY.saturating_add(100.days());
+        assert!(events.from("OLD", WEDNESDAY, today) > WEDNESDAY);
+        assert!(events.forget(&["OLD".to_owned(), "NEW".to_owned()]));
+        assert_eq!(
+            events.from("OLD", WEDNESDAY, today),
+            WEDNESDAY.saturating_sub(EARLIER.days())
+        );
+        assert!(!events.forget(&["OLD".to_owned()]));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use tracing::{info, warn};
 
 use crate::{
     config::Index,
+    events::Events,
     http::Ask,
     securities::Securities,
     sources::{fund, wikipedia},
@@ -108,9 +109,19 @@ pub fn collect(
     ask: &dyn Ask,
     store: &Store,
     indexes: &BTreeMap<String, Index>,
+    same: &BTreeMap<String, String>,
     now: Timestamp,
     run: &str,
 ) -> Result<(), String> {
+    let mut register = Securities::read(store)?;
+    let joined = register.join(same)?;
+    if !joined.is_empty() {
+        let mut events = Events::read(store)?;
+        if events.forget(&joined) {
+            events.write(store)?;
+        }
+        register.write(store)?;
+    }
     let before = newest(store)?;
     let mut problems = Vec::new();
     let mut members = Vec::new();
@@ -162,7 +173,6 @@ pub fn collect(
             without_sector = file.without_sector.join(" "),
             "members"
         );
-        let mut register = Securities::read(store)?;
         problems.extend(add_to_register(&mut register, &before, &file.members));
         register.write(store)?;
         // The time is part of the name, so a list is never written over and the newest is the last.
@@ -253,6 +263,55 @@ mod tests {
     }
 
     #[test]
+    fn joining_ids_before_a_list_accepts_both_identifiers_and_clears_events() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let mut register = Securities::default();
+        register.see("OLD", &["CUSIP 1".to_owned()], false, THURSDAY).unwrap();
+        register.see("NEW", &["CUSIP 2".to_owned()], false, FRIDAY).unwrap();
+        register.write(&store).unwrap();
+        let held = serde_json::json!({"since": "2026-03-04", "dividends": {}, "splits": {}, "apart": {}});
+        let events = serde_json::json!({"OLD": held, "NEW": held, "KEEP": held});
+        store.write("events.json", events.to_string().into()).unwrap();
+        let same = BTreeMap::from([("NEW".to_owned(), "OLD".to_owned())]);
+        let indexes = BTreeMap::new();
+        let down = |_: &str| Err(crate::http::Fault::Failed("fund", "can't be reached".into()));
+        collect(&Fake(&down), &store, &indexes, &same, Timestamp::UNIX_EPOCH, "test").unwrap();
+        let left = store.read("securities.json").unwrap().unwrap();
+        let register = Securities::read(&store).unwrap();
+        assert_eq!(register.id("OLD", THURSDAY), "OLD");
+        assert_eq!(register.id("NEW", FRIDAY), "OLD");
+        let events: serde_json::Value = serde_json::from_slice(&store.read("events.json").unwrap().unwrap()).unwrap();
+        assert!(events.get("OLD").is_none() && events.get("NEW").is_none());
+        assert!(events.get("KEEP").is_some());
+        // A second run has no left id to join, and writes nothing.
+        collect(&Fake(&down), &store, &indexes, &same, Timestamp::UNIX_EPOCH, "test").unwrap();
+        assert_eq!(store.read("securities.json").unwrap().unwrap(), left);
+    }
+
+    #[test]
+    fn a_list_with_both_identifiers_is_accepted_after_joining() {
+        let mut register = Securities::default();
+        let first = [member("OLD", "1")];
+        assert!(add_to_register(&mut register, &[], &first).is_empty());
+        let second = [Member {
+            as_of: FRIDAY,
+            ..member("NEW", "2")
+        }];
+        assert!(add_to_register(&mut register, &first, &second).is_empty());
+        let both = [Member {
+            as_of: MONDAY,
+            ids: vec!["1".into(), "2".into()],
+            ..member("NEW", "1")
+        }];
+        assert!(!add_to_register(&mut register, &[], &both).is_empty());
+        let same = BTreeMap::from([("NEW".to_owned(), "OLD".to_owned())]);
+        register.join(&same).unwrap();
+        assert!(add_to_register(&mut register, &[], &both).is_empty());
+        assert!(register.join(&same).unwrap().is_empty());
+    }
+
+    #[test]
     fn half_a_list_removes_the_other_half() {
         let list = |count| (0..count).map(|n| member(&n.to_string(), "")).collect::<Vec<_>>();
         assert!(usable(list(20), 21).is_ok());
@@ -286,7 +345,15 @@ mod tests {
                 sectors: None,
             },
         )]);
-        collect(&Fake(&down), &store, &indexes, Timestamp::UNIX_EPOCH, "test").unwrap_err();
+        collect(
+            &Fake(&down),
+            &store,
+            &indexes,
+            &BTreeMap::new(),
+            Timestamp::UNIX_EPOCH,
+            "test",
+        )
+        .unwrap_err();
 
         let symbols = Symbols::read(&store, ["ETF".to_owned()].into(), MONDAY).unwrap();
         assert_eq!(symbols.listed, ["AAA".to_owned(), "ETF".to_owned()].into());

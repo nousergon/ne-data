@@ -19,6 +19,9 @@ pub struct Config {
     pub portfolio: Option<String>,
     #[serde(default)]
     pub indexes: BTreeMap<String, Index>,
+    /// Two ids of ours that are the same security. The one on the right stays.
+    #[serde(default)]
+    pub same: BTreeMap<String, String>,
     #[serde(default)]
     pub levels: BTreeMap<String, Level>,
     #[serde(default)]

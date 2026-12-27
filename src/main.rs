@@ -119,7 +119,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         run: id,
     };
     let done = match &command.job {
-        Job::Members => members::collect(&ask, &store, &config.indexes, now.timestamp(), id),
+        Job::Members => members::collect(&ask, &store, &config.indexes, &config.same, now.timestamp(), id),
         Job::Prices { days } => {
             let prices = prices::Prices {
                 ask: &ask,
