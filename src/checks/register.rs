@@ -20,10 +20,7 @@ struct Security {
 }
 
 pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
-    let Some(file) = stored.store.read(FILE)? else {
-        return Ok(Vec::new());
-    };
-    let securities: Vec<Security> = serde_json::from_slice(&file).map_err(|e| format!("can't read {FILE}: {e}"))?;
+    let securities: Vec<Security> = stored.store.read_json(FILE)?.unwrap_or_default();
     let mut tickers: BTreeMap<(String, Date), Vec<String>> = BTreeMap::new();
     let mut identifiers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for security in securities {
