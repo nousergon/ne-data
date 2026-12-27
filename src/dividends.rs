@@ -28,11 +28,15 @@ const BACK: i64 = 100;
 const OPEN: i64 = 50;
 /// A list that lacks many of these days fails the run. So that ends by itself.
 const NEW: i64 = 10;
+/// For how many days a table can do without a new list.
+const DOWN: i64 = 4;
 /// Most are known by then. It is also why the money can be there before the day on which the price falls.
 const AHEAD: i64 = 14;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dividend {
+    /// Polygon's. If it comes back under another day, the day was corrected.
+    pub id: Option<String>,
     pub symbol: String,
     /// Who buys on this day or later doesn't get it.
     pub ex: Date,
@@ -92,14 +96,18 @@ impl Dividends {
         }
     }
 
-    /// Whether we can know every dividend of those days. They are asked for two weeks ahead, so a day on which the vendor
-    /// was down does no harm.
+    /// Whether a table of those days can be made. Of our dividends, 1 in 40 is announced less than two days ahead, so a few
+    /// days on which the vendor was down do little harm. After five, one in ten would be missing.
     pub fn cover(&self, first: Date, last: Date) -> bool {
         self.about.since.is_some_and(|since| since <= first)
             && self
                 .about
                 .through
-                .is_some_and(|through| last <= through.saturating_add(AHEAD.days()))
+                .is_some_and(|through| last <= through.saturating_add(DOWN.days()))
+    }
+
+    pub fn through(&self) -> Option<Date> {
+        self.about.through
     }
 
     /// The dollars that each share pays to those who had it before that day.
@@ -128,6 +136,21 @@ impl Dividends {
         for row in found {
             new.entry((row.ex, row.symbol.clone())).or_default().push(row);
         }
+        // A corrected day can be far from the one it had, and then the old one isn't among those asked for.
+        let named: BTreeMap<_, _> = new
+            .iter()
+            .flat_map(|(key, rows)| rows.iter().filter_map(move |row| Some((row.id.as_ref()?, key))))
+            .collect();
+        self.rows.retain(|key, held| {
+            let moved = |row: &Dividend| {
+                row.id
+                    .as_ref()
+                    .and_then(|id| named.get(id))
+                    .is_some_and(|day| *day != key)
+            };
+            held.retain(|row| !moved(row));
+            !held.is_empty()
+        });
         let [open, newest, tomorrow] = [-OPEN, -NEW, 1].map(|days| (today.saturating_add(days.days()), String::new()));
         let short = self.lost(&new, &newest..&tomorrow, request.ours);
         if short.is_none() {
@@ -176,7 +199,7 @@ impl Dividends {
         let day = |pick: fn(&Dividend) -> Option<Date>| -> ArrayRef {
             Arc::new(rows().map(|row| pick(row).map(day_number)).collect::<Date32Array>())
         };
-        let columns: [(&str, bool, ArrayRef); 8] = [
+        let columns: [(&str, bool, ArrayRef); 9] = [
             ("day", false, day(|row| Some(row.ex))),
             ("symbol", false, text(|row| Some(&row.symbol))),
             (
@@ -189,6 +212,7 @@ impl Dividends {
             ("declared", true, day(|row| row.declared)),
             ("record", true, day(|row| row.record)),
             ("paid", true, day(|row| row.paid)),
+            ("id", true, text(|row| row.id.as_deref())),
         ];
         let field =
             |(name, empty, column): &(&str, bool, ArrayRef)| Field::new(*name, column.data_type().clone(), *empty);
@@ -214,13 +238,14 @@ impl Dividends {
             };
             let text = |name| Ok::<_, FileError>(column(name, DataType::Utf8)?.as_string::<i32>());
             let day = |name| Ok::<_, FileError>(column(name, DataType::Date32)?.as_primitive::<Date32Type>());
-            let (symbol, currency, kind) = (text("symbol")?, text("currency")?, text("kind")?);
+            let [id, symbol, currency, kind] = [text("id")?, text("symbol")?, text("currency")?, text("kind")?];
             let (ex, declared, record, paid) = (day("day")?, day("declared")?, day("record")?, day("paid")?);
             let amount = column("amount", DataType::Float64)?.as_primitive::<Float64Type>();
             for row in 0..batch.num_rows() {
                 let date = |days: &Date32Array| days.is_valid(row).then(|| numbered_day(days.value(row))).flatten();
                 let word = |words: &StringArray| words.is_valid(row).then(|| words.value(row).to_owned());
                 let dividend = Dividend {
+                    id: word(id),
                     symbol: symbol.value(row).into(),
                     ex: date(ex).ok_or(FileError::Column("day"))?,
                     amount: amount.value(row),
@@ -278,6 +303,7 @@ mod tests {
         assert_eq!(problem, "");
         let rows: Vec<&Dividend> = list.rows.values().flatten().collect();
         let first = Dividend {
+            id: Some("E1".into()),
             symbol: "BRK-B".into(),
             ex: WEDNESDAY,
             amount: 0.25,
@@ -294,9 +320,9 @@ mod tests {
         );
         // The file says for which days its silence means that nobody pays.
         let first = FRIDAY.saturating_sub(BACK.days());
-        assert!(list.cover(first, FRIDAY.saturating_add(AHEAD.days())));
+        assert!(list.cover(first, FRIDAY.saturating_add(DOWN.days())));
         assert!(!list.cover(first.yesterday().unwrap(), FRIDAY));
-        assert!(!list.cover(first, FRIDAY.saturating_add(15.days())));
+        assert!(!list.cover(first, FRIDAY.saturating_add(5.days())));
     }
 
     #[test]
@@ -375,6 +401,18 @@ mod tests {
             run(&[old(38)]),
             (String::new(), vec![old(38), old(30), old(30), old(30)])
         );
+        // Its day is corrected so late that the old one is no longer asked for.
+        let row = |day: Date| json!({"results": [{"id": "E1", "ticker": "LATE", "ex_dividend_date": day, "cash_amount": 0.5}]});
+        for day in [old(120), old(60)] {
+            let (_, list) = update(&store, old(200), MONDAY, &|_: &str| Ok(row(day)));
+            let late: Vec<Date> = list
+                .rows
+                .keys()
+                .filter(|key| key.1 == "LATE")
+                .map(|key| key.0)
+                .collect();
+            assert_eq!(late, [day]);
+        }
         // What is still to come doesn't hide that the newest are gone.
         let to_come = [MONDAY.saturating_add(3.days()); 40];
         let newest = [old(1); 3];

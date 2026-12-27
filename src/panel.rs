@@ -54,6 +54,8 @@ struct About<'a> {
     jumps: Vec<String>,
     /// Their history could not be completed. The next run tries again.
     incomplete: Vec<String>,
+    /// After this day a new dividend may be missing.
+    dividends_through: Option<Date>,
 }
 
 /// A table that passed the checks.
@@ -112,6 +114,7 @@ impl Panel<'_> {
             last,
             symbols: pasts,
             unpaid,
+            dividends_through,
         } = self.past.read(None)?;
 
         let mut about = About {
@@ -119,6 +122,7 @@ impl Panel<'_> {
             run,
             written_at: now,
             incomplete: unpaid,
+            dividends_through,
             ..About::default()
         };
         let priced: BTreeSet<&String> = pasts
@@ -740,6 +744,7 @@ mod tests {
         let name = prices::file_name(FRIDAY);
         let mut file = PriceFile::from_parquet(desk.store.read(&name).unwrap().unwrap()).unwrap();
         file.rows.get_mut(&(FRIDAY, "BBB".to_owned())).unwrap().source = Source::Yahoo;
+        file.about.listed = true;
         desk.store.write(&name, file.to_parquet().unwrap()).unwrap();
         assert_eq!(first("BBB", &["BBB"]), 10.0);
         // There are prices from before the first day of the list.

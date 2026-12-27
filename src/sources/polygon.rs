@@ -71,6 +71,7 @@ struct SplitRow {
 
 #[derive(Deserialize)]
 struct DividendRow {
+    id: Option<String>,
     ticker: String,
     ex_dividend_date: Date,
     cash_amount: f64,
@@ -140,6 +141,7 @@ pub fn dividends(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<D
         format!("{HOST}stocks/v1/dividends?{by}.gte={from}&{by}.lte={to}&sort={by}.asc&limit=5000"),
     )?;
     let dividend = |row: DividendRow| Dividend {
+        id: row.id,
         symbol: ours(row.ticker),
         ex: row.ex_dividend_date,
         amount: row.cash_amount,

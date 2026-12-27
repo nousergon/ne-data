@@ -79,6 +79,8 @@ struct Draft {
     apart: Apart,
     /// The exchange was open: we have prices, Polygon has, or Yahoo has for most symbols.
     open: bool,
+    /// Polygon's list for that day has come, now or before.
+    listed: bool,
 }
 
 /// Which of our tickers Polygon's list of all stocks lacked, for each day.
@@ -265,6 +267,7 @@ impl Prices<'_> {
             day,
             bars,
             open: held.is_some(),
+            listed: held.as_ref().is_some_and(|file| file.about.listed),
             apart: Apart {
                 disputed: held.iter().flat_map(|file| file.about.disputed.clone()).collect(),
                 corrected: held.iter().flat_map(|file| file.about.corrected.clone()).collect(),
@@ -275,6 +278,7 @@ impl Prices<'_> {
             match polygon::day(self.ask, key, day) {
                 Ok(mut all) => {
                     draft.open = !all.is_empty();
+                    draft.listed |= draft.open;
                     if draft.open {
                         self.note_gaps(gaps, day, |symbol| all.contains_key(symbol));
                     }
@@ -382,6 +386,7 @@ impl Prices<'_> {
             bars,
             apart,
             open,
+            listed,
         } = draft;
         let wanted = self.wanted().count().max(1) as f64;
         if !open && 1.0 - unanswered.len() as f64 / wanted >= ENOUGH {
@@ -406,6 +411,7 @@ impl Prices<'_> {
                 && about.missing == missing
                 && about.disputed == disputed
                 && about.corrected == corrected
+                && about.listed == listed
                 && answered
         });
         info!(%day, rows = rows.len(), settled, missing = missing.len(), disputed = disputed.len(), changed = !same, "day");
@@ -420,6 +426,7 @@ impl Prices<'_> {
                 disputed,
                 corrected,
                 answered,
+                listed,
                 joined: None,
                 yahoo_splits: BTreeMap::new(),
             };

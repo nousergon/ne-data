@@ -38,6 +38,8 @@ pub struct Whole {
     pub symbols: Vec<Past>,
     /// Listed symbols for whose dividends there is no new answer. They keep what we had.
     pub unpaid: Vec<String>,
+    /// Until this day we know every dividend that Polygon knows.
+    pub dividends_through: Option<Date>,
 }
 
 pub struct Past {
@@ -144,6 +146,7 @@ impl Pasts<'_> {
             last,
             symbols,
             unpaid,
+            dividends_through: dividends.through(),
         })
     }
 
@@ -197,10 +200,9 @@ impl Pasts<'_> {
         let mut collected: Collected = BTreeMap::new();
         for (day, file) in prices::files(self.store)? {
             sessions.push(day);
-            let listed = file.rows.values().any(|bar| bar.source == Source::Polygon);
             for ((day, symbol), mut bar) in file.rows {
                 // If Polygon's prices of that day lack the ticker, another company may have had it.
-                let known = bar.source == Source::Polygon || !listed;
+                let known = bar.source == Source::Polygon || !file.about.listed;
                 bar.dividend = dividends.on(day, &symbol).filter(|_| known);
                 if !self.levels.contains(&symbol) {
                     let id = self.symbols.securities.id(&symbol, day);

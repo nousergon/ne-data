@@ -83,6 +83,7 @@ Dividends, one row for each:
 | `declared` | |
 | `record` | Who holds the stock at the end of this day gets it |
 | `paid` | The money comes on this day. Now and then that is before `day` |
+| `id` | Polygon's |
 
 The metadata entry `collector` says for which values of `day` the list is whole: from `since` to `through`. Outside of them a missing row means nothing. If Polygon doesn't answer, or its list suddenly lacks many, `through` stays where it was, and nothing is taken back. What is older than fifty days is never taken back, only corrected. An empty field is one that Polygon left empty. It lacks the dividends of share classes such as `BF-B` and of mutual funds. For those `events.json` has the amount, but not the day of payment.
 
@@ -97,6 +98,8 @@ The table:
 | `dividends` | Divide a price by it to put the dividends back |
 | `source` | `yahoo` is an evening price or from the past, `polygon` is settled |
 | `listed` | Whether the symbol is on your list today |
+
+A new dividend may be missing after `dividends_through` in the metadata entry `collector`. Four days after that no table is made.
 
 `{run}-contributions.parquet` beside it says how much each member moved its index on the last day: `weight` at the close before, `return` without dividends, and `contribution`, all as fractions.
 
