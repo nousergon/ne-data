@@ -105,6 +105,7 @@ impl Prices<'_> {
             None => Vec::new(),
         };
         let mut days = Vec::new();
+        let mut done = Vec::new();
         let mut gaps = Gaps::default();
         for day in recent.into_iter().chain(older) {
             let Some(file) = self.held(day)?.filter(|file| self.is_final(day, file)) else {
@@ -113,14 +114,19 @@ impl Prices<'_> {
             };
             let known = file.rows.iter().filter(|(_, bar)| bar.source == Source::Polygon);
             let known: BTreeSet<&String> = known.map(|((_, symbol), _)| symbol).collect();
-            // Saved before we knew of the pause.
-            if known.iter().any(|symbol| self.is_anothers(&gaps, symbol, day)) {
-                days.push(day);
-            } else {
-                self.note_gaps(&mut gaps, day, |symbol| known.contains(symbol));
-            }
+            self.note_gaps(&mut gaps, day, |symbol| known.contains(symbol));
+            done.push((day, file));
         }
         for days in days.chunks(AT_ONCE) {
+            self.complete(days, &mut gaps, &mut problems);
+        }
+        // By now we know every pause, so a price that was saved before we did shows.
+        let wrong = done.into_iter().filter(|(day, file)| {
+            let mut settled = file.rows.iter().filter(|(_, bar)| bar.source == Source::Polygon);
+            settled.any(|((_, symbol), _)| self.is_anothers(&gaps, symbol, *day))
+        });
+        let wrong: Vec<Date> = wrong.map(|(day, _)| day).collect();
+        for days in wrong.chunks(AT_ONCE) {
             self.complete(days, &mut gaps, &mut problems);
         }
         if problems.is_empty() {
@@ -740,13 +746,13 @@ mod tests {
             (bar.close, bar.dividend)
         };
         let morning = newest.tomorrow().unwrap().at(6, 0, 0, 0);
-        let run = |down| desk.run_days(&["AAA", "NEW"], morning, true, &answers(down), 51);
+        // Without another stock the days of that week have no settled price, and never count as done.
+        let run = |down| desk.run_days(&["NEW"], morning, true, &answers(down), 51);
         run(true).unwrap_err();
         // Nothing tells it from ours yet, and the day counts as done.
         assert_eq!(price(before), (10.0, Some(0.1)));
         assert!(desk.day(before).unwrap().about.answered);
-        // This one learns of the week, and the next one repairs what is done.
-        run(false).unwrap();
+        // The next one learns of the week, and repairs what is done.
         run(false).unwrap();
         assert_eq!(
             [before, THURSDAY, FRIDAY].map(price),

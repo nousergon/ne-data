@@ -90,8 +90,8 @@ struct Security {
     since: Date,
     dividends: BTreeMap<Date, Paid>,
     splits: BTreeMap<Date, Named>,
-    /// The days on which Polygon's price is another company's than Yahoo's.
-    apart: BTreeSet<Date>,
+    /// Polygon's closing prices that are another company's than Yahoo's.
+    apart: BTreeMap<Date, f64>,
 }
 
 /// By our id.
@@ -137,7 +137,7 @@ impl Events {
             since: first,
             dividends: BTreeMap::new(),
             splits: BTreeMap::new(),
-            apart: BTreeSet::new(),
+            apart: BTreeMap::new(),
         });
         ours.since = ours.since.min(first);
         ours.splits.retain(|on, _| on <= begin);
@@ -169,7 +169,9 @@ impl Events {
             }));
             before = Some(bar.close);
         }
-        ours.apart.retain(|day| day < begin);
+        // One that was repaired since is another price now.
+        let held = |day: &Date, close: f64| days.get(day).is_some_and(|bar| bar.close == close);
+        ours.apart.retain(|day, close| day < begin && held(day, *close));
         for (day, bar) in days.iter().filter(|(_, bar)| bar.source == Source::Polygon) {
             let Some(yahoos) = found.bars.get(day) else { continue };
             let since = |splits: &BTreeMap<Date, Split>| {
@@ -179,14 +181,14 @@ impl Events {
             let times = bar.close / yahoos.close;
             let mut explained = [1.0, since(&found.splits), since(splits)].into_iter();
             if !explained.any(|split| (times / split).ln().abs() < ANOTHER_COMPANY.ln()) {
-                ours.apart.insert(*day);
+                ours.apart.insert(*day, bar.close);
             }
         }
         Ok(())
     }
 
     /// The securities with another company's prices, and the days that have them.
-    pub fn apart(&self) -> impl Iterator<Item = (&String, &BTreeSet<Date>)> {
+    pub fn apart(&self) -> impl Iterator<Item = (&String, &BTreeMap<Date, f64>)> {
         let all = self.0.iter().map(|(id, security)| (id, &security.apart));
         all.filter(|(_, days)| !days.is_empty())
     }

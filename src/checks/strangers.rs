@@ -10,7 +10,7 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     };
     let apart = events.apart();
     Ok(apart
-        .filter_map(|(id, days)| Some(problem(id, days.first()?.to_string(), days.len())))
+        .filter_map(|(id, days)| Some(problem(id, days.keys().next()?.to_string(), days.len())))
         .collect())
 }
 
@@ -67,5 +67,13 @@ mod tests {
         events.write(&desk.store).unwrap();
         let problem = "Polygon's prices of OTHER are another company's than Yahoo's on 2 days from 2026-03-05";
         assert_eq!(desk.check(check, MONDAY), [problem]);
+        // The old prices were repaired since, and Yahoo is asked only about the last days.
+        let last = |_: &str| Ok(yahoo_answer(&[(MONDAY, 52.0)], json!({})));
+        let found = yahoo::bars(&Fake(&last), "OTHER", MONDAY, MONDAY);
+        events
+            .add("OTHER", &days([50.0, 51.0, 52.0]), &BTreeMap::new(), found)
+            .unwrap();
+        events.write(&desk.store).unwrap();
+        assert!(desk.check(check, MONDAY).is_empty());
     }
 }
