@@ -535,6 +535,65 @@ mod tests {
     }
 
     #[test]
+    fn two_splits_in_a_row_both_count_for_the_prices_before_them() {
+        let bar = |close: f64, volume: f64| Bar {
+            open: None,
+            high: None,
+            low: None,
+            close,
+            volume: Some(volume),
+            vwap: None,
+            dividend: None,
+            source: Source::Yahoo,
+        };
+        let event = |from, to| {
+            let (price, shares) = Split { from, to }.factors();
+            Event {
+                price,
+                shares,
+                in_prices: false,
+            }
+        };
+        let traded = Traded {
+            bars: [(WEDNESDAY, bar(100.0, 100.0)), (FRIDAY, bar(50.0, 100.0))].into(),
+            events: [(THURSDAY, event(1.0, 2.0)), (MONDAY, event(1.0, 5.0))].into(),
+        };
+        let rows = traded.rows(Rows::new());
+        assert_eq!(rows[&WEDNESDAY].bar.close, 10.0);
+        assert_eq!(rows[&WEDNESDAY].bar.volume, Some(1000.0));
+        assert_eq!(rows[&FRIDAY].bar.close, 10.0);
+        assert_eq!(rows[&FRIDAY].bar.volume, Some(500.0));
+    }
+
+    #[test]
+    fn symbols_reads_a_list_and_names_a_missing_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        store.write("symbols.txt", "  AAA  \n\n  BBB.SW  \n".into()).unwrap();
+        assert_eq!(
+            symbols(&store, "symbols.txt").unwrap(),
+            ["AAA".to_owned(), "BBB.SW".to_owned()].into()
+        );
+        let missing = "missing-symbols.txt";
+        let problem = symbols(&store, missing).unwrap_err();
+        assert!(problem.contains(missing), "{problem}");
+    }
+
+    #[test]
+    fn portfolio_read_sorts_symbols_by_market_and_is_empty_without_a_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        store.write("portfolio.txt", "AAA\nNESN.SW\n".into()).unwrap();
+        let file = "portfolio.txt".to_owned();
+        let portfolio = Portfolio::read(&store, Some(&file)).unwrap();
+        assert_eq!(portfolio.home, ["AAA".to_owned()].into());
+        assert_eq!(portfolio.abroad, ["NESN.SW".to_owned()].into());
+        let portfolio = Portfolio::read(&store, None).unwrap();
+        assert!(portfolio.home.is_empty());
+        assert!(portfolio.abroad.is_empty());
+    }
+
+    #[test]
     fn a_split_changes_what_was_paid_before_it() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
