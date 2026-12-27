@@ -131,16 +131,14 @@ pub fn splits(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<(Str
 pub fn dividends(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<BTreeMap<(Date, String), f64>, Fault> {
     // The older `v3/reference/dividends` lacks the second one, and those of a stock that got a new ticker.
     let by = "ex_dividend_date";
-    let rows: Vec<DividendRow> = all(
+    let mut rows: Vec<DividendRow> = all(
         ask,
         key,
         format!("{HOST}stocks/v1/dividends?{by}.gte={from}&{by}.lte={to}&sort={by}.asc&limit=5000"),
     )?;
+    rows.retain(|row| row.currency.as_deref().is_none_or(|currency| currency == "USD"));
     let mut found = BTreeMap::new();
-    for row in some("dividend", rows)?
-        .into_iter()
-        .filter(|row| row.currency.as_deref().is_none_or(|currency| currency == "USD"))
-    {
+    for row in some("dividend", rows)? {
         *found.entry((row.ex_dividend_date, ours(row.ticker))).or_default() += row.cash_amount;
     }
     Ok(found)
