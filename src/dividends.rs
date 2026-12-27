@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::{
-    bar::{FileError, day_number, numbered_day, open, parquet},
+    bar::{FileError, PriceFile, day_number, numbered_day, open, parquet},
     http::Ask,
     sources::polygon,
     splits::{believed, lost_many},
@@ -90,6 +90,29 @@ impl Dividends {
         }
     }
 
+    /// Without a list, what the prices already took from Polygon is what its first one is compared with.
+    pub fn begin(&mut self, files: &[(Date, PriceFile)]) {
+        let paid = files.iter().flat_map(|(_, file)| &file.rows);
+        for ((ex, symbol), bar) in paid {
+            let Some(amount) = bar.dividend else { continue };
+            let dividend = Dividend {
+                symbol: symbol.clone(),
+                ex: *ex,
+                amount,
+                currency: None,
+                kind: None,
+                declared: None,
+                record: None,
+                paid: None,
+            };
+            self.rows.insert((*ex, symbol.clone()), vec![dividend]);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     /// Whether we have a whole list for that day.
     pub fn cover(&self, day: Date) -> bool {
         self.about.since.is_some_and(|since| since <= day) && self.about.through.is_some_and(|through| day <= through)
@@ -142,7 +165,10 @@ impl Dividends {
             self.about.through = Some(today);
         } else {
             for (key, rows) in new {
-                self.rows.entry(key).or_insert(rows);
+                let held = self.rows.entry(key).or_default();
+                if rows.len() > held.len() {
+                    *held = rows;
+                }
             }
         }
         self.about.run = request.run.to_owned();

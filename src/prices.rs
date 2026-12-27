@@ -106,6 +106,9 @@ impl Prices<'_> {
         let mut dividends = Dividends::default();
         if let (Some(key), Some(first)) = (&self.polygon_key, recent.last()) {
             dividends = Dividends::read(self.store)?;
+            if dividends.is_empty() {
+                dividends.begin(&files(self.store)?);
+            }
             let request = Request {
                 ask: self.ask,
                 key,
@@ -829,6 +832,33 @@ mod tests {
         let problem = desk.run(&["AAA"], MONDAY.at(6, 0, 0, 0), true, &answers).unwrap_err();
         assert!(problem.contains("2026-03-06: polygon answered 403"), "{problem}");
         assert_eq!(desk.day(FRIDAY).unwrap().rows[&(FRIDAY, "AAA".to_owned())].close, 5.0);
+    }
+
+    #[test]
+    fn the_first_list_of_dividends_takes_all_from_the_prices() {
+        let (whole, desk) = (Desk::new(), Desk::new());
+        let names = ["AAA", "BBB", "CCC", "DDD"];
+        let run = |desk: &Desk, named: usize| {
+            let answers = move |url: &str| {
+                let row = |name| json!({"ticker": name, "ex_dividend_date": FRIDAY, "cash_amount": 0.5});
+                Ok(match url {
+                    _ if url.contains("dividends") => json!({"results": (names.map(row)[..named])}),
+                    _ if url.contains("splits") => json!({}),
+                    _ => polygon_answer(&names.map(|name| (name, 5.0))),
+                })
+            };
+            let problem = desk.run(&names, MONDAY.at(6, 0, 0, 0), true, &answers).err();
+            let day = desk.day(FRIDAY).unwrap();
+            let paid = day.rows.values().filter(|bar| bar.dividend == Some(0.5)).count();
+            (problem.unwrap_or_default(), paid, day.about.without_dividends)
+        };
+        assert_eq!(run(&whole, 4), (String::new(), 4, false));
+        // Another store has the prices but not the list, and its first one is short.
+        let prices = whole.store.read(&file_name(FRIDAY)).unwrap().unwrap();
+        desk.store.write(&file_name(FRIDAY), prices).unwrap();
+        let problem = "dividends: polygon has 3 of 4 no more";
+        assert_eq!(run(&desk, 1), (problem.into(), 4, true));
+        assert_eq!(run(&desk, 4), (String::new(), 4, false));
     }
 
     #[test]
