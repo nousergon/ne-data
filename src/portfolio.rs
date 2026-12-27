@@ -462,6 +462,7 @@ mod tests {
             .unwrap()
             .update(&ask, "", store, WEDNESDAY, MONDAY)
             .unwrap();
+        update_dividends(store, answers).unwrap();
         let symbols = Symbols {
             listed: portfolio.home.clone(),
             ..Symbols::default()
@@ -597,7 +598,7 @@ mod tests {
     fn a_split_changes_what_was_paid_before_it() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
-        for (day, close, dividend) in [(THURSDAY, 100.0, Some(4.0)), (FRIDAY, 50.0, None), (MONDAY, 51.0, None)] {
+        for (day, close) in [(THURSDAY, 100.0), (FRIDAY, 50.0), (MONDAY, 51.0)] {
             let bar = Bar {
                 open: None,
                 high: None,
@@ -605,7 +606,7 @@ mod tests {
                 close,
                 volume: None,
                 vwap: None,
-                dividend,
+                dividend: None,
                 source: Source::Polygon,
             };
             let rows = [((day, "AAA".to_owned()), bar)].into();
@@ -625,7 +626,7 @@ mod tests {
         let answers = |days: usize| {
             move |url: &str| match url {
                 _ if url.contains("massive") => Ok(json!({"results": [{"ticker": "AAA", "execution_date": FRIDAY,
-                    "split_from": 1, "split_to": 2}]})),
+                    "split_from": 1, "split_to": 2, "ex_dividend_date": THURSDAY, "cash_amount": 4.0}]})),
                 _ if url.contains("search") => {
                     Ok(json!({"quotes": [{"symbol": "BBB.SW", "sector": "Healthcare", "quoteType": "EQUITY"}]}))
                 }

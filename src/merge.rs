@@ -31,8 +31,7 @@ pub fn merge(held: &mut Bars, new: Bars, today: Date, apart: &mut Apart) {
                         apart.corrected.insert(symbol.clone(), today);
                     }
                 }
-                let dividend = bar.dividend.or(old.and_then(|old| old.dividend));
-                held.insert(symbol, Bar { dividend, ..bar });
+                held.insert(symbol, bar);
             }
         }
     }

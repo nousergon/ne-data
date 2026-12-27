@@ -418,6 +418,7 @@ mod tests {
             let mut splits = Splits::read(&self.store).unwrap();
             // The prices job does this, and fails if it can't.
             let _ = splits.update(&Fake(answers), "", &self.store, WEDNESDAY, MONDAY);
+            let _ = update_dividends(&self.store, answers);
             let mut securities = Securities::default();
             for (ticker, cusip, day) in [("OLD", "1", FRIDAY), ("NEW", "1", MONDAY), ("OLD", "2", MONDAY)] {
                 securities.see(ticker, &[cusip.to_owned()], false, day).unwrap();
@@ -711,6 +712,40 @@ mod tests {
         assert_eq!(paid(None), Some(0.5));
         // The same one, a day earlier.
         assert_eq!(paid(Some(0.4)), None);
+    }
+
+    #[test]
+    fn a_dividend_that_came_late_never_reaches_the_table() {
+        let desk = Desk::new(&[
+            (THURSDAY, &[("AAA", 10.0), ("BBB", 10.0)]),
+            (FRIDAY, &[("AAA", 9.0), ("BBB", 9.0)]),
+        ]);
+        let paying = |names: &'static [&'static str]| {
+            move |url: &str| {
+                let row = |name: &&str| json!({"ticker": name, "ex_dividend_date": FRIDAY, "cash_amount": 1.0});
+                Ok(match url {
+                    _ if url.contains("massive") && url.contains("dividends") => {
+                        json!({"results": names.iter().map(row).collect::<Vec<_>>()})
+                    }
+                    _ if url.contains("massive") => json!({}),
+                    _ => yahoo_answer(&[(WEDNESDAY, 10.0), (THURSDAY, 10.0), (FRIDAY, 9.0)], json!({})),
+                })
+            }
+        };
+        let first = |symbol, names| desk.build(&["AAA", "BBB"], symbol, &paying(names)).0[0].0;
+        assert_eq!(first("AAA", &["BBB"]), 10.0);
+        assert_eq!(first("AAA", &["AAA", "BBB"]), 9.0);
+        assert_eq!(first("AAA", &["BBB"]), 10.0);
+        // Polygon's prices of that day don't have BBB, so its dividend can be another company's.
+        let name = prices::file_name(FRIDAY);
+        let mut file = PriceFile::from_parquet(desk.store.read(&name).unwrap().unwrap()).unwrap();
+        file.rows.get_mut(&(FRIDAY, "BBB".to_owned())).unwrap().source = Source::Yahoo;
+        desk.store.write(&name, file.to_parquet().unwrap()).unwrap();
+        assert_eq!(first("BBB", &["BBB"]), 10.0);
+        // There are prices from before the first day of the list.
+        desk.add(WEDNESDAY.saturating_sub(200.days()), &[("AAA", 10.0)]);
+        let problem = desk.run(&["AAA", "BBB"], &paying(&["BBB"])).unwrap_err();
+        assert!(problem.contains("no list of dividends"), "{problem}");
     }
 
     #[test]

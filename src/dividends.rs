@@ -1,7 +1,7 @@
 //! Every dividend on the market since we began, in Polygon's words: how much, who gets it, and when it is paid. The
-//! prices take their dividends from here, and whoever holds a stock can tell which money has to come on a day.
+//! prices don't have them, so no price is ever wrong because a dividend came late. And whoever holds a stock can tell which money has to come on a day.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use arrow::{
     array::{Array, ArrayRef, AsArray, Date32Array, Float64Array, RecordBatch, StringArray},
@@ -10,10 +10,10 @@ use arrow::{
 use bytes::Bytes;
 use jiff::{Timestamp, ToSpan, civil::Date};
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
-    bar::{FileError, PriceFile, day_number, numbered_day, open, parquet},
+    bar::{FileError, day_number, numbered_day, open, parquet},
     http::Ask,
     sources::polygon,
     splits::lost_many,
@@ -24,9 +24,11 @@ const FILE: &str = "dividends.parquet";
 /// Every request goes back so far from the last whole list. Then a correction always arrives, and what some lists lack by
 /// mistake comes back with a later one, however long the pause. Of a thousand dividends, one is paid later than this.
 const BACK: i64 = 100;
-/// Only what is newer can be taken back. So if a list lacks one by mistake, there are days enough to get it again.
-const OPEN: i64 = 10;
-/// Now and then the money comes before the day on which the price falls.
+/// Only what is newer can be taken back. So what a list lacks by mistake is asked for again for as long.
+const OPEN: i64 = 50;
+/// A list that lacks many of these days fails the run. So that ends by itself.
+const NEW: i64 = 10;
+/// Most are known by then. It is also why the money can be there before the day on which the price falls.
 const AHEAD: i64 = 14;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,11 +62,13 @@ struct About {
     through: Option<Date>,
 }
 
+type Rows = BTreeMap<(Date, String), Vec<Dividend>>;
+
 #[derive(Default)]
 pub struct Dividends {
     about: About,
     /// A stock can pay two on one day.
-    rows: BTreeMap<(Date, String), Vec<Dividend>>,
+    rows: Rows,
 }
 
 /// Where the list comes from, and for whom.
@@ -88,33 +92,14 @@ impl Dividends {
         }
     }
 
-    /// What the prices already took from Polygon. The first list is compared with it.
-    pub fn begin(&mut self, files: &[(Date, PriceFile)]) {
-        let paid = files.iter().flat_map(|(_, file)| &file.rows);
-        for ((ex, symbol), bar) in paid {
-            let Some(amount) = bar.dividend else { continue };
-            let dividend = Dividend {
-                symbol: symbol.clone(),
-                ex: *ex,
-                amount,
-                currency: None,
-                kind: None,
-                declared: None,
-                record: None,
-                paid: None,
-            };
-            self.rows.entry((*ex, symbol.clone())).or_insert_with(|| vec![dividend]);
-        }
-    }
-
-    /// The first day that a whole list covered.
-    pub fn since(&self) -> Option<Date> {
-        self.about.since
-    }
-
-    /// Whether we have a whole list for that day.
-    pub fn cover(&self, day: Date) -> bool {
-        self.about.since.is_some_and(|since| since <= day) && self.about.through.is_some_and(|through| day <= through)
+    /// Whether we can know every dividend of those days. They are asked for two weeks ahead, so a day on which the vendor
+    /// was down does no harm.
+    pub fn cover(&self, first: Date, last: Date) -> bool {
+        self.about.since.is_some_and(|since| since <= first)
+            && self
+                .about
+                .through
+                .is_some_and(|through| last <= through.saturating_add(AHEAD.days()))
     }
 
     /// The dollars that each share pays to those who had it before that day.
@@ -128,8 +113,8 @@ impl Dividends {
         (!dollars.is_empty()).then(|| dollars.iter().sum())
     }
 
-    /// Asks for what is new, and saves it. If the list suddenly lacks many of the open days, it takes none back, fails the
-    /// run, and the newest days stay without a whole list. That ends when those days are no longer open.
+    /// Asks for what is new, and saves it. What a list lacks is taken out. If it suddenly lacks many of the newest days,
+    /// nothing is taken out, the run fails, and the list isn't whole for them.
     pub fn update(&mut self, request: &Request, store: &Store) -> Result<(), String> {
         let Request { ask, key, today, .. } = *request;
         let first = request.first.min(today.saturating_sub(BACK.days()));
@@ -139,26 +124,18 @@ impl Dividends {
         let found = polygon::dividends(ask, key, from, today.saturating_add(AHEAD.days()))
             .map_err(|fault| fault.to_string())?;
         info!(%from, found = found.len(), "dividends");
-        let mut new: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut new = Rows::new();
         for row in found {
             new.entry((row.ex, row.symbol.clone())).or_default().push(row);
         }
-        let open = (today.saturating_sub(OPEN.days()), String::new());
-        // Ours are few among all, so they are also counted alone.
-        let short = [&|_: &str| true, request.ours]
-            .into_iter()
-            .find_map(|counts: &dyn Fn(&str) -> bool| {
-                let held = self.rows.range(&open..);
-                let held = held.filter(|((_, symbol), _)| counts(symbol));
-                let lost_of_had = held.map(|(key, rows)| {
-                    let named = new.get(key).map_or(0, Vec::len);
-                    (rows.len().saturating_sub(named), rows.len())
-                });
-                let (lost, had) = lost_of_had.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
-                lost_many(lost, had).then(|| format!("polygon has {lost} of {had} no more"))
-            });
+        let [open, newest, tomorrow] = [-OPEN, -NEW, 1].map(|days| (today.saturating_add(days.days()), String::new()));
+        let short = self.lost(&new, &newest..&tomorrow, request.ours);
         if short.is_none() {
-            self.rows.split_off(&open);
+            let older = self.lost(&new, &open..&newest, request.ours);
+            if let Some(problem) = &older {
+                warn!(problem, "it keeps the older ones");
+            }
+            self.rows.split_off(if older.is_none() { &open } else { &newest });
             self.about.since = Some(self.about.since.map_or(first, |since| since.min(first)));
             self.about.through = Some(today);
         }
@@ -173,6 +150,23 @@ impl Dividends {
         let file = self.to_parquet().map_err(|e| format!("can't make {FILE}: {e}"))?;
         store.write(FILE, file)?;
         short.map_or(Ok(()), Err)
+    }
+
+    /// Whether the new list lacks many of what we have for some days. Ours are few among all, so they are also counted
+    /// alone.
+    fn lost(&self, new: &Rows, days: Range<&(Date, String)>, ours: &dyn Fn(&str) -> bool) -> Option<String> {
+        let lost_of = |counts: &dyn Fn(&str) -> bool| {
+            let held = self.rows.range::<(Date, String), _>(days.clone());
+            let held = held.filter(|((_, symbol), _)| counts(symbol));
+            held.fold((0, 0), |(lost, had), (key, rows)| {
+                let named = new.get(key).map_or(0, Vec::len);
+                (lost + rows.len().saturating_sub(named), had + rows.len())
+            })
+        };
+        let (lost, had) = [lost_of(&|_| true), lost_of(ours)]
+            .into_iter()
+            .find(|(lost, had)| lost_many(*lost, *had))?;
+        Some(format!("polygon has {lost} of {had} no more"))
     }
 
     fn to_parquet(&self) -> Result<Bytes, FileError> {
@@ -299,8 +293,10 @@ mod tests {
             (2, None, Some(0.25))
         );
         // The file says for which days its silence means that nobody pays.
-        assert!(list.cover(FRIDAY.saturating_sub(BACK.days())) && list.cover(FRIDAY));
-        assert!(!list.cover(FRIDAY.saturating_sub(101.days())) && !list.cover(MONDAY));
+        let first = FRIDAY.saturating_sub(BACK.days());
+        assert!(list.cover(first, FRIDAY.saturating_add(AHEAD.days())));
+        assert!(!list.cover(first.yesterday().unwrap(), FRIDAY));
+        assert!(!list.cover(first, FRIDAY.saturating_add(15.days())));
     }
 
     #[test]
@@ -313,7 +309,7 @@ mod tests {
             let answer: Value = json!({"results": names.map(|name| row(&name)).collect::<Vec<_>>()});
             let (problem, list) = update(&store, FRIDAY, day, &move |_: &str| Ok(answer.clone()));
             let paid = |name: &str| list.on(FRIDAY, name).unwrap_or_default();
-            (problem, list.rows.len(), paid("OUR1"), list.cover(day))
+            (problem, list.rows.len(), paid("OUR1"), list.about.through == Some(day))
         };
         let next = MONDAY.saturating_add(1.day());
         // One pays twice.
@@ -357,6 +353,35 @@ mod tests {
         assert_eq!(
             run(later(12), &["OUR1", "OUR1", "OUR1"], 20),
             (String::new(), 61, 1.5, true)
+        );
+    }
+
+    #[test]
+    fn a_corrected_day_counts_a_dividend_twice() {
+        let (_folder, store) = desk();
+        let old = |days: i64| MONDAY.saturating_sub(days.days());
+        let run = |days: &[Date]| {
+            let row = |(n, day): (usize, &Date)| json!({"ticker": format!("S{n}"), "ex_dividend_date": day, "cash_amount": 0.5});
+            let answer: Value = json!({"results": days.iter().enumerate().map(row).collect::<Vec<_>>()});
+            let (problem, list) = update(&store, old(200), MONDAY, &move |_: &str| Ok(answer.clone()));
+            let held: Vec<Date> = list.rows.keys().map(|(day, _)| *day).collect();
+            (problem, held)
+        };
+        assert_eq!(run(&[old(40)]), (String::new(), vec![old(40)]));
+        assert_eq!(run(&[old(38)]), (String::new(), vec![old(38)]));
+        // If the older ones suddenly lack many, they stay.
+        assert_eq!(run(&[old(38), old(30), old(30), old(30)]).1.len(), 4);
+        assert_eq!(
+            run(&[old(38)]),
+            (String::new(), vec![old(38), old(30), old(30), old(30)])
+        );
+        // What is still to come doesn't hide that the newest are gone.
+        let to_come = [MONDAY.saturating_add(3.days()); 40];
+        let newest = [old(1); 3];
+        assert_eq!(run(&[&newest[..], &to_come].concat()).0, "");
+        assert_eq!(
+            run(&[&[old(40); 3][..], &to_come].concat()).0,
+            "polygon has 3 of 3 no more"
         );
     }
 
