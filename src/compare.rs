@@ -208,6 +208,7 @@ fn explain(symbol: &str, ours: &Table, theirs: &Table, adjustments: &[Adjustment
             .next()
             .is_none();
         if let [one] = group.as_slice()
+            && one.day == day
             && consecutive
             && (step / one.price - 1.0).abs() > ALLOWED
         {
@@ -439,10 +440,17 @@ mod tests {
     }
 
     #[test]
-    fn a_day_the_other_table_lacks_does_not_prove_another_size() {
+    fn a_day_missing_from_either_table_does_not_prove_another_size() {
         let ours = closes_table("GAP", &[(THURSDAY, 10.0), (FRIDAY, 5.0), (MONDAY, 5.0)]);
         let theirs = closes_table("GAP", &[(THURSDAY, 15.0), (MONDAY, 5.0)]);
-        let adjustments = [adjustment("GAP", FRIDAY, "split", 0.5)];
+        for day in [FRIDAY, MONDAY] {
+            let adjustments = [adjustment("GAP", day, "split", 0.5)];
+            assert_eq!(why(&ours, &theirs, &adjustments), None);
+        }
+
+        let ours = closes_table("GAP", &[(THURSDAY, 20.0), (MONDAY, 20.0)]);
+        let theirs = closes_table("GAP", &[(THURSDAY, 22.0), (FRIDAY, 22.0), (MONDAY, 20.0)]);
+        let adjustments = [adjustment("GAP", FRIDAY, "split", 20.0 / 21.0)];
         assert_eq!(why(&ours, &theirs, &adjustments), None);
     }
 

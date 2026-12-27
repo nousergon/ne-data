@@ -576,6 +576,7 @@ mod tests {
         assert!(read[1].state == State::Unseen);
         assert_eq!(read[2].kind, "split");
         assert_eq!(read[2].day, WEDNESDAY);
+        assert_eq!(read[2].price, 0.25);
         assert_eq!(read[2].volume, 4.0);
         assert!(read[2].state == State::Withdrawn);
     }
