@@ -286,10 +286,10 @@ mod tests {
     #[test]
     fn another_companys_prices_go_unnoted() {
         let mut events = Events::default();
-        let add = |events: &mut Events, id: &str, ours: f64, theirs: f64, splits: &[(Date, Split)]| {
+        let add = |events: &mut Events, id: &str, ours: f64, day: Date, splits: &[(Date, Split)]| {
             let days = BTreeMap::from([(THURSDAY, bar(ours, Source::Polygon))]);
             let found = Found {
-                bars: BTreeMap::from([(THURSDAY, bar(theirs, Source::Yahoo))]),
+                bars: BTreeMap::from([(day, bar(10.0, Source::Yahoo))]),
                 splits: BTreeMap::new(),
                 currency: None,
                 newest: None,
@@ -297,10 +297,12 @@ mod tests {
             let splits = splits.iter().copied().collect();
             events.add(id, &days, &splits, Ok(found)).unwrap();
         };
-        add(&mut events, "NEAR", 14.0, 10.0, &[]);
-        add(&mut events, "FAR", 16.0, 10.0, &[]);
+        add(&mut events, "NEAR", 14.0, THURSDAY, &[]);
+        add(&mut events, "FAR", 16.0, THURSDAY, &[]);
         let later = [(MONDAY, Split { from: 1.0, to: 3.0 })];
-        add(&mut events, "SPLIT", 30.0, 10.0, &later);
+        add(&mut events, "SPLIT", 30.0, THURSDAY, &later);
+        // Yahoo answers only for Monday now. Thursday's settled price is unchanged.
+        add(&mut events, "FAR", 16.0, MONDAY, &[]);
         let apart: Vec<_> = events
             .apart()
             .map(|(id, days)| (id.as_str(), days.get(&THURSDAY).copied()))
