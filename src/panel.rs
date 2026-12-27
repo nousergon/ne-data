@@ -11,16 +11,17 @@ use std::{
 };
 
 use arrow::{
-    array::{Array, BooleanArray, Date32Array, Float64Array, RecordBatch, StringArray},
-    datatypes::{Field, Schema},
+    array::{Array, AsArray, BooleanArray, Date32Array, Float64Array, RecordBatch, StringArray},
+    datatypes::{Date32Type, Field, Float64Type, Schema},
 };
 use bytes::Bytes;
 use jiff::{Timestamp, ToSpan, civil::Date};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::{
-    bar::{Bar, FileError, day_number, parquet},
+    bar::{Bar, FileError, day_number, numbered_day, parquet},
     contributions::{self, Contribution},
     members,
     past::{Adjustment, Pasts, State, Whole},
@@ -65,7 +66,7 @@ pub struct Published {
     run: String,
     pub published_at: Timestamp,
     pub prices: String,
-    adjustments: String,
+    pub adjustments: String,
     contributions: String,
     /// The index members of that moment.
     members: Option<String>,
@@ -297,6 +298,52 @@ fn prices_file(rows: &[Row], about: &About) -> Result<Bytes, FileError> {
     file(columns, about)
 }
 
+/// Reads an adjustments file back, as the panel wrote it.
+pub fn adjustments(file: Bytes) -> Result<Vec<Adjustment>, FileError> {
+    let mut rows = Vec::new();
+    for batch in ParquetRecordBatchReaderBuilder::try_new(file)?.build()? {
+        let batch = batch?;
+        let days = batch
+            .column_by_name("day")
+            .and_then(|c| c.as_primitive_opt::<Date32Type>());
+        let days = days.ok_or(FileError::Column("day"))?;
+        let text = |name| batch.column_by_name(name).and_then(|c| c.as_string_opt::<i32>());
+        let tickers = text("ticker").ok_or(FileError::Column("ticker"))?;
+        let kinds = text("kind").ok_or(FileError::Column("kind"))?;
+        let states = text("state").ok_or(FileError::Column("state"))?;
+        let number = |name| {
+            batch
+                .column_by_name(name)
+                .and_then(|c| c.as_primitive_opt::<Float64Type>())
+        };
+        let price = number("price").ok_or(FileError::Column("price"))?;
+        let volume = number("volume").ok_or(FileError::Column("volume"))?;
+        for row in 0..batch.num_rows() {
+            let day = numbered_day(days.value(row)).ok_or(FileError::Column("day"))?;
+            let kind = match kinds.value(row) {
+                "dividend" => "dividend",
+                "split" => "split",
+                _ => return Err(FileError::Column("kind")),
+            };
+            let state = match states.value(row) {
+                "applied" => State::Applied,
+                "unseen" => State::Unseen,
+                "withdrawn" => State::Withdrawn,
+                _ => return Err(FileError::Column("state")),
+            };
+            rows.push(Adjustment {
+                symbol: tickers.value(row).to_owned(),
+                day,
+                kind,
+                price: price.value(row),
+                volume: volume.value(row),
+                state,
+            });
+        }
+    }
+    Ok(rows)
+}
+
 fn adjustments_file(rows: &[Adjustment], about: &About) -> Result<Bytes, FileError> {
     let state = |row: &Adjustment| match row.state {
         State::Applied => "applied",
@@ -485,6 +532,53 @@ mod tests {
 
     fn split(symbol: &str, day: Date, from: f64, to: f64) -> Value {
         json!({"results": [{"ticker": symbol, "execution_date": day, "split_from": from, "split_to": to}]})
+    }
+
+    #[test]
+    fn an_adjustments_file_is_read_back() {
+        let rows = [
+            Adjustment {
+                symbol: "AAA".into(),
+                day: FRIDAY,
+                kind: "dividend",
+                price: 0.9,
+                volume: 1.0,
+                state: State::Applied,
+            },
+            Adjustment {
+                symbol: "AAA".into(),
+                day: MONDAY,
+                kind: "split",
+                price: 0.5,
+                volume: 2.0,
+                state: State::Unseen,
+            },
+            Adjustment {
+                symbol: "AAA".into(),
+                day: WEDNESDAY,
+                kind: "split",
+                price: 0.25,
+                volume: 4.0,
+                state: State::Withdrawn,
+            },
+        ];
+        let file = adjustments_file(&rows, &About::default()).unwrap();
+        let read = adjustments(file).unwrap();
+        assert_eq!(read.len(), 3);
+        assert_eq!(read[0].symbol, "AAA");
+        assert_eq!(read[0].day, FRIDAY);
+        assert_eq!(read[0].kind, "dividend");
+        assert_eq!(read[0].price, 0.9);
+        assert!(read[0].state == State::Applied);
+        assert_eq!(read[1].kind, "split");
+        assert_eq!(read[1].day, MONDAY);
+        assert_eq!(read[1].volume, 2.0);
+        assert!(read[1].state == State::Unseen);
+        assert_eq!(read[2].kind, "split");
+        assert_eq!(read[2].day, WEDNESDAY);
+        assert_eq!(read[2].price, 0.25);
+        assert_eq!(read[2].volume, 4.0);
+        assert!(read[2].state == State::Withdrawn);
     }
 
     #[test]
