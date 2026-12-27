@@ -181,7 +181,12 @@ impl Dividends {
             Some(format!("polygon has {lost} of {had} no more"))
         };
         let [open, newest, tomorrow] = [-OPEN, -NEW, 1].map(|days| today.saturating_add(days.days()));
-        let short = lacks_many(newest..tomorrow).or_else(|| lacks_many(tomorrow..Date::MAX));
+        // Somebody on the market pays on each trading day.
+        let recent = new.values().any(|row| (newest..tomorrow).contains(&row.ex));
+        let none = (!recent).then(|| "polygon names none of the last days".to_owned());
+        let short = none
+            .or_else(|| lacks_many(newest..tomorrow))
+            .or_else(|| lacks_many(tomorrow..Date::MAX));
         let older = lacks_many(open..newest);
         if let Some(problem) = &older {
             warn!(problem, "it keeps the older ones");
@@ -295,8 +300,17 @@ mod tests {
     }
 
     fn update(store: &Store, first: Date, today: Date, answers: &Answers) -> (String, Dividends) {
+        // Somebody else pays on each day.
+        let answers = |url: &str| {
+            let mut answer = answers(url)?;
+            let rows = answer.get_mut("results").and_then(Value::as_array_mut);
+            if let Some(rows) = rows.filter(|rows| !rows.is_empty()) {
+                rows.push(json!({"id": "NOW", "ticker": "NOW", "ex_dividend_date": today, "cash_amount": 0.1}));
+            }
+            Ok(answer)
+        };
         let request = Request {
-            ask: &Fake(answers),
+            ask: &Fake(&answers),
             key: "",
             first,
             today,
@@ -332,7 +346,7 @@ mod tests {
         };
         assert_eq!(rows[0], &first);
         assert_eq!(
-            (rows.len(), rows[1].paid, list.on(WEDNESDAY, "BRK-B")),
+            (rows.len() - 1, rows[1].paid, list.on(WEDNESDAY, "BRK-B")),
             (2, None, Some(0.25))
         );
         // The file says for which days its silence means that nobody pays.
@@ -352,7 +366,12 @@ mod tests {
             let answer: Value = json!({"results": names.map(|name| row(&name)).collect::<Vec<_>>()});
             let (problem, list) = update(&store, FRIDAY, day, &move |_: &str| Ok(answer.clone()));
             let paid = |name: &str| list.on(FRIDAY, name).unwrap_or_default();
-            (problem, list.rows.len(), paid("OUR1"), list.about.through == Some(day))
+            (
+                problem,
+                list.rows.len() - 1,
+                paid("OUR1"),
+                list.about.through == Some(day),
+            )
         };
         let next = MONDAY.saturating_add(1.day());
         // One pays twice.
@@ -363,7 +382,7 @@ mod tests {
             run(next, &[], 0),
             ("polygon named no dividend at all".into(), 64, 1.0, false)
         );
-        let problem = "polygon has 11 of 64 no more";
+        let problem = "polygon has 11 of 65 no more";
         assert_eq!(
             run(next, &["OUR1", "OUR2", "OUR3", "OUR4"], 50),
             (problem.into(), 65, 1.0, false)
@@ -404,7 +423,12 @@ mod tests {
             let row = |(n, day): (usize, &Date)| json!({"ticker": format!("S{n}"), "ex_dividend_date": day, "cash_amount": 0.5});
             let answer: Value = json!({"results": days.iter().enumerate().map(row).collect::<Vec<_>>()});
             let (problem, list) = update(&store, old(200), MONDAY, &move |_: &str| Ok(answer.clone()));
-            let held: Vec<Date> = list.rows.values().map(|row| row.ex).collect();
+            let held: Vec<Date> = list
+                .rows
+                .values()
+                .filter(|row| row.id != "NOW")
+                .map(|row| row.ex)
+                .collect();
             (problem, held)
         };
         assert_eq!(run(&[old(40)]), (String::new(), vec![old(40)]));
@@ -436,6 +460,21 @@ mod tests {
         };
         assert_eq!(equal(&["A", "B", "B"]), Some(1.0));
         assert_eq!(equal(&["C"]), Some(1.0));
+        // It has older ones only, and nothing that we have shows it.
+        let (_empty, empty) = desk();
+        let answers =
+            |_: &str| Ok(json!({"results": [{"ticker": "AAA", "ex_dividend_date": old(40), "cash_amount": 0.5}]}));
+        let request = Request {
+            ask: &Fake(&answers),
+            key: "",
+            first: MONDAY,
+            today: MONDAY,
+            now: Timestamp::UNIX_EPOCH,
+            run: "",
+            ours: &|_| true,
+        };
+        let problem = Dividends::default().update(&request, &empty).unwrap_err();
+        assert_eq!(problem, "polygon names none of the last days");
         // What is still to come doesn't hide that the newest are gone, nor the other way around.
         let to_come = [MONDAY.saturating_add(3.days()); 40];
         let newest = [old(1); 3];
@@ -443,7 +482,7 @@ mod tests {
         assert_eq!(run(&newest).0, "polygon has 40 of 40 no more");
         assert_eq!(
             run(&[&[old(40); 3][..], &to_come].concat()).0,
-            "polygon has 3 of 3 no more"
+            "polygon has 3 of 4 no more"
         );
     }
 

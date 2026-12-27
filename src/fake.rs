@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use jiff::{Timestamp, civil::Date};
+use jiff::{Timestamp, ToSpan, civil::Date};
 use serde_json::{Value, json};
 
 use crate::{
@@ -43,8 +43,13 @@ impl Ask for Fake<'_> {
         Ok(match answer {
             // If an answer isn't for that list, it names only a stock that isn't ours.
             answer if list.is_some_and(|day| answer["results"][0][day].is_null() && answer["results"] != json!([])) => {
+                // The dividends are asked for two weeks ahead.
+                let last: Option<Date> = url
+                    .split_once("date.lte=")
+                    .and_then(|(_, rest)| rest.get(..10)?.parse().ok());
+                let paid = last.map_or(FRIDAY, |last| last.saturating_sub(14.days()));
                 json!({"results": [{"ticker": "ELSE", "execution_date": FRIDAY, "split_from": 1, "split_to": 2,
-                                    "id": "ELSE", "ex_dividend_date": FRIDAY, "cash_amount": 0.1}]})
+                                    "id": "ELSE", "ex_dividend_date": paid, "cash_amount": 0.1}]})
                 .to_string()
                 .into()
             }

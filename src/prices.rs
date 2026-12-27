@@ -735,12 +735,8 @@ mod tests {
         let newest = before.saturating_add(70.days());
         let answers = |down: bool| {
             move |url: &str| {
-                if url.contains("splits") {
+                if url.contains("splits") || url.contains("dividends") {
                     return Ok(json!({}));
-                }
-                if url.contains("dividends") {
-                    return Ok(json!({"results": [
-                        {"ticker": "NEW", "ex_dividend_date": before, "cash_amount": 0.1, "currency": "USD"}]}));
                 }
                 let Some((_, day)) = url.split_once("market/stocks/") else {
                     let days = before
