@@ -7,6 +7,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 ## How it works
 
 - **Who is in an index**: `members/2026-03-06T221500Z.json`, read anew every day, with sector, industry and weight. Prices follow it: a new member has its whole past the same day, and one that left keeps its files. No list is ever written over.
+- **Who was in an index on a past day**: `members-on 2026-03-06` prints one JSON line for each member of that day, from the last list written by its end in New York.
 - **A stock is more than its ticker.** Tickers change, and are used again by other companies. `securities.json` gives each stock an id of our own, with the dates of its tickers and of its outside identifiers.
 - **One file per day**: `prices/2026-03-06.parquet`, one row per symbol. It holds the prices as they were traded that day. A later split changes nothing in it.
 - **Each file says what is wrong with it.** The metadata entry `collector` names the symbols that are missing and those on which two sources disagree. Nothing is ever filled in with another day's number.
