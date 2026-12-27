@@ -91,11 +91,14 @@ pub fn run(store: &Store, other: &Path) -> Result<(), String> {
 fn unexplained(ours: &Table, theirs: &Table, differences: &[Difference]) -> usize {
     let ours: BTreeSet<_> = ours.keys().map(|(symbol, _)| symbol).collect();
     let theirs: BTreeSet<_> = theirs.keys().map(|(symbol, _)| symbol).collect();
+    // Only rounding and a difference our adjustments fully explain take a symbol out of `unexplained`.
+    // `other size` is a hint, not proof.
+    let proven = |why: &str| why == "rounding" || (why.starts_with("they lack:") && !why.contains("other size"));
     // A close difference already implies that both tables have the symbol.
     ours.symmetric_difference(&theirs).count()
         + differences
             .iter()
-            .filter(|one| one.what == "close_raw" && one.why.is_none())
+            .filter(|one| one.what == "close_raw" && one.why.as_deref().is_none_or(|why| !proven(why)))
             .count()
 }
 
@@ -151,7 +154,8 @@ fn compare<'a>(ours: &'a Table, theirs: &'a Table, adjustments: &[Adjustment]) -
     (same, found.into_values().collect())
 }
 
-/// Why a symbol's closing prices differ, when its adjustments and the prices prove it.
+/// Why a symbol's closing prices differ, when its adjustments and the prices prove it. `other size` is only a hint,
+/// not proof, so a symbol with it still counts as unexplained.
 fn explain(symbol: &str, ours: &Table, theirs: &Table, adjustments: &[Adjustment]) -> Option<String> {
     let range = (symbol.to_owned(), Date::MIN)..=(symbol.to_owned(), Date::MAX);
     let mut common = Vec::new();
@@ -339,6 +343,15 @@ mod tests {
             why(&ours, &theirs, &adjustments).as_deref(),
             Some("other size: split 2026-03-09")
         );
+    }
+
+    #[test]
+    fn another_size_is_a_hint_and_still_counts_as_unexplained() {
+        let ours = closes_table("HINT", &[(FRIDAY, 10.0), (MONDAY, 10.0)]);
+        let theirs = closes_table("HINT", &[(FRIDAY, 15.0), (MONDAY, 10.0)]);
+        let adjustments = [adjustment("HINT", MONDAY, "split", 1.0 / 3.0)];
+        let (_, found) = compare(&ours, &theirs, &adjustments);
+        assert_eq!(unexplained(&ours, &theirs, &found), 1);
     }
 
     #[test]
