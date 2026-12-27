@@ -48,12 +48,7 @@ pub struct Securities(Vec<Security>);
 
 impl Securities {
     pub fn read(store: &Store) -> Result<Self, String> {
-        match store.read(FILE)? {
-            Some(file) => serde_json::from_slice(&file)
-                .map(Self)
-                .map_err(|e| format!("can't read {FILE}: {e}")),
-            None => Ok(Self::default()),
-        }
+        Ok(store.read_json(FILE)?.map(Self).unwrap_or_default())
     }
 
     pub fn write(&self, store: &Store) -> Result<(), String> {

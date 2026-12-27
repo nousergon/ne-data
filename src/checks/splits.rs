@@ -34,11 +34,11 @@ fn unseen(stored: &Stored) -> Result<Vec<String>, String> {
     let Some(name) = stored.store.list(PUBLISHED)?.pop() else {
         return Ok(Vec::new());
     };
-    let file = stored
+    let path = format!("{PUBLISHED}/{name}");
+    let record: Record = stored
         .store
-        .read(&format!("{PUBLISHED}/{name}"))?
+        .read_json(&path)?
         .ok_or_else(|| format!("{name} is gone"))?;
-    let record: Record = serde_json::from_slice(&file).map_err(|e| format!("can't read {PUBLISHED}/{name}: {e}"))?;
     let file = stored
         .store
         .read(&record.adjustments)?

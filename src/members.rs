@@ -91,8 +91,7 @@ impl Symbols {
 
 fn list(store: &Store, name: &str) -> Result<List, String> {
     let name = format!("{FOLDER}/{name}");
-    let file = store.read(&name)?.ok_or_else(|| format!("{name} is gone"))?;
-    serde_json::from_slice(&file).map_err(|e| format!("can't read {name}: {e}"))
+    store.read_json(&name)?.ok_or_else(|| format!("{name} is gone"))
 }
 
 /// The members of all indexes, by the last list that we have.
