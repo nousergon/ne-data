@@ -28,6 +28,9 @@ const FILE: &str = "dividends.parquet";
 /// Every request goes back so far from the last whole list. Then a correction always arrives, and what some lists lack by
 /// mistake comes back with a later one, however long the pause. Of a thousand dividends, one is paid later than this.
 const BACK: i64 = 100;
+/// So often it asks for all of them, from the first day on. So no mistake of a list stays for good, not even one in the
+/// very first.
+const ALL: i64 = 30;
 /// Only what is newer can be taken back. So what a list lacks by mistake is asked for again for as long.
 const OPEN: i64 = 50;
 /// A list that lacks many of these days fails the run. So that ends by itself.
@@ -72,6 +75,8 @@ struct About {
     /// We asked for all dividends from the first to the second of these days, by the day in `ex`.
     since: Option<Date>,
     through: Option<Date>,
+    /// When we last asked for all of them.
+    all: Option<Date>,
 }
 
 /// By day, symbol and id, because a stock can pay two on one day.
@@ -135,7 +140,8 @@ impl Dividends {
         let Request { ask, key, today, .. } = *request;
         let first = request.first.min(today.saturating_sub(BACK.days()));
         let known = self.about.since.is_some_and(|since| since <= first);
-        let through = self.about.through.filter(|_| known);
+        let lately = self.about.all.is_some_and(|day| today < day.saturating_add(ALL.days()));
+        let through = self.about.through.filter(|_| known && lately);
         let from = through.map_or(first, |day| day.saturating_sub(BACK.days()));
         let found = polygon::dividends(ask, key, from, today.saturating_add(AHEAD.days()))
             .map_err(|fault| fault.to_string())?;
@@ -189,6 +195,9 @@ impl Dividends {
         if short.is_none() {
             self.about.since = Some(self.about.since.map_or(first, |since| since.min(first)));
             self.about.through = Some(today);
+            if from <= first {
+                self.about.all = Some(today);
+            }
         }
         self.about.run = request.run.to_owned();
         self.about.written_at = request.now;
@@ -471,8 +480,10 @@ mod tests {
         let year = MONDAY.saturating_sub(365.days());
         assert_eq!(asked(year, MONDAY), year);
         assert_eq!(asked(MONDAY, MONDAY), MONDAY.saturating_sub(BACK.days()));
-        // What the lists before a pause lacked by mistake is asked for again, however long it was.
-        let later = MONDAY.saturating_add(140.days());
-        assert_eq!(asked(MONDAY, later), MONDAY.saturating_sub(BACK.days()));
+        // What the lists before a pause lacked by mistake is asked for again, however long it was, and at times all.
+        let later = MONDAY.saturating_add(29.days());
+        assert_eq!(asked(year, later), MONDAY.saturating_sub(BACK.days()));
+        assert_eq!(asked(year, later.tomorrow().unwrap()), year);
+        assert_eq!(asked(year, later.saturating_add(140.days())), year);
     }
 }
