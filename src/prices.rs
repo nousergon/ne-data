@@ -103,8 +103,9 @@ impl Prices<'_> {
             problems.extend(updated.err().map(|problem| format!("splits: {problem}")));
         }
         let recent = self.days(days);
-        let mut dividends = Dividends::read(self.store)?;
+        let mut dividends = Dividends::default();
         if let (Some(key), Some(first)) = (&self.polygon_key, recent.last()) {
+            dividends = Dividends::read(self.store)?;
             let request = Request {
                 ask: self.ask,
                 key,
