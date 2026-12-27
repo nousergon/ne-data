@@ -12,7 +12,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 - **Each file says what is wrong with it.** The metadata entry `collector` names the symbols that are missing and those on which two sources disagree. Nothing is ever filled in with another day's number.
 - **A new symbol gets its past once**: `history/{id}/{day}.parquet`, from Yahoo. A day that we had is never lost to a newer answer. When a symbol leaves your list, all its files stay.
 - **One list of splits**: `splits.json`, by Polygon. A split that the prices don't show is named and not applied.
-- **Dividends** are Polygon's, on each day.
+- **Dividends** are Polygon's: `dividends.parquet`, every one on the market since we began, with the days on which it is owed and paid. The prices take theirs from it.
 - **What Polygon lacks comes from Yahoo**: `events.json`. Polygon has no dividends of share classes such as `BF-B` and of mutual funds, and it misses some spin-offs. A split that only Yahoo names counts if the prices of both prove it.
 - **An old price can be another company's.** If nobody had a ticker for five trading days in a row, Polygon's prices from before that aren't used, because another company had it then.
 - **Readers get a computed table**: every symbol over the last 600 days, with splits and dividends taken out. It is made anew each time, so there is nothing to repair. A second file lists each adjustment.
@@ -68,10 +68,23 @@ Daily files, histories and levels:
 | `day`, `symbol` | |
 | `open`, `high`, `low`, `close`, `vwap` | As traded, in the currency of the exchange |
 | `volume` | Shares |
-| `dividend` | By Polygon's list only. Paid on each share. Who buys on this day or later doesn't get it. A list that suddenly lacks many takes none back |
+| `dividend` | From `dividends.parquet`, in dollars. Paid on each share. Who buys on this day or later doesn't get it |
 | `source` | `yahoo` is an evening price, `polygon` and `fred` are settled |
 
 A history holds what Yahoo said. The table corrects it with the splits that are known by then.
+
+Dividends, one row for each:
+
+| Column | |
+| --- | --- |
+| `day` | Who buys on this day or later doesn't get it |
+| `symbol`, `amount` | For each share |
+| `currency`, `kind` | Such as `USD`, and `recurring` or `special` |
+| `declared` | |
+| `record` | Who holds the stock at the end of this day gets it |
+| `paid` | The money comes on this day. Now and then that is before `day` |
+
+The metadata entry `collector` says for which values of `day` the list is whole: from `since` to `through`. Outside of them a missing row means nothing. If Polygon doesn't answer, or its list suddenly lacks many, `through` stays where it was, and nothing is taken back until the list has been short for ten days. An empty field is one that Polygon left empty. It lacks the dividends of share classes such as `BF-B` and of mutual funds. For those `events.json` has the amount, but not the day of payment.
 
 The table:
 

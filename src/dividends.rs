@@ -1,0 +1,343 @@
+//! Every dividend on the market since we began, in Polygon's words: how much, who gets it, and when it is paid. The
+//! prices take their dividends from here, and whoever holds a stock can tell which money has to come on a day.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use arrow::{
+    array::{Array, ArrayRef, AsArray, Date32Array, Float64Array, RecordBatch, StringArray},
+    datatypes::{DataType, Date32Type, Field, Float64Type, Schema},
+};
+use bytes::Bytes;
+use jiff::{Timestamp, ToSpan, civil::Date};
+use serde::{Deserialize, Serialize};
+use tracing::info;
+
+use crate::{
+    bar::{FileError, day_number, numbered_day, open, parquet},
+    http::Ask,
+    sources::polygon,
+    splits::lost_many,
+    store::Store,
+};
+
+const FILE: &str = "dividends.parquet";
+/// Polygon corrects and completes the last days.
+const AGAIN: i64 = 30;
+/// Now and then the money comes before the day on which the price falls.
+const AHEAD: i64 = 14;
+/// Of a thousand dividends, one is paid later than this. So the first list already has what is paid today.
+const OWED: i64 = 100;
+/// After so many days a list is believed, however short.
+const BELIEVED: i64 = 10;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dividend {
+    pub symbol: String,
+    /// Who buys on this day or later doesn't get it.
+    pub ex: Date,
+    pub amount: f64,
+    pub currency: Option<String>,
+    /// Such as `recurring` or `special`.
+    pub kind: Option<String>,
+    pub declared: Option<Date>,
+    /// Who holds the stock at the end of this day gets it.
+    pub record: Option<Date>,
+    pub paid: Option<Date>,
+}
+
+impl Dividend {
+    pub fn in_dollars(&self) -> bool {
+        self.currency.as_deref().is_none_or(|currency| currency == "USD")
+    }
+}
+
+/// It is inside the file, so a reader knows what its silence means.
+#[derive(Default, Deserialize, Serialize)]
+struct About {
+    run: String,
+    written_at: Timestamp,
+    /// We asked for all dividends from the first to the second of these days, by the day in `ex`.
+    since: Option<Date>,
+    through: Option<Date>,
+}
+
+#[derive(Default)]
+pub struct Dividends {
+    about: About,
+    /// A stock can pay two on one day.
+    rows: BTreeMap<(Date, String), Vec<Dividend>>,
+}
+
+/// Where the list comes from, and for whom.
+pub struct Request<'a> {
+    pub ask: &'a dyn Ask,
+    pub key: &'a str,
+    /// The first day whose dividends are needed.
+    pub first: Date,
+    pub today: Date,
+    pub now: Timestamp,
+    pub run: &'a str,
+    /// Whether a symbol is on our list.
+    pub ours: &'a dyn Fn(&str) -> bool,
+}
+
+impl Dividends {
+    pub fn read(store: &Store) -> Result<Self, String> {
+        match store.read(FILE)? {
+            Some(file) => Self::from_parquet(file).map_err(|e| format!("can't read {FILE}: {e}")),
+            None => Ok(Self::default()),
+        }
+    }
+
+    /// Whether we have a whole list for that day.
+    pub fn cover(&self, day: Date) -> bool {
+        self.about.since.is_some_and(|since| since <= day) && self.about.through.is_some_and(|through| day <= through)
+    }
+
+    /// The dollars that each share pays to those who had it before that day.
+    pub fn on(&self, day: Date, symbol: &str) -> Option<f64> {
+        let rows = self.rows.get(&(day, symbol.to_owned()))?;
+        let dollars: Vec<f64> = rows
+            .iter()
+            .filter(|row| row.in_dollars())
+            .map(|row| row.amount)
+            .collect();
+        (!dollars.is_empty()).then(|| dollars.iter().sum())
+    }
+
+    /// Asks for what is new, and saves it. A list that suddenly lacks many takes none back: it only adds, fails the run,
+    /// and the newest days stay without a whole list.
+    pub fn update(&mut self, request: &Request, store: &Store) -> Result<(), String> {
+        let Request { ask, key, today, .. } = *request;
+        let first = request.first.min(today.saturating_sub(OWED.days()));
+        let known = self.about.since.is_some_and(|since| since <= first);
+        let through = self.about.through.filter(|_| known);
+        let from = through.map_or(first, |day| day.saturating_sub(AGAIN.days()));
+        let found = polygon::dividends(ask, key, from, today.saturating_add(AHEAD.days()))
+            .map_err(|fault| fault.to_string())?;
+        info!(%from, found = found.len(), "dividends");
+        let mut new: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for row in found {
+            new.entry((row.ex, row.symbol.clone())).or_default().push(row);
+        }
+        // Ours are few among all, so they are also counted alone.
+        let short = [&|_: &str| true, request.ours]
+            .into_iter()
+            .find_map(|counts: &dyn Fn(&str) -> bool| {
+                let had = self
+                    .rows
+                    .range((from, String::new())..)
+                    .filter(|((_, symbol), _)| counts(symbol));
+                let had: Vec<_> = had.map(|(key, _)| key).collect();
+                let lost = had.iter().filter(|key| !new.contains_key(**key)).count();
+                lost_many(lost, had.len()).then(|| format!("polygon has {lost} of {} no more", had.len()))
+            });
+        // No fault lasts that long, so in the end the vendor means it.
+        let insists = self
+            .about
+            .through
+            .is_some_and(|day| day.saturating_add(BELIEVED.days()) < today);
+        let short = short.filter(|_| !insists);
+        if short.is_some() {
+            for (key, rows) in new {
+                self.rows.entry(key).or_insert(rows);
+            }
+        } else {
+            self.rows.split_off(&(from, String::new()));
+            self.rows.append(&mut new);
+            self.about.since = Some(self.about.since.map_or(first, |since| since.min(first)));
+            self.about.through = Some(today);
+        }
+        self.about.run = request.run.to_owned();
+        self.about.written_at = request.now;
+        let file = self.to_parquet().map_err(|e| format!("can't make {FILE}: {e}"))?;
+        store.write(FILE, file)?;
+        short.map_or(Ok(()), Err)
+    }
+
+    fn to_parquet(&self) -> Result<Bytes, FileError> {
+        let rows = || self.rows.values().flatten();
+        let text =
+            |pick: fn(&Dividend) -> Option<&str>| -> ArrayRef { Arc::new(rows().map(pick).collect::<StringArray>()) };
+        let day = |pick: fn(&Dividend) -> Option<Date>| -> ArrayRef {
+            Arc::new(rows().map(|row| pick(row).map(day_number)).collect::<Date32Array>())
+        };
+        let columns: [(&str, bool, ArrayRef); 8] = [
+            ("day", false, day(|row| Some(row.ex))),
+            ("symbol", false, text(|row| Some(&row.symbol))),
+            (
+                "amount",
+                false,
+                Arc::new(rows().map(|row| Some(row.amount)).collect::<Float64Array>()),
+            ),
+            ("currency", true, text(|row| row.currency.as_deref())),
+            ("kind", true, text(|row| row.kind.as_deref())),
+            ("declared", true, day(|row| row.declared)),
+            ("record", true, day(|row| row.record)),
+            ("paid", true, day(|row| row.paid)),
+        ];
+        let field =
+            |(name, empty, column): &(&str, bool, ArrayRef)| Field::new(*name, column.data_type().clone(), *empty);
+        let schema = Arc::new(Schema::new(columns.iter().map(field).collect::<Vec<_>>()));
+        let columns = columns.into_iter().map(|(_, _, column)| column).collect();
+        parquet(
+            &RecordBatch::try_new(schema, columns)?,
+            &serde_json::to_string(&self.about)?,
+        )
+    }
+
+    fn from_parquet(file: Bytes) -> Result<Self, FileError> {
+        let (about, batches) = open(file)?;
+        let mut list = Self {
+            about: serde_json::from_str(&about)?,
+            rows: BTreeMap::new(),
+        };
+        for batch in batches {
+            let batch = batch?;
+            let column = |name, kind: DataType| {
+                let column = batch.column_by_name(name).filter(|column| *column.data_type() == kind);
+                column.ok_or(FileError::Column(name))
+            };
+            let text = |name| Ok::<_, FileError>(column(name, DataType::Utf8)?.as_string::<i32>());
+            let day = |name| Ok::<_, FileError>(column(name, DataType::Date32)?.as_primitive::<Date32Type>());
+            let (symbol, currency, kind) = (text("symbol")?, text("currency")?, text("kind")?);
+            let (ex, declared, record, paid) = (day("day")?, day("declared")?, day("record")?, day("paid")?);
+            let amount = column("amount", DataType::Float64)?.as_primitive::<Float64Type>();
+            for row in 0..batch.num_rows() {
+                let date = |days: &Date32Array| days.is_valid(row).then(|| numbered_day(days.value(row))).flatten();
+                let word = |words: &StringArray| words.is_valid(row).then(|| words.value(row).to_owned());
+                let dividend = Dividend {
+                    symbol: symbol.value(row).into(),
+                    ex: date(ex).ok_or(FileError::Column("day"))?,
+                    amount: amount.value(row),
+                    currency: word(currency),
+                    kind: word(kind),
+                    declared: date(declared),
+                    record: date(record),
+                    paid: date(paid),
+                };
+                let key = (dividend.ex, dividend.symbol.clone());
+                list.rows.entry(key).or_default().push(dividend);
+            }
+        }
+        Ok(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::fake::*;
+
+    fn desk() -> (TempDir, Store) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        (folder, store)
+    }
+
+    fn update(store: &Store, first: Date, today: Date, answers: &Answers) -> (String, Dividends) {
+        let request = Request {
+            ask: &Fake(answers),
+            key: "",
+            first,
+            today,
+            now: Timestamp::UNIX_EPOCH,
+            run: "",
+            ours: &|symbol| symbol.starts_with("OUR"),
+        };
+        let problem = Dividends::read(store).unwrap().update(&request, store).err();
+        (problem.unwrap_or_default(), Dividends::read(store).unwrap())
+    }
+
+    #[test]
+    fn a_reader_cant_tell_which_money_comes_on_a_day() {
+        let (_folder, store) = desk();
+        let row = json!({"id": "E1", "ticker": "BRK.B", "ex_dividend_date": WEDNESDAY, "record_date": THURSDAY,
+            "pay_date": MONDAY, "declaration_date": "2026-02-02", "cash_amount": 0.25, "currency": "USD",
+            "distribution_type": "special", "frequency": 0});
+        let abroad = json!({"ticker": "BRK.B", "ex_dividend_date": WEDNESDAY, "cash_amount": 9.0, "currency": "CAD"});
+        let answers = |_: &str| Ok(json!({"results": [row, abroad]}));
+        let (problem, list) = update(&store, THURSDAY, FRIDAY, &answers);
+        assert_eq!(problem, "");
+        let rows: Vec<&Dividend> = list.rows.values().flatten().collect();
+        let first = Dividend {
+            symbol: "BRK-B".into(),
+            ex: WEDNESDAY,
+            amount: 0.25,
+            currency: Some("USD".into()),
+            kind: Some("special".into()),
+            declared: Some(jiff::civil::date(2026, 2, 2)),
+            record: Some(THURSDAY),
+            paid: Some(MONDAY),
+        };
+        assert_eq!(rows[0], &first);
+        assert_eq!(
+            (rows.len(), rows[1].paid, list.on(WEDNESDAY, "BRK-B")),
+            (2, None, Some(0.25))
+        );
+        // The file says for which days its silence means that nobody pays.
+        assert!(list.cover(FRIDAY.saturating_sub(OWED.days())) && list.cover(FRIDAY));
+        assert!(!list.cover(FRIDAY.saturating_sub(101.days())) && !list.cover(MONDAY));
+    }
+
+    #[test]
+    fn a_short_list_of_dividends_makes_the_others_losses() {
+        let (_folder, store) = desk();
+        let run = |day: Date, ours: &[&str], others: usize| {
+            let row = |name: &str| json!({"ticker": name, "ex_dividend_date": FRIDAY, "cash_amount": 0.5});
+            let others = (0..others).map(|n| format!("S{n}"));
+            let names = ours.iter().map(|name| (*name).to_owned()).chain(others);
+            let answer: Value = json!({"results": names.map(|name| row(&name)).collect::<Vec<_>>()});
+            let (problem, list) = update(&store, FRIDAY, day, &move |_: &str| Ok(answer.clone()));
+            let paid = |name: &str| list.on(FRIDAY, name).unwrap_or_default();
+            (problem, list.rows.len(), paid("OUR1"), list.cover(day))
+        };
+        let next = MONDAY.saturating_add(1.day());
+        // One pays twice.
+        let ours = ["OUR1", "OUR1", "OUR2", "OUR3"];
+        assert_eq!(run(MONDAY, &ours, 60), (String::new(), 63, 1.0, true));
+        // An empty list, one that lacks many, and one that lacks only ours. Each adds what is new, and takes nothing.
+        assert_eq!(
+            run(next, &[], 0),
+            ("polygon named no dividend at all".into(), 63, 1.0, false)
+        );
+        let problem = "polygon has 10 of 63 no more";
+        assert_eq!(
+            run(next, &["OUR1", "OUR2", "OUR3", "OUR4"], 50),
+            (problem.into(), 64, 1.0, false)
+        );
+        assert_eq!(
+            run(next, &["OUR4"], 60),
+            ("polygon has 3 of 4 no more".into(), 64, 1.0, false)
+        );
+        // A few are taken back now and then.
+        assert_eq!(run(next, &["OUR1", "OUR2", "OUR3"], 58), (String::new(), 61, 0.5, true));
+        // A list that stays short is true in the end.
+        let later = |days: i64| next.saturating_add(days.days());
+        assert_eq!(run(later(10), &["OUR1"], 20).1, 61);
+        assert_eq!(run(later(11), &["OUR1"], 20), (String::new(), 21, 0.5, true));
+    }
+
+    #[test]
+    fn a_longer_past_leaves_a_hole_that_nobody_sees() {
+        let (_folder, store) = desk();
+        let asked = |first: Date, today: Date| {
+            let url = std::sync::Mutex::new(String::new());
+            let answers = |asked: &str| {
+                *url.lock().unwrap() = asked.to_owned();
+                Ok(json!({}))
+            };
+            update(&store, first, today, &answers);
+            let url = url.into_inner().unwrap();
+            url.split_once("gte=").unwrap().1[..10].parse::<Date>().unwrap()
+        };
+        assert_eq!(asked(FRIDAY, FRIDAY), FRIDAY.saturating_sub(OWED.days()));
+        assert_eq!(asked(FRIDAY, MONDAY), FRIDAY.saturating_sub(AGAIN.days()));
+        let year = MONDAY.saturating_sub(365.days());
+        assert_eq!(asked(year, MONDAY), year);
+        assert_eq!(asked(MONDAY, MONDAY), MONDAY.saturating_sub(AGAIN.days()));
+    }
+}

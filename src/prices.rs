@@ -9,11 +9,12 @@ use tracing::{info, warn};
 use crate::{
     bar::{About, Bar, Bars, PriceFile, Rows, Source},
     config::Level,
+    dividends::{Dividends, Request},
     http::{Ask, Fault, at_once},
     members::Symbols,
     merge::{Apart, merge},
     sources::{fred, polygon, yahoo},
-    splits::{Splits, lost_many},
+    splits::Splits,
     store::Store,
 };
 
@@ -72,7 +73,7 @@ struct Draft {
     open: bool,
     /// Polygon's list for that day has come.
     listed: bool,
-    /// The last request for its dividends failed.
+    /// We have no whole list of dividends for it.
     without_dividends: bool,
 }
 
@@ -102,8 +103,22 @@ impl Prices<'_> {
             problems.extend(updated.err().map(|problem| format!("splits: {problem}")));
         }
         let recent = self.days(days);
+        let mut dividends = Dividends::read(self.store)?;
+        if let (Some(key), Some(first)) = (&self.polygon_key, recent.last()) {
+            let request = Request {
+                ask: self.ask,
+                key,
+                first: *first,
+                today: self.now.date(),
+                now: self.now.timestamp(),
+                run: self.run,
+                ours: &|symbol| self.symbols.listed.contains(symbol),
+            };
+            let updated = dividends.update(&request, self.store);
+            problems.extend(updated.err().map(|problem| format!("dividends: {problem}")));
+        }
         let older = match recent.last() {
-            Some(first) => self.unfinished(*first)?,
+            Some(first) => self.unfinished(*first, &dividends)?,
             None => Vec::new(),
         };
         let mut days = Vec::new();
@@ -120,7 +135,7 @@ impl Prices<'_> {
             done.push((day, file));
         }
         for days in days.chunks(AT_ONCE) {
-            self.complete(days, &mut gaps, &mut problems);
+            self.complete(days, &dividends, &mut gaps, &mut problems);
         }
         // By now we know every pause, so a price that was saved before we did shows.
         let wrong = done.into_iter().filter(|(day, file)| {
@@ -129,7 +144,7 @@ impl Prices<'_> {
         });
         let wrong: Vec<Date> = wrong.map(|(day, _)| day).collect();
         for days in wrong.chunks(AT_ONCE) {
-            self.complete(days, &mut gaps, &mut problems);
+            self.complete(days, &dividends, &mut gaps, &mut problems);
         }
         if problems.is_empty() {
             Ok(())
@@ -161,7 +176,7 @@ impl Prices<'_> {
     }
 
     /// Some days in a row, newest first. They are saved before the next ones begin.
-    fn complete(&self, days: &[Date], gaps: &mut Gaps, problems: &mut Vec<String>) {
+    fn complete(&self, days: &[Date], dividends: &Dividends, gaps: &mut Gaps, problems: &mut Vec<String>) {
         let before = problems.len();
         let mut drafts = Vec::new();
         for day in days {
@@ -172,7 +187,7 @@ impl Prices<'_> {
         }
         self.settle_levels(&mut drafts, problems);
         let unanswered = self.fill_gaps(&mut drafts);
-        self.add_dividends(&mut drafts, problems);
+        self.add_dividends(&mut drafts, dividends);
         let answered = unanswered.is_empty() && problems.len() == before;
         for draft in drafts {
             let day = draft.day;
@@ -198,9 +213,9 @@ impl Prices<'_> {
     }
 
     /// The weekdays before `end`, newest first, that Polygon or Yahoo may still complete: those on which a symbol lacks
-    /// what it has on another day, a price or a settled one, and those without an answer about dividends. A fund that
-    /// only Yahoo knows is no reason to ask again.
-    fn unfinished(&self, end: Date) -> Result<Vec<Date>, String> {
+    /// what it has on another day, a price or a settled one, and those whose dividends aren't what Polygon says by now. A
+    /// fund that only Yahoo knows is no reason to ask again.
+    fn unfinished(&self, end: Date, dividends: &Dividends) -> Result<Vec<Date>, String> {
         let since = self.now.date().saturating_sub(PATIENCE.days());
         let mut files = BTreeMap::new();
         for day in self.now.date().series(-1.day()).take_while(|day| *day >= since) {
@@ -222,7 +237,14 @@ impl Prices<'_> {
         };
         // A weekday without a file is a holiday, or a day that every run missed.
         let unfinished = |day: &Date| {
-            let undivided = || files.get(day).is_some_and(|file| file.about.without_dividends);
+            let undivided = || {
+                files.get(day).is_some_and(|file| {
+                    let mut settled = file.rows.iter().filter(|(_, bar)| bar.source == Source::Polygon);
+                    let differs =
+                        |((_, symbol), bar): (&(Date, String), &Bar)| bar.dividend != dividends.on(*day, symbol);
+                    file.about.without_dividends || (dividends.cover(*day) && settled.any(differs))
+                })
+            };
             let lacks = || best.iter().any(|(symbol, best)| state(*day, symbol) < *best);
             day.weekday().to_monday_one_offset() < 6 && (lacks() || undivided())
         };
@@ -363,42 +385,18 @@ impl Prices<'_> {
         failures
     }
 
-    fn add_dividends(&self, drafts: &mut [Draft], problems: &mut Vec<String>) {
-        let (Some(key), Some(first), Some(last)) = (&self.polygon_key, drafts.last(), drafts.first()) else {
+    fn add_dividends(&self, drafts: &mut [Draft], dividends: &Dividends) {
+        if self.polygon_key.is_none() {
             return;
-        };
-        if drafts.iter().all(|draft| !draft.open) {
-            return; // Nobody pays on a holiday.
         }
-        match polygon::dividends(self.ask, key, first.day, last.day) {
-            Ok(found) => {
-                // By day and symbol, those that we have.
-                let had = drafts.iter().flat_map(|draft| {
-                    let paid = draft.bars.iter().filter(|(_, bar)| bar.dividend.is_some());
-                    paid.map(|(symbol, _)| (draft.day, symbol.clone()))
-                });
-                let had: Vec<_> = had.collect();
-                let lost = had.iter().filter(|one| !found.contains_key(one)).count();
-                let short = lost_many(lost, had.len());
-                if short {
-                    problems.push(format!("dividends: polygon has {lost} of {} no more", had.len()));
-                }
-                for draft in drafts {
-                    // The next runs ask again.
-                    draft.without_dividends = short;
-                    for (symbol, bar) in &mut draft.bars {
-                        // If its list lacks the ticker, another company may have had it.
-                        let known = bar.source == Source::Polygon || !draft.listed;
-                        let paid = found.get(&(draft.day, symbol.clone())).copied();
-                        // A short list only adds one. It may also lack a part of one that we have.
-                        let kept = bar.dividend.filter(|_| short);
-                        bar.dividend = kept.or(paid.filter(|_| known));
-                    }
-                }
-            }
-            Err(fault) => {
-                problems.push(format!("dividends: {fault}"));
-                drafts.iter_mut().for_each(|draft| draft.without_dividends = true);
+        for draft in drafts {
+            // Then the next runs try again.
+            draft.without_dividends = !dividends.cover(draft.day);
+            for (symbol, bar) in &mut draft.bars {
+                // If its list of prices lacks the ticker, another company may have had it.
+                let known = bar.source == Source::Polygon || !draft.listed;
+                let paid = dividends.on(draft.day, symbol).filter(|_| known);
+                bar.dividend = paid.or(bar.dividend.filter(|_| draft.without_dividends));
             }
         }
     }
@@ -413,6 +411,7 @@ impl Prices<'_> {
             listed: _,
             without_dividends,
         } = draft;
+        let answered = answered && !without_dividends;
         let wanted = self.wanted().count().max(1) as f64;
         if !open && 1.0 - unanswered.len() as f64 / wanted >= ENOUGH {
             info!(%day, "no source has a price, so the exchange was closed");
@@ -829,84 +828,42 @@ mod tests {
     }
 
     #[test]
-    fn a_short_list_of_dividends_makes_the_others_losses() {
+    fn a_dividend_that_came_late_never_reaches_the_price() {
         let desk = Desk::new();
-        let names = ["AAA", "BBB", "CCC", "DDD"];
-        let run = |day: Date, paying: &'static [&'static str]| {
-            let answers = move |url: &str| {
-                let row = |name: &&str| json!({"ticker": name, "ex_dividend_date": FRIDAY, "cash_amount": 0.5});
-                Ok(match url {
-                    _ if url.contains("dividends") => json!({"results": paying.iter().map(row).collect::<Vec<_>>()}),
-                    _ if url.contains("splits") => json!({}),
-                    _ => polygon_answer(&names.map(|name| (name, 5.0))),
-                })
-            };
-            let problem = desk.run(&names, day.at(6, 0, 0, 0), true, &answers).err();
-            let day = desk.day(FRIDAY).unwrap();
-            let paid = day.rows.values().filter(|bar| bar.dividend == Some(0.5)).count();
-            (problem.unwrap_or_default(), paid, day.about.without_dividends)
-        };
-        // At first we have none, so nothing is gone.
-        assert!(run(MONDAY, &[]).2);
-        assert_eq!(run(MONDAY, &["AAA"]), (String::new(), 1, false));
-        let (problem, paid, again) = run(MONDAY, &[]);
-        assert!(
-            problem.contains("named no dividend at all") && paid == 1 && again,
-            "{problem}"
-        );
-        assert_eq!(run(MONDAY, &["AAA", "BBB", "CCC"]), (String::new(), 3, false));
-        // However late it is, it takes nothing back, adds what is new, and the next run asks again.
-        for day in [
-            MONDAY,
-            MONDAY.saturating_add(11.days()),
-            MONDAY.saturating_add(25.days()),
-        ] {
-            let (problem, paid, again) = run(day, &["DDD"]);
-            assert!(problem.contains("has 3 of ") && paid == 4 && again, "{problem} {paid}");
-        }
-        // One that it takes back in a whole list is gone.
-        assert_eq!(
-            run(MONDAY.saturating_add(25.days()), &["AAA", "BBB", "CCC"]),
-            (String::new(), 3, false)
-        );
-        // AAA pays twice on that day, and the short list has one of the two.
-        assert_eq!(
-            run(MONDAY, &["AAA", "AAA", "BBB", "CCC", "DDD"]),
-            (String::new(), 3, false)
-        );
-        assert_eq!(run(MONDAY, &["AAA"]).1, 3);
-    }
-
-    #[test]
-    fn a_dividend_that_nobody_could_tell_us_is_never_asked_for_again() {
-        let desk = Desk::new();
-        // BBB's price of that day comes late.
-        let answers = |down: bool, late: bool| {
+        // How many are named, and whether BBB has its price of that day by now.
+        let answers = |named: Option<usize>, late: bool| {
             move |url: &str| {
-                Ok(match url {
-                    _ if url.contains("dividends") && down => return Err(Fault::Failed("polygon", "is down".into())),
-                    _ if url.contains("dividends") && url.contains("2026-03-04") => {
-                        let row = |name| json!({"ticker": name, "ex_dividend_date": WEDNESDAY, "cash_amount": 0.5});
-                        json!({"results": [row("AAA"), row("BBB")]})
+                let row = |name| json!({"ticker": name, "ex_dividend_date": WEDNESDAY, "cash_amount": 0.5});
+                Ok(match (url, named) {
+                    _ if url.contains("splits") => json!({}),
+                    (_, None) if url.contains("dividends") => return Err(Fault::Failed("polygon", "is down".into())),
+                    (_, Some(0)) if url.contains("dividends") => json!({}),
+                    (_, Some(named)) if url.contains("dividends") => {
+                        json!({"results": (["AAA", "BBB"].map(row)[..named])})
                     }
-                    _ if url.contains("dividends") || url.contains("splits") => json!({}),
                     _ if url.contains("chart") => yahoo_answer(&[], json!({})),
                     _ if late && url.contains("2026-03-04") => polygon_answer(&[("AAA", 5.0)]),
                     _ => polygon_answer(&[("AAA", 5.0), ("BBB", 5.0)]),
                 })
             }
         };
-        let run = |day: Date, down, late| {
-            let _ = desk.run_days(&["AAA", "BBB"], day.at(6, 0, 0, 0), true, &answers(down, late), 1);
-            let mut held = desk.day(WEDNESDAY).unwrap().rows;
-            let mut paid = |name: &str| held.remove(&(WEDNESDAY, name.to_owned())).and_then(|bar| bar.dividend);
-            (paid("AAA"), paid("BBB"))
+        let run = |day: Date, named, late| {
+            let _ = desk.run_days(&["AAA", "BBB"], day.at(6, 0, 0, 0), true, &answers(named, late), 1);
+            let held = desk.day(WEDNESDAY).unwrap();
+            let paid = |name: &str| {
+                held.rows
+                    .get(&(WEDNESDAY, name.to_owned()))
+                    .and_then(|bar| bar.dividend)
+            };
+            (paid("AAA"), paid("BBB"), held.about.without_dividends)
         };
-        assert_eq!(run(THURSDAY, true, true), (None, None));
+        assert_eq!(run(THURSDAY, None, true), (None, None, true));
         // From here on it isn't one of the days asked for.
-        assert_eq!(run(FRIDAY, false, true), (Some(0.5), None));
-        assert_eq!(run(MONDAY, true, false), (Some(0.5), None));
-        // Every price of that day is there.
-        assert_eq!(run(MONDAY, false, false), (Some(0.5), Some(0.5)));
+        assert_eq!(run(FRIDAY, Some(0), true), (None, None, false));
+        assert_eq!(run(FRIDAY, Some(2), true), (Some(0.5), None, false));
+        // The price comes when nobody can name the dividends, but by then we know them.
+        assert_eq!(run(MONDAY, None, false), (Some(0.5), Some(0.5), false));
+        // One is taken back when every price of that day is there.
+        assert_eq!(run(MONDAY, Some(1), false), (Some(0.5), None, false));
     }
 }
