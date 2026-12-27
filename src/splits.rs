@@ -96,21 +96,10 @@ pub fn lost_many(lost: usize, had: usize) -> bool {
     lost > 2 && lost * 10 > had
 }
 
-/// Whether a list counts, also as the proof that something is gone. One that isn't whole counts only when all others for
-/// so many days weren't either: no fault lasts that long, so then the vendor means it.
-pub fn believed(short_since: &mut Option<Date>, short: bool, today: Date) -> bool {
-    let since = short.then(|| short_since.unwrap_or(today));
-    *short_since = since.filter(|since| since.saturating_add(BELIEVED.days()) >= today);
-    short_since.is_none()
-}
-
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Splits {
     /// We have asked for every split up to this day.
     through: Option<Date>,
-    /// Since then every list lacked many.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    short_since: Option<Date>,
     by_symbol: BTreeMap<String, BTreeMap<Date, Split>>,
     /// The vendor named them once and no longer does.
     withdrawn: BTreeMap<String, BTreeMap<Date, Split>>,
@@ -148,8 +137,12 @@ impl Splits {
             .flat_map(|(symbol, days)| days.range(from..).map(move |(day, _)| (symbol, *day)));
         let held: Vec<_> = held.collect();
         let lost = held.iter().filter(|one| !named.contains(one)).count();
-        if !believed(&mut self.short_since, lost_many(lost, held.len()), today) {
-            self.write(store)?;
+        // No fault lasts that long, so in the end the vendor means it. This is before the last list is too old for our
+        // tables.
+        let insists = self
+            .through
+            .is_some_and(|day| day.saturating_add(BELIEVED.days()) < today);
+        if lost_many(lost, held.len()) && !insists {
             return Err(format!(
                 "polygon has {lost} of {} no more, so the last list stays",
                 held.len()
@@ -172,10 +165,6 @@ impl Splits {
         self.by_symbol.retain(|_, days| !days.is_empty());
         self.withdrawn.retain(|_, days| !days.is_empty());
         self.through = Some(today);
-        self.write(store)
-    }
-
-    fn write(&self, store: &Store) -> Result<(), String> {
         let file = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         store.write(FILE, file.into())
     }
@@ -225,27 +214,24 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
         let splits = RefCell::new(Splits::default());
-        let ask = |today: Date, count: usize| {
+        let ask = |count: usize| {
             let row = |n| json!({"ticker": format!("S{n}"), "execution_date": FRIDAY, "split_from": 1, "split_to": 2});
             let answer = json!({"results": (0..count).map(row).collect::<Vec<_>>()});
             let answers = |_: &str| Ok(answer.clone());
             let mut splits = splits.borrow_mut();
-            let result = splits.update(&Fake(&answers), "", &store, WEDNESDAY, today);
+            let result = splits.update(&Fake(&answers), "", &store, WEDNESDAY, MONDAY);
             (result.is_ok(), splits.by_symbol.len(), splits.withdrawn.len())
         };
-        assert_eq!(ask(MONDAY, 40), (true, 40, 0));
-        assert_eq!(ask(MONDAY, 0), (false, 40, 0));
-        // After two weeks without an answer the first short one isn't yet the truth.
-        let later = |days: i64| MONDAY.saturating_add(days.days());
-        assert_eq!(ask(later(14), 35), (false, 40, 0));
+        assert_eq!(ask(40), (true, 40, 0));
+        assert_eq!(ask(0), (false, 40, 0));
+        assert_eq!(ask(35), (false, 40, 0));
         // A few are taken back now and then, and one can return.
-        assert_eq!(ask(later(15), 37), (true, 37, 3));
-        assert_eq!(ask(later(16), 38), (true, 38, 2));
+        assert_eq!(ask(37), (true, 37, 3));
+        assert_eq!(ask(38), (true, 38, 2));
         // A list that stays short is true in the end, but an empty one never is.
-        assert_eq!(ask(later(17), 20), (false, 38, 2));
-        *splits.borrow_mut() = Splits::read(&store).unwrap();
-        assert_eq!(ask(later(27), 20), (false, 38, 2));
-        assert_eq!(ask(later(28), 0), (false, 38, 2));
-        assert_eq!(ask(later(28), 20), (true, 20, 20));
+        let through = MONDAY.saturating_sub(11.days());
+        splits.borrow_mut().through = Some(through);
+        assert_eq!(ask(0), (false, 38, 2));
+        assert_eq!(ask(20), (true, 20, 20));
     }
 }

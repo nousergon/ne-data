@@ -16,13 +16,15 @@ use crate::{
     bar::{FileError, PriceFile, day_number, numbered_day, open, parquet},
     http::Ask,
     sources::polygon,
-    splits::{believed, lost_many},
+    splits::lost_many,
     store::Store,
 };
 
 const FILE: &str = "dividends.parquet";
 /// Polygon corrects and completes the last days. This is less than the time for which the prices look for a change.
 const AGAIN: i64 = 20;
+/// Only what is newer can be taken back. So if a list lacks one by mistake, there are days enough to get it again.
+const OPEN: i64 = 10;
 /// Now and then the money comes before the day on which the price falls.
 const AHEAD: i64 = 14;
 /// Of a thousand dividends, one is paid later than this. So the first list already has what is paid today.
@@ -57,9 +59,6 @@ struct About {
     /// We asked for all dividends from the first to the second of these days, by the day in `ex`.
     since: Option<Date>,
     through: Option<Date>,
-    /// Since then every list lacked many.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    short_since: Option<Date>,
 }
 
 #[derive(Default)]
@@ -129,8 +128,8 @@ impl Dividends {
         (!dollars.is_empty()).then(|| dollars.iter().sum())
     }
 
-    /// Asks for what is new, and saves it. A list that suddenly lacks many takes none back: it only adds, fails the run,
-    /// and the newest days stay without a whole list.
+    /// Asks for what is new, and saves it. If the list suddenly lacks many of the open days, it takes none back, fails the
+    /// run, and the newest days stay without a whole list. That ends when those days are no longer open.
     pub fn update(&mut self, request: &Request, store: &Store) -> Result<(), String> {
         let Request { ask, key, today, .. } = *request;
         let first = request.first.min(today.saturating_sub(OWED.days()));
@@ -144,11 +143,12 @@ impl Dividends {
         for row in found {
             new.entry((row.ex, row.symbol.clone())).or_default().push(row);
         }
+        let open = (today.saturating_sub(OPEN.days()), String::new());
         // Ours are few among all, so they are also counted alone.
         let short = [&|_: &str| true, request.ours]
             .into_iter()
             .find_map(|counts: &dyn Fn(&str) -> bool| {
-                let held = self.rows.range((from, String::new())..);
+                let held = self.rows.range(&open..);
                 let held = held.filter(|((_, symbol), _)| counts(symbol));
                 let lost_of_had = held.map(|(key, rows)| {
                     let named = new.get(key).map_or(0, Vec::len);
@@ -157,25 +157,22 @@ impl Dividends {
                 let (lost, had) = lost_of_had.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
                 lost_many(lost, had).then(|| format!("polygon has {lost} of {had} no more"))
             });
-        let believed = believed(&mut self.about.short_since, short.is_some(), today);
-        if believed {
-            self.rows.split_off(&(from, String::new()));
-            self.rows.append(&mut new);
+        if short.is_none() {
+            self.rows.split_off(&open);
             self.about.since = Some(self.about.since.map_or(first, |since| since.min(first)));
             self.about.through = Some(today);
-        } else {
-            for (key, rows) in new {
-                let held = self.rows.entry(key).or_default();
-                if rows.len() > held.len() {
-                    *held = rows;
-                }
+        }
+        for (key, rows) in new {
+            let held = self.rows.entry(key).or_default();
+            if rows.len() >= held.len() {
+                *held = rows;
             }
         }
         self.about.run = request.run.to_owned();
         self.about.written_at = request.now;
         let file = self.to_parquet().map_err(|e| format!("can't make {FILE}: {e}"))?;
         store.write(FILE, file)?;
-        short.filter(|_| !believed).map_or(Ok(()), Err)
+        short.map_or(Ok(()), Err)
     }
 
     fn to_parquet(&self) -> Result<Bytes, FileError> {
@@ -346,10 +343,18 @@ mod tests {
         assert_eq!(run(next, &twice, 58), (String::new(), 61, 1.0, true));
         let problem = "polygon has 3 of 6 no more";
         assert_eq!(run(next, &twice[..3], 58), (problem.into(), 61, 1.0, true));
-        // A list that stays short is true in the end.
-        let later = |days: i64| next.saturating_add(days.days());
-        assert_eq!(run(later(10), &["OUR1"], 20).1, 61);
-        assert_eq!(run(later(11), &["OUR1"], 20), (String::new(), 21, 0.5, true));
+        // The last day on which this one is open, and the next. Then it stays, whatever the list says, and the run is well
+        // again. A corrected one still counts.
+        let later = |days: i64| FRIDAY.saturating_add(days.days());
+        assert_eq!(
+            run(later(10), &["OUR1"], 58),
+            ("polygon has 5 of 6 no more".into(), 61, 1.0, false)
+        );
+        assert_eq!(run(later(11), &["OUR1"], 20), (String::new(), 61, 1.0, true));
+        assert_eq!(
+            run(later(12), &["OUR1", "OUR1", "OUR1"], 20),
+            (String::new(), 61, 1.5, true)
+        );
     }
 
     #[test]
