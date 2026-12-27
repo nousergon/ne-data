@@ -156,7 +156,7 @@ fn explain(symbol: &str, ours: &Table, theirs: &Table, adjustments: &[Adjustment
     let range = (symbol.to_owned(), Date::MIN)..=(symbol.to_owned(), Date::MAX);
     let mut common = Vec::new();
     let mut rounding = true;
-    for (key, values) in ours.range(range.clone()) {
+    for (key, values) in ours.range(range) {
         let Some(other) = theirs.get(key) else {
             continue;
         };
@@ -169,14 +169,11 @@ fn explain(symbol: &str, ours: &Table, theirs: &Table, adjustments: &[Adjustment
         rounding &= (ours - theirs).abs() <= ROUNDING + f64::EPSILON * ours.abs().max(theirs.abs());
         common.push((key.1, ours / theirs));
     }
-    let &(last, ratio) = common.last()?;
+    let &(_, ratio) = common.last()?;
     if rounding {
         return Some("rounding".into());
     }
-    if ours.range(range.clone()).next_back()?.0.1 != last
-        || theirs.range(range).next_back()?.0.1 != last
-        || (ratio - 1.0).abs() > ALLOWED
-    {
+    if (ratio - 1.0).abs() > ALLOWED {
         return None;
     }
     let by_day: BTreeMap<Date, Vec<&Adjustment>> = adjustments
@@ -374,6 +371,20 @@ mod tests {
         let ours = closes_table("RND", &[(WEDNESDAY, 1.010)]);
         let theirs = closes_table("RND", &[(WEDNESDAY, 1.005)]);
         assert_eq!(why(&ours, &theirs, &[]).as_deref(), Some("rounding"));
+    }
+
+    #[test]
+    fn an_extra_day_does_not_hide_a_proven_reason() {
+        let ours = closes_table(
+            "EXTRA",
+            &[(WEDNESDAY, 9.0), (THURSDAY, 10.0), (FRIDAY, 10.0), (MONDAY, 10.0)],
+        );
+        let theirs = closes_table("EXTRA", &[(WEDNESDAY, 10.0), (THURSDAY, 10.0), (FRIDAY, 10.0)]);
+        let adjustments = [adjustment("EXTRA", THURSDAY, "dividend", 0.9)];
+        assert_eq!(
+            why(&ours, &theirs, &adjustments).as_deref(),
+            Some("they lack: dividend 2026-03-05")
+        );
     }
 
     #[test]
