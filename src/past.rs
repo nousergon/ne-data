@@ -215,7 +215,17 @@ impl Pasts<'_> {
                 bar.dividend = dividends.on(day, &symbol).filter(|_| known);
                 if !self.levels.contains(&symbol) {
                     let id = self.symbols.securities.id(&symbol, day);
-                    collected.entry(id).or_default().insert(day, bar);
+                    let taken = collected.get(&id).is_some_and(|days| days.contains_key(&day));
+                    if !taken
+                        || self
+                            .symbols
+                            .securities
+                            .names(&id)
+                            .iter()
+                            .any(|name| name.ticker == symbol && name.on(day))
+                    {
+                        collected.entry(id).or_default().insert(day, bar);
+                    }
                 }
             }
         }
