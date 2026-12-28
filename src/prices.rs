@@ -498,6 +498,30 @@ mod tests {
             prices.collect(days)
         }
 
+        fn run_with_levels(
+            &self,
+            symbols: &[&str],
+            levels: &BTreeMap<String, Level>,
+            at: jiff::civil::DateTime,
+            answers: &Answers,
+        ) -> Result<(), String> {
+            let prices = Prices {
+                ask: &Fake(answers),
+                store: &self.store,
+                symbols: &Symbols {
+                    listed: symbols.iter().map(|s| (*s).to_owned()).collect(),
+                    ..Symbols::default()
+                },
+                levels,
+                polygon_key: None,
+                fred_key: Some(String::new()),
+                start: WEDNESDAY,
+                now: at.in_tz("America/New_York").unwrap(),
+                run: "test",
+            };
+            prices.collect(2)
+        }
+
         fn day(&self, day: Date) -> Option<PriceFile> {
             let file = self.store.read(&file_name(day)).unwrap()?;
             Some(PriceFile::from_parquet(file).unwrap())
@@ -779,6 +803,71 @@ mod tests {
         desk.run(&["BBB"], MONDAY.at(19, 0, 0, 0), false, &answers).unwrap();
         assert_eq!(desk.day(FRIDAY).unwrap().rows.len(), 2);
         assert_eq!(desk.day(MONDAY).unwrap().rows.len(), 1);
+    }
+
+    #[test]
+    fn a_rate_fills_a_trading_day_but_opens_no_holiday() {
+        let levels = BTreeMap::from([(
+            "RATE".to_owned(),
+            Level {
+                yahoo: None,
+                fred: Some("RATE".into()),
+            },
+        )]);
+        let answers = |url: &str| {
+            if url.contains("api.stlouisfed.org") {
+                return Ok(json!({"observations": [
+                    {"date": THURSDAY, "value": "10"},
+                    {"date": FRIDAY, "value": "11"}
+                ]}));
+            }
+            Ok(yahoo_answer(&[(THURSDAY, 5.0)], json!({})))
+        };
+        let evening = FRIDAY.at(19, 0, 0, 0);
+        let desk = Desk::new();
+        desk.run_with_levels(&["AAA"], &levels, evening, &answers).unwrap();
+        let day = desk.day(THURSDAY).unwrap();
+        assert_eq!(
+            day.rows
+                .iter()
+                .map(|((_, name), bar)| (name.as_str(), bar.close, bar.source))
+                .collect::<Vec<_>>(),
+            [("AAA", 5.0, Source::Yahoo), ("RATE", 10.0, Source::Fred)]
+        );
+        assert_eq!(desk.day(FRIDAY), None);
+
+        let desk = Desk::new();
+        desk.run_with_levels(&[], &levels, evening, &answers).unwrap();
+        let day = desk.day(FRIDAY).unwrap();
+        assert_eq!(day.rows.len(), 1);
+        assert_eq!(day.rows[&(FRIDAY, "RATE".to_owned())].close, 11.0);
+    }
+
+    #[test]
+    fn a_rate_that_fails_keeps_the_stock_and_fails_the_run() {
+        let desk = Desk::new();
+        let levels = BTreeMap::from([(
+            "RATE".to_owned(),
+            Level {
+                yahoo: None,
+                fred: Some("RATE".into()),
+            },
+        )]);
+        let answers = |url: &str| {
+            if url.contains("api.stlouisfed.org") {
+                Err(Fault::Failed("fred", "answered 500".into()))
+            } else {
+                Ok(yahoo_answer(&[(THURSDAY, 5.0)], json!({})))
+            }
+        };
+        let problem = desk
+            .run_with_levels(&["AAA"], &levels, FRIDAY.at(19, 0, 0, 0), &answers)
+            .unwrap_err();
+        assert!(problem.contains("RATE"), "{problem}");
+        assert_eq!(
+            desk.day(THURSDAY).unwrap().rows[&(THURSDAY, "AAA".to_owned())].close,
+            5.0
+        );
     }
 
     #[test]
