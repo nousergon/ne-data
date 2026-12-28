@@ -7,17 +7,17 @@ use crate::{config::Config, members::Symbols, store::Store};
 
 mod corrected;
 mod filings;
-mod freshness;
+pub(crate) mod freshness;
 mod holdings;
-mod levels;
+pub(crate) mod levels;
 mod members;
-mod missed_day;
-mod missing;
+pub(crate) mod missed_day;
+pub(crate) mod missing;
 mod news;
-mod portfolio;
-mod register;
-mod splits;
-mod strangers;
+pub(crate) mod portfolio;
+pub(crate) mod register;
+pub(crate) mod splits;
+pub(crate) mod strangers;
 
 pub struct Stored<'a> {
     pub store: &'a Store,
