@@ -344,9 +344,12 @@ mod tests {
         assert_eq!(register.companies(), [10, 20].into());
         assert_eq!(register.id("OLD", THURSDAY), "OLD");
         assert_eq!(register.id("NEW", FRIDAY), "OLD");
+        let joined = serde_json::json!({
+            "since": "2026-03-04", "dividends": {}, "splits": {}, "apart": {}, "joined": ["NEW"]
+        });
         assert_eq!(
             serde_json::to_value(Events::read(&store, &register).unwrap()).unwrap(),
-            serde_json::json!({"OLD": held, "TYPO": held})
+            serde_json::json!({"OLD": joined, "TYPO": held})
         );
         // A second run has no left id to join, and writes nothing.
         collect(&Fake(&down), &store, &indexes, &same, Timestamp::UNIX_EPOCH, "test").unwrap();

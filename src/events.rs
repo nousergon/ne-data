@@ -93,6 +93,9 @@ struct Security {
     splits: BTreeMap<Date, Named>,
     /// Polygon's closing prices that are another company's than Yahoo's.
     apart: BTreeMap<Date, f64>,
+    /// The retired ids whose answer is in this one.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    joined: BTreeSet<String>,
 }
 
 /// By our id.
@@ -116,13 +119,26 @@ impl Events {
 
     /// Keeps the answer of `id` where both have one, but asks again from the start of the longer past.
     fn join(&mut self, former: &str, id: &str) {
-        let Some(mut moved) = self.0.remove(former) else { return };
+        if self.0.get(id).is_some_and(|security| security.joined.contains(former)) {
+            return;
+        }
+        let Some(mut moved) = self.0.remove(former) else {
+            if let Some(kept) = self.0.get_mut(id) {
+                kept.joined.insert(former.to_owned());
+                kept.since = Date::MAX;
+            }
+            return;
+        };
+        let mut joined = std::mem::take(&mut moved.joined);
+        joined.insert(former.to_owned());
         if let Some(kept) = self.0.remove(id) {
             moved.since = moved.since.max(kept.since);
             moved.dividends.extend(kept.dividends);
             moved.splits.extend(kept.splits);
             moved.apart.extend(kept.apart);
+            joined.extend(kept.joined);
         }
+        moved.joined = joined;
         self.0.insert(id.to_owned(), moved);
     }
 
@@ -156,6 +172,7 @@ impl Events {
             dividends: BTreeMap::new(),
             splits: BTreeMap::new(),
             apart: BTreeMap::new(),
+            joined: BTreeSet::new(),
         });
         ours.since = ours.since.min(first);
         ours.splits.retain(|on, _| on <= begin || on > end);
@@ -291,6 +308,7 @@ mod tests {
             dividends: [(day, paid)].into(),
             splits: [(day, named)].into(),
             apart: [(day, amount)].into(),
+            joined: BTreeSet::new(),
         }
     }
 
@@ -353,6 +371,44 @@ mod tests {
             events.from("OLD", WEDNESDAY, today),
             WEDNESDAY.saturating_sub(EARLIER.days())
         );
+    }
+
+    #[test]
+    fn a_retired_id_without_an_entry_does_not_hide_the_past() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let mut register = Securities::default();
+        register.see("OLD", &["1".into()], false, WEDNESDAY).unwrap();
+        register.see("NEW", &["2".into()], false, THURSDAY).unwrap();
+        register.join(&[("OLD".into(), "NEW".into())].into()).unwrap();
+        let mut events = Events::default();
+        events.0.insert("NEW".into(), recorded(WEDNESDAY, 2.0));
+        events.write(&store).unwrap();
+
+        let mut events = Events::read(&store, &register).unwrap();
+        let today = THURSDAY.saturating_add(100.days());
+        assert_eq!(
+            events.from("NEW", THURSDAY, today),
+            THURSDAY.saturating_sub(EARLIER.days())
+        );
+        let days = BTreeMap::from([(THURSDAY, bar(10.0, Source::Polygon))]);
+        let found = Found {
+            bars: BTreeMap::from([(THURSDAY, bar(10.0, Source::Yahoo))]),
+            splits: BTreeMap::new(),
+            currency: None,
+            newest: None,
+        };
+        events.add("NEW", &days, &BTreeMap::new(), Ok(found)).unwrap();
+        events.write(&store).unwrap();
+
+        let events = Events::read(&store, &register).unwrap();
+        assert_eq!(
+            events.from("NEW", THURSDAY, today),
+            today.saturating_sub(AGAIN.days()).saturating_sub(EARLIER.days())
+        );
+        let mut second = BTreeMap::from([(WEDNESDAY, bar(10.0, Source::Polygon))]);
+        events.add_dividends("NEW", &mut second, &BTreeMap::new());
+        assert_eq!(second[&WEDNESDAY].dividend, Some(2.0));
     }
 
     #[test]
