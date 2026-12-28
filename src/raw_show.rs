@@ -31,9 +31,7 @@ struct Listing<'a> {
 /// Prints the newest answer whose address contains `url`, byte for byte, or lists every match.
 pub fn run(store: &Store, day: Date, url: &str, list: bool) -> Result<(), String> {
     let matches = matching(store, day, url)?;
-    if matches.is_empty() {
-        return Err(format!("no answer of {day} has an address that contains {url:?}"));
-    }
+    let newest = matches.last().ok_or_else(|| format!("no matching answer on {day}"))?;
     let stdout = io::stdout();
     let mut out = stdout.lock();
     if list {
@@ -41,9 +39,6 @@ pub fn run(store: &Store, day: Date, url: &str, list: bool) -> Result<(), String
             writeln!(out, "{}", listing(answer)?).map_err(|e| e.to_string())?;
         }
     } else {
-        let Some(newest) = matches.last() else {
-            return Err(format!("no answer of {day} has an address that contains {url:?}"));
-        };
         out.write_all(&newest.body).map_err(|e| e.to_string())?;
     }
     out.flush().map_err(|e| e.to_string())
@@ -188,8 +183,12 @@ mod tests {
         assert_eq!(matches.len(), 3);
         assert_eq!(matches.last().unwrap().body.as_ref(), sent);
         assert_ne!(matches.last().unwrap().body.as_ref(), br#"{"price":1.0}"#);
-        assert!(matching(&store, day, "XYZ").unwrap().is_empty());
-        assert!(run(&store, day, "XYZ", false).is_err());
+
+        let url = "https://example.com/quote?symbol=ABC&apiKey=private";
+        for list in [false, true] {
+            let error = run(&store, day, url, list).unwrap_err();
+            assert_eq!(error, "no matching answer on 2026-03-06");
+        }
     }
 
     #[test]

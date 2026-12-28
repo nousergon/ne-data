@@ -98,7 +98,7 @@ enum Job {
         /// Part of the address to match.
         #[arg(long)]
         url: String,
-        /// List each match instead of printing the newest answer.
+        /// Print one JSON line per match with time, source, address and size in bytes.
         #[arg(long)]
         list: bool,
     },
