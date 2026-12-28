@@ -1,7 +1,7 @@
 use std::{error::Error, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
-use jiff::Timestamp;
+use jiff::{Timestamp, civil::Date};
 use tracing::{Subscriber, error, info, info_span};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
@@ -22,6 +22,7 @@ mod holdings;
 mod http;
 mod levels;
 mod members;
+mod members_on;
 mod merge;
 mod news;
 mod panel;
@@ -50,6 +51,11 @@ struct Command {
 enum Job {
     /// Read who is in each index today.
     Members,
+    /// Print who was in each index on a past day, one JSON line per member. It only reads.
+    MembersOn {
+        /// The day in New York, such as `2026-03-06`.
+        day: Date,
+    },
     /// Complete the last days of prices, one file a day. Safe to run at any time.
     Prices {
         #[arg(long, default_value_t = 5)]
@@ -98,6 +104,9 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     if let Job::Published { at } = &command.job {
         return published::run(&store, *at).map_err(Into::into);
     }
+    if let Job::MembersOn { day } = &command.job {
+        return members_on::run(&store, *day).map_err(Into::into);
+    }
     let portfolio = portfolio::Portfolio::read(&store, config.portfolio.as_ref())?;
     let mut others = portfolio::symbols(&store, &config.symbols)?;
     others.extend(portfolio.home.iter().cloned());
@@ -127,6 +136,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     };
     let done = match &command.job {
         Job::Members => members::collect(&ask, &store, &config.indexes, &config.same, now.timestamp(), id),
+        Job::MembersOn { day } => members_on::run(&store, *day),
         Job::Prices { days } => {
             let prices = prices::Prices {
                 ask: &ask,
@@ -249,7 +259,7 @@ fn start(command: &Command) -> ExitCode {
 
 fn main() -> ExitCode {
     let command = Command::parse();
-    if matches!(&command.job, Job::Published { .. }) {
+    if matches!(&command.job, Job::Published { .. } | Job::MembersOn { .. }) {
         tracing::subscriber::with_default(json_log(io::stderr), || start(&command))
     } else {
         tracing::subscriber::with_default(json_log(io::stdout), || start(&command))

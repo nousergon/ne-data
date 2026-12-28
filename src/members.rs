@@ -15,7 +15,7 @@ use crate::{
     store::Store,
 };
 
-const FOLDER: &str = "members";
+pub const FOLDER: &str = "members";
 /// The prices of a stock that left are collected for so many more days, because somebody may still hold it.
 const FAREWELL: i64 = 60;
 /// An index changes a few members at a time. A list that lost more than this is a broken file.
@@ -38,13 +38,13 @@ pub struct Member {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-struct List {
+pub struct List {
     run: String,
     written_at: Timestamp,
     joined: Vec<String>,
     left: Vec<String>,
     without_sector: Vec<String>,
-    members: Vec<Member>,
+    pub members: Vec<Member>,
 }
 
 #[derive(Default)]
@@ -89,7 +89,7 @@ impl Symbols {
     }
 }
 
-fn list(store: &Store, name: &str) -> Result<List, String> {
+pub fn list(store: &Store, name: &str) -> Result<List, String> {
     let name = format!("{FOLDER}/{name}");
     store.read_json(&name)?.ok_or_else(|| format!("{name} is gone"))
 }
