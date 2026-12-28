@@ -7,6 +7,7 @@ One row per module. A new module adds its row.
 | `src/main.rs` | The commands, one JSON log line per key step with the run id, and exit 1 on failure |
 | `src/config.rs` | The settings file, and finding a key without storing it |
 | `src/members.rs` | Who is on our list, who joined or left, and when a list is broken |
+| `src/members_on.rs` | Choosing the last list by the UTC time in its filename and the end of the requested day in New York |
 | `src/securities.rs` | Our own id for each security, and the tickers, identifiers and companies it had, with dates |
 | `src/prices.rs` | The job that completes the last days of prices, and when a day is good enough |
 | `src/merge.rs` | Which of two prices for the same symbol and day we keep |
@@ -30,7 +31,6 @@ One row per module. A new module adds its row.
 | `src/bar.rs` | One symbol's day, and the file that holds many of them |
 | `src/sources/` | One file per vendor: its address, and its answer as what we keep. `sec.rs` asks, and `xbrl.rs` and `thirteen_f.rs` read its two kinds of files |
 | `src/raw.rs` | Keeping every vendor's answer as it came, unless the vendor itself keeps it for ever |
-| `src/raw_show.rs` | Reading saved answers across all runs of a day to print the newest match or list them all |
 | `src/http.rs` | Asking, trying again, and errors that can't hold a key |
 | `src/fake.rs` | The internet, for tests |
 | `src/store.rs` | Reading and replacing files in a folder or in S3, and refusing to overwrite another run's work |

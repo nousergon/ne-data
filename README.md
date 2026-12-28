@@ -7,6 +7,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 ## How it works
 
 - **Who is in an index**: `members/2026-03-06T221500Z.json`, read anew every day, with sector, industry and weight. Prices follow it: a new member has its whole past the same day, and one that left keeps its files. No list is ever written over.
+- **Who was in an index on a past day**: `members-on 2026-03-06` reads only the last list written by the end of that day in New York and prints one JSON line per member.
 - **A stock is more than its ticker.** Tickers change, and are used again by other companies. `securities.json` gives each stock an id of our own, with the dates of its tickers and of its outside identifiers.
 - **One file per day**: `prices/2026-03-06.parquet`, one row per symbol. It holds the prices as they were traded that day. A later split changes nothing in it.
 - **Each file says what is wrong with it.** The metadata entry `collector` names the symbols that are missing and those on which two sources disagree. Nothing is ever filled in with another day's number.
@@ -17,7 +18,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 - **An old price can be another company's.** If nobody had a ticker for five trading days in a row, Polygon's prices from before that aren't used, because another company had it then.
 - **Readers get a computed table**: every symbol over the last 600 days, with splits and dividends taken out. It is made anew each time, so there is nothing to repair. A second file lists each adjustment.
 - **Only good tables are published.** A finished table gets the next numbered record in `panel/published/`. The record with the highest number names the files to read. If too much is missing there is no new record, and readers keep the last good table. Tables and records are never changed, so you can always see what was in use at some moment. `published --at 2026-03-06T21:00:00Z` prints that record; without `--at` it prints the newest.
-- **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when. `ne-data raw 2026-03-06 --url ABC` prints the newest answer whose address contains `ABC`, byte for byte. Add `--list` for one JSON line per match with time, source, address and size in bytes.
+- **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when.
 - **Two runs at once are safe.** A file is saved only if nobody changed it since it was read.
 - **Index levels and rates**, such as the VIX: `levels.parquet`, each as one long series.
 - **For those who hold a stock**: name a list of symbols as `portfolio`, and each gets a file with its whole past as it was traded, with splits and dividends beside it. Exchange rates are kept the same way. Symbols from other countries are welcome here, such as `NESN.SW`. `quotes` reads the newest price of each.
