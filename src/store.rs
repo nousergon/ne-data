@@ -65,18 +65,19 @@ impl Store {
     /// Only over the version that we `read`, or where nothing is.
     async fn put(&self, path: &Path, file: &Bytes, read: Option<&UpdateVersion>) -> Result<UpdateVersion, Error> {
         let mode = read.map_or(PutMode::Create, |read| PutMode::Update(read.clone()));
-        let written = match self.files.put_opts(path, file.clone().into(), mode.into()).await {
-            Err(Error::NotImplemented { .. }) => {
-                let there = self.files.head(path).await?.e_tag;
-                if read.is_none_or(|read| there != read.e_tag) {
+        let written = match (self.files.put_opts(path, file.clone().into(), mode.into()).await, read) {
+            // A folder can't compare by itself.
+            (Err(Error::NotImplemented { .. }), Some(read)) => match self.files.head(path).await {
+                Ok(there) if there.e_tag == read.e_tag => self.files.put(path, file.clone().into()).await?,
+                Ok(_) | Err(Error::NotFound { .. }) => {
                     return Err(Error::Precondition {
                         path: path.to_string(),
                         source: "changed".into(),
                     });
                 }
-                self.files.put(path, file.clone().into()).await?
-            }
-            other => other?,
+                Err(e) => return Err(e),
+            },
+            (other, _) => other?,
         };
         Ok(written.into())
     }
@@ -142,9 +143,10 @@ impl Store {
             }
             // What is in the way may be our own file, from a try whose answer got lost.
             if let Err(Error::AlreadyExists { .. } | Error::Precondition { .. }) = &written {
-                let (there, version) = self.get(&path).await?;
-                if there == file {
-                    return Ok(version);
+                match self.get(&path).await {
+                    Ok((there, version)) if there == file => return Ok(version),
+                    Ok(_) | Err(Error::NotFound { .. }) => {}
+                    Err(e) => return Err(e),
                 }
             }
             written
@@ -183,6 +185,9 @@ mod tests {
         first.write("day", "one, longer".into()).unwrap();
         second.write("day", "two".into()).unwrap_err();
         assert_eq!(first.read("day").unwrap().unwrap(), "one, longer");
+        std::fs::remove_file(folder.path().join("day")).unwrap();
+        let error = first.write("day", "one, again".into()).unwrap_err();
+        assert!(error.starts_with("another run changed day"), "{error}");
     }
 
     /// An S3 that keeps the file of the first request, or `other` in its place, and then hangs up without an answer.
