@@ -63,16 +63,19 @@ fn matching(store: &Store, day: Date, url: &str) -> Result<Vec<Answer>, String> 
         }
         let path = format!("{folder}/{name}");
         let file = store.read(&path)?.ok_or_else(|| format!("{path} is gone"))?;
-        let answers = answers(file).map_err(|e| format!("can't read {path}: {e}"))?;
-        matches.extend(answers.into_iter().filter(|answer| answer.url.contains(url)));
+        matches.extend(answers(file, url).map_err(|e| format!("can't read {path}: {e}"))?);
     }
     matches.sort_by_key(|answer| answer.at);
     Ok(matches)
 }
 
-fn answers(file: Bytes) -> Result<Vec<Answer>, FileError> {
+/// Reads few rows at a time so that the bodies of a batch stay within 32-bit offsets.
+const BATCH: usize = 16;
+
+fn answers(file: Bytes, url: &str) -> Result<Vec<Answer>, FileError> {
     let mut answers = Vec::new();
-    for batch in ParquetRecordBatchReaderBuilder::try_new(file)?.build()? {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.with_batch_size(BATCH);
+    for batch in reader.build()? {
         let batch = batch?;
         let column = |name: &'static str| batch.column_by_name(name).ok_or(FileError::Column(name));
         let clock = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
@@ -88,6 +91,9 @@ fn answers(file: Bytes) -> Result<Vec<Answer>, FileError> {
             .as_binary_opt::<i32>()
             .ok_or(FileError::Column("body"))?;
         for row in 0..batch.num_rows() {
+            if !urls.value(row).contains(url) {
+                continue;
+            }
             let at = Timestamp::from_millisecond(times.value(row)).map_err(|_| FileError::Column("at"))?;
             answers.push(Answer {
                 at,
