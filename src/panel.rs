@@ -643,6 +643,28 @@ mod tests {
     }
 
     #[test]
+    fn the_old_ticker_does_not_win_on_the_day_after_a_change() {
+        // The old ticker comes later in the alphabet, and still has another price on the day after the change.
+        let desk = Desk::new(&[(FRIDAY, &[("ZZZ", 9.0)]), (MONDAY, &[("AAA", 9.5), ("ZZZ", 1.0)])]);
+        let mut securities = Securities::default();
+        securities.see("ZZZ", &["1".to_owned()], false, THURSDAY).unwrap();
+        securities.see("AAA", &["1".to_owned()], false, FRIDAY).unwrap();
+        securities.write(&desk.store).unwrap();
+        let answers = |url: &str| {
+            if url.contains("massive") {
+                Ok(json!({}))
+            } else {
+                Ok(yahoo_answer(
+                    &[(THURSDAY, 8.0), (FRIDAY, 9.0), (MONDAY, 9.5)],
+                    json!({}),
+                ))
+            }
+        };
+        let rows = desk.build(&["AAA"], "AAA", &answers).0;
+        assert_eq!(rows.iter().map(|row| row.0).collect::<Vec<_>>(), [8.0, 9.0, 9.5]);
+    }
+
+    #[test]
     fn joining_two_ids_leaves_a_gap_in_the_table() {
         let desk = Desk::new(&[(FRIDAY, &[("OLD", 9.0)]), (MONDAY, &[("NEW", 9.5)])]);
         let mut securities = Securities::default();
