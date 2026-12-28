@@ -1,7 +1,7 @@
 use std::{error::Error, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
-use jiff::Timestamp;
+use jiff::{Timestamp, civil::Date};
 use tracing::{Subscriber, error, info, info_span};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
@@ -31,6 +31,7 @@ mod prices;
 mod published;
 mod quotes;
 mod raw;
+mod raw_show;
 mod securities;
 mod sources;
 mod splits;
@@ -90,6 +91,17 @@ enum Job {
     },
     /// Look for what no single run can see, such as a job that stopped. It only reads.
     Check,
+    /// Show what a vendor sent on a day, or list each matching answer. It only reads.
+    Raw {
+        /// The day, such as `2026-03-06`.
+        day: Date,
+        /// Part of the address to match.
+        #[arg(long)]
+        url: String,
+        /// List each match instead of printing the newest answer.
+        #[arg(long)]
+        list: bool,
+    },
 }
 
 fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
@@ -97,6 +109,9 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     let store = store::Store::open(&config.store)?;
     if let Job::Published { at } = &command.job {
         return published::run(&store, *at).map_err(Into::into);
+    }
+    if let Job::Raw { day, url, list } = &command.job {
+        return raw_show::run(&store, *day, url, *list).map_err(Into::into);
     }
     let portfolio = portfolio::Portfolio::read(&store, config.portfolio.as_ref())?;
     let mut others = portfolio::symbols(&store, &config.symbols)?;
@@ -198,6 +213,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             holdings.collect(*days)
         }
         Job::Published { at } => published::run(&store, *at),
+        Job::Raw { day, url, list } => raw_show::run(&store, *day, url, *list),
         Job::Compare { table } => compare::run(&store, table),
         Job::Check => checks::run(&checks::Stored {
             store: &store,
@@ -242,7 +258,7 @@ fn start(command: &Command) -> ExitCode {
 
 fn main() -> ExitCode {
     let command = Command::parse();
-    if matches!(&command.job, Job::Published { .. }) {
+    if matches!(&command.job, Job::Published { .. } | Job::Raw { .. }) {
         tracing::subscriber::with_default(json_log(io::stderr), || start(&command))
     } else {
         tracing::subscriber::with_default(json_log(io::stdout), || start(&command))
