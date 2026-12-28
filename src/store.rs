@@ -136,8 +136,8 @@ impl Store {
         let _turn = turn.transpose().map_err(|e| format!("can't lock the store: {e}"))?;
         let write = async {
             let mut written = self.put(&path, &file, read.as_ref()).await;
-            if let Err(Error::Generic { source, .. }) = &written {
-                tracing::warn!(name, error = %source, "nobody knows whether the store has the file, so it goes again");
+            if let Err(Error::Generic { .. }) = &written {
+                tracing::warn!(name, "nobody knows whether the store has the file, so it goes again");
                 written = self.put(&path, &file, read.as_ref()).await;
             }
             // What is in the way may be our own file, from a try whose answer got lost.
