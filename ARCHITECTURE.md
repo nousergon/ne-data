@@ -31,6 +31,7 @@ One row per module. A new module adds its row.
 | `src/bar.rs` | One symbol's day, and the file that holds many of them |
 | `src/sources/` | One file per vendor: its address, and its answer as what we keep. `sec.rs` asks, and `xbrl.rs` and `thirteen_f.rs` read its two kinds of files |
 | `src/raw.rs` | Keeping every vendor's answer as it came, unless the vendor itself keeps it for ever |
+| `src/raw_show.rs` | Showing what a vendor sent on a day: the newest matching answer, or each match |
 | `src/http.rs` | Asking, trying again, and errors that can't hold a key |
 | `src/fake.rs` | The internet, for tests |
 | `src/store.rs` | Reading and replacing files in a folder or in S3, and refusing to overwrite another run's work |

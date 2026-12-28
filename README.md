@@ -18,7 +18,7 @@ Collects daily market data into plain [Parquet](https://parquet.apache.org) file
 - **An old price can be another company's.** If nobody had a ticker for five trading days in a row, Polygon's prices from before that aren't used, because another company had it then.
 - **Readers get a computed table**: every symbol over the last 600 days, with splits and dividends taken out. It is made anew each time, so there is nothing to repair. A second file lists each adjustment.
 - **Only good tables are published.** A finished table gets the next numbered record in `panel/published/`. The record with the highest number names the files to read. If too much is missing there is no new record, and readers keep the last good table. Tables and records are never changed, so you can always see what was in use at some moment. `published --at 2026-03-06T21:00:00Z` prints that record; without `--at` it prints the newest.
-- **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when.
+- **Every answer is kept**: `raw/{day}/{run}.parquet` has what each vendor sent, untouched, and when. `raw 2026-03-06 --url ABC` prints the newest matching answer, and `--list` lists each match.
 - **Two runs at once are safe.** A file is saved only if nobody changed it since it was read.
 - **Index levels and rates**, such as the VIX: `levels.parquet`, each as one long series.
 - **For those who hold a stock**: name a list of symbols as `portfolio`, and each gets a file with its whole past as it was traded, with splits and dividends beside it. Exchange rates are kept the same way. Symbols from other countries are welcome here, such as `NESN.SW`. `quotes` reads the newest price of each.
