@@ -53,7 +53,7 @@ enum Job {
     Members,
     /// Print who was in each index on a past day, one JSON line per member. It only reads.
     MembersOn {
-        /// The day, such as `2026-03-06`.
+        /// The day in New York, such as `2026-03-06`.
         day: Date,
     },
     /// Complete the last days of prices, one file a day. Safe to run at any time.

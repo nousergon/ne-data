@@ -7,7 +7,7 @@ One row per module. A new module adds its row.
 | `src/main.rs` | The commands, one JSON log line per key step with the run id, and exit 1 on failure |
 | `src/config.rs` | The settings file, and finding a key without storing it |
 | `src/members.rs` | Who is on our list, who joined or left, and when a list is broken |
-| `src/members_on.rs` | The members of a past day, from the last list written by its end in New York |
+| `src/members_on.rs` | Choosing the last list by the UTC time in its filename and the end of the requested day in New York |
 | `src/securities.rs` | Our own id for each security, and the tickers, identifiers and companies it had, with dates |
 | `src/prices.rs` | The job that completes the last days of prices, and when a day is good enough |
 | `src/merge.rs` | Which of two prices for the same symbol and day we keep |
