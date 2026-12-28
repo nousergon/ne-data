@@ -40,7 +40,7 @@ pub struct Member {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct List {
     run: String,
-    pub written_at: Timestamp,
+    written_at: Timestamp,
     joined: Vec<String>,
     left: Vec<String>,
     without_sector: Vec<String>,

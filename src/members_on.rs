@@ -17,8 +17,7 @@ pub fn on(store: &Store, day: Date) -> Result<Vec<Member>, String> {
     let mut chosen: Option<(Timestamp, String)> = None;
     let mut first: Option<Timestamp> = None;
     for name in store.list(members::FOLDER)? {
-        let list = members::list(store, &name)?;
-        let stamp = written_at(&name, &list);
+        let stamp = time_in_name(&name)?;
         first = Some(first.map_or(stamp, |old| old.min(stamp)));
         if stamp.in_tz("America/New_York").map_err(|e| e.to_string())?.date() <= day
             && chosen.as_ref().is_none_or(|(old, _)| stamp > *old)
@@ -38,20 +37,16 @@ pub fn on(store: &Store, day: Date) -> Result<Vec<Member>, String> {
     Ok(members::list(store, &name)?.members)
 }
 
-/// The time in the name that a list was written, or its own when the name has no such time.
-fn written_at(name: &str, list: &members::List) -> Timestamp {
-    let stem = name.strip_suffix(".json").unwrap_or(name);
-    if let Ok(at) = DateTime::strptime("%Y-%m-%dT%H%M%SZ", stem)
-        && let Ok(at) = at.in_tz("UTC")
-    {
-        return at.timestamp();
-    }
-    if let Ok(day) = Date::strptime("%Y-%m-%d", stem)
-        && let Ok(at) = day.at(23, 59, 59, 0).in_tz("America/New_York")
-    {
-        return at.timestamp();
-    }
-    list.written_at
+/// The time in the name that a list was written. A name without one is an error.
+fn time_in_name(name: &str) -> Result<Timestamp, String> {
+    let file = format!("{}/{name}", members::FOLDER);
+    let stem = name
+        .strip_suffix(".json")
+        .ok_or_else(|| format!("member list {file} has no time in its name"))?;
+    let at = DateTime::strptime("%Y-%m-%dT%H%M%SZ", stem)
+        .map_err(|_| format!("member list {file} has no time in its name"))?;
+    let at = at.in_tz("UTC").map_err(|e| format!("member list {file}: {e}"))?;
+    Ok(at.timestamp())
 }
 
 /// Prints one JSON line for each member of `day`.
@@ -122,6 +117,15 @@ mod tests {
         write(&store, "2026-03-06T22:15:00Z", vec![member("AAA")]);
         let error = on(&store, THURSDAY).unwrap_err();
         assert!(error.contains("since 2026-03-06"), "{error}");
+    }
+
+    #[test]
+    fn a_name_without_a_time_names_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        store.write("members/bad.json", "{}".into()).unwrap();
+        let error = on(&store, FRIDAY).unwrap_err();
+        assert!(error.contains("members/bad.json"), "{error}");
     }
 
     #[test]
