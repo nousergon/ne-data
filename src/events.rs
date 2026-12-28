@@ -93,14 +93,20 @@ struct Security {
     splits: BTreeMap<Date, Named>,
     /// Polygon's closing prices that are another company's than Yahoo's.
     apart: BTreeMap<Date, f64>,
-    /// The retired ids whose answer is in this one.
+    /// The retired ids already taken into account.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     joined: BTreeSet<String>,
 }
 
 /// By our id.
 #[derive(Default, Deserialize, Serialize)]
-pub struct Events(BTreeMap<String, Security>);
+#[serde(transparent)]
+pub struct Events(
+    BTreeMap<String, Security>,
+    /// Retired ids waiting for the first entry for the id that stayed.
+    #[serde(skip)]
+    BTreeMap<String, BTreeSet<String>>,
+);
 
 impl Events {
     /// What a retired id has goes to the id that it was joined with. The register alone says so, and each reader does
@@ -126,19 +132,25 @@ impl Events {
             if let Some(kept) = self.0.get_mut(id) {
                 kept.joined.insert(former.to_owned());
                 kept.since = Date::MAX;
+            } else {
+                self.1.entry(id.to_owned()).or_default().insert(former.to_owned());
             }
             return;
         };
-        let mut joined = std::mem::take(&mut moved.joined);
-        joined.insert(former.to_owned());
+        moved.joined.insert(former.to_owned());
         if let Some(kept) = self.0.remove(id) {
             moved.since = moved.since.max(kept.since);
             moved.dividends.extend(kept.dividends);
             moved.splits.extend(kept.splits);
             moved.apart.extend(kept.apart);
-            joined.extend(kept.joined);
+            moved.joined.extend(kept.joined);
+        } else if let Some(waiting) = self.1.remove(id) {
+            for former in waiting {
+                if moved.joined.insert(former) {
+                    moved.since = Date::MAX;
+                }
+            }
         }
-        moved.joined = joined;
         self.0.insert(id.to_owned(), moved);
     }
 
@@ -172,7 +184,7 @@ impl Events {
             dividends: BTreeMap::new(),
             splits: BTreeMap::new(),
             apart: BTreeMap::new(),
-            joined: BTreeSet::new(),
+            joined: self.1.remove(id).unwrap_or_default(),
         });
         ours.since = ours.since.min(first);
         ours.splits.retain(|on, _| on <= begin || on > end);
@@ -378,37 +390,46 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
         let mut register = Securities::default();
-        register.see("OLD", &["1".into()], false, WEDNESDAY).unwrap();
-        register.see("NEW", &["2".into()], false, THURSDAY).unwrap();
-        register.join(&[("OLD".into(), "NEW".into())].into()).unwrap();
-        let mut events = Events::default();
-        events.0.insert("NEW".into(), recorded(WEDNESDAY, 2.0));
-        events.write(&store).unwrap();
+        for (id, day) in [("OLD", WEDNESDAY), ("PAST", THURSDAY), ("NEW", MONDAY)] {
+            register.see(id, &[id.to_owned()], false, day).unwrap();
+        }
+        let same = [("OLD".into(), "NEW".into()), ("PAST".into(), "NEW".into())];
+        register.join(&same.into()).unwrap();
 
-        let mut events = Events::read(&store, &register).unwrap();
-        let today = THURSDAY.saturating_add(100.days());
-        assert_eq!(
-            events.from("NEW", THURSDAY, today),
-            THURSDAY.saturating_sub(EARLIER.days())
-        );
-        let days = BTreeMap::from([(THURSDAY, bar(10.0, Source::Polygon))]);
-        let found = Found {
-            bars: BTreeMap::from([(THURSDAY, bar(10.0, Source::Yahoo))]),
-            splits: BTreeMap::new(),
-            currency: None,
-            newest: None,
-        };
-        events.add("NEW", &days, &BTreeMap::new(), Ok(found)).unwrap();
-        events.write(&store).unwrap();
+        for cached in [Some("NEW"), Some("PAST"), None] {
+            let mut events = Events::default();
+            if let Some(id) = cached {
+                events.0.insert(id.into(), recorded(WEDNESDAY, 2.0));
+            }
+            events.write(&store).unwrap();
 
-        let events = Events::read(&store, &register).unwrap();
-        assert_eq!(
-            events.from("NEW", THURSDAY, today),
-            today.saturating_sub(AGAIN.days()).saturating_sub(EARLIER.days())
-        );
-        let mut second = BTreeMap::from([(WEDNESDAY, bar(10.0, Source::Polygon))]);
-        events.add_dividends("NEW", &mut second, &BTreeMap::new());
-        assert_eq!(second[&WEDNESDAY].dividend, Some(2.0));
+            let mut events = Events::read(&store, &register).unwrap();
+            let today = THURSDAY.saturating_add(100.days());
+            assert_eq!(
+                events.from("NEW", THURSDAY, today),
+                THURSDAY.saturating_sub(EARLIER.days())
+            );
+            let days = BTreeMap::from([(THURSDAY, bar(10.0, Source::Polygon))]);
+            let found = Found {
+                bars: BTreeMap::from([(THURSDAY, bar(10.0, Source::Yahoo))]),
+                splits: BTreeMap::new(),
+                currency: None,
+                newest: None,
+            };
+            events.add("NEW", &days, &BTreeMap::new(), Ok(found)).unwrap();
+            events.write(&store).unwrap();
+
+            let events = Events::read(&store, &register).unwrap();
+            assert_eq!(
+                events.from("NEW", THURSDAY, today),
+                today.saturating_sub(AGAIN.days()).saturating_sub(EARLIER.days())
+            );
+            if cached.is_some() {
+                let mut second = BTreeMap::from([(WEDNESDAY, bar(10.0, Source::Polygon))]);
+                events.add_dividends("NEW", &mut second, &BTreeMap::new());
+                assert_eq!(second[&WEDNESDAY].dividend, Some(2.0));
+            }
+        }
     }
 
     #[test]
