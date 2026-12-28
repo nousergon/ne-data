@@ -11,6 +11,7 @@ mod checks;
 mod compare;
 mod config;
 mod contributions;
+mod delisted;
 mod dividends;
 mod events;
 mod facts;

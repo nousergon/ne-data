@@ -9,6 +9,7 @@ use tracing::{info, warn};
 use crate::{
     bar::{About, Bar, Bars, PriceFile, Rows, Source},
     config::Level,
+    delisted,
     dividends::{Dividends, Request},
     http::{Ask, Fault, at_once},
     members::Symbols,
@@ -152,6 +153,10 @@ impl Prices<'_> {
         let wrong: Vec<Date> = wrong.map(|(day, _)| day).collect();
         for days in wrong.chunks(AT_ONCE) {
             self.complete(days, &mut gaps, &mut problems);
+        }
+        if let Some(key) = &self.polygon_key {
+            let updated = delisted::update(self.ask, key, self.store, self.now.date());
+            problems.extend(updated.err().map(|problem| format!("delisted: {problem}")));
         }
         if problems.is_empty() {
             Ok(())
@@ -579,6 +584,9 @@ mod tests {
             if url.contains("splits") || url.contains("dividends") {
                 return Ok(json!({}));
             }
+            if url.contains("reference/tickers") {
+                return Ok(json!({"results": [{"ticker": "GONE", "delisted_utc": format!("{THURSDAY}T20:00:00Z")}]}));
+            }
             if url.contains("massive") {
                 return Ok(polygon_answer(if friday {
                     &[("BRK.B", 7.0), ("OTHER", 1.0)]
@@ -616,6 +624,9 @@ mod tests {
                     *asked.lock().unwrap() += 1;
                     Ok(polygon_answer(&[("AAA", 5.0)]))
                 }
+                _ if url.contains("reference/tickers") => Ok(json!({
+                    "results": [{"ticker": "GONE", "delisted_utc": format!("{later}T20:00:00Z")}]
+                })),
                 _ if url.contains("massive") => Ok(json!({})),
                 _ if yahoo => Ok(yahoo_answer(&[(FRIDAY, 7.0)], json!({}))),
                 _ => Err(Fault::Failed("test", "is down".into())),
@@ -640,6 +651,11 @@ mod tests {
             move |url: &str| {
                 if url.contains("dividends") || url.contains("splits") {
                     return Ok(json!({}));
+                }
+                if url.contains("reference/tickers") {
+                    return Ok(json!({
+                        "results": [{"ticker": "GONE", "delisted_utc": format!("{THURSDAY}T20:00:00Z")}]
+                    }));
                 }
                 if !url.contains("massive") {
                     return Ok(yahoo_answer(&[(FRIDAY, 5.0)], json!({})));
@@ -705,6 +721,9 @@ mod tests {
             if url.contains("splits") {
                 return Ok(json!({}));
             }
+            if url.contains("reference/tickers") {
+                return Ok(json!({"results": [{"ticker": "GONE", "delisted_utc": format!("{THURSDAY}T20:00:00Z")}]}));
+            }
             if url.contains("massive") {
                 return Ok(polygon_answer(&[("AAA", 5.0), ("BF.B", 7.0)]));
             }
@@ -760,6 +779,11 @@ mod tests {
             move |url: &str| {
                 if url.contains("splits") || url.contains("dividends") {
                     return Ok(json!({}));
+                }
+                if url.contains("reference/tickers") {
+                    return Ok(json!({
+                        "results": [{"ticker": "GONE", "delisted_utc": format!("{newest}T20:00:00Z")}]
+                    }));
                 }
                 let Some((_, day)) = url.split_once("market/stocks/") else {
                     let days = before
@@ -868,6 +892,26 @@ mod tests {
             desk.day(THURSDAY).unwrap().rows[&(THURSDAY, "AAA".to_owned())].close,
             5.0
         );
+    }
+
+    #[test]
+    fn a_failed_delisted_list_keeps_the_prices_and_fails_the_run() {
+        let desk = Desk::new();
+        let answers = |url: &str| {
+            if url.contains("reference/tickers") {
+                return Err(Fault::Failed("polygon", "answered 500".into()));
+            }
+            if url.contains("splits") || url.contains("dividends") {
+                return Ok(json!({}));
+            }
+            if url.contains("massive") {
+                return Ok(polygon_answer(&[("AAA", 5.0)]));
+            }
+            Ok(yahoo_answer(&[(FRIDAY, 5.0)], json!({})))
+        };
+        let problem = desk.run(&["AAA"], MONDAY.at(6, 0, 0, 0), true, &answers).unwrap_err();
+        assert!(problem.contains("delisted: "), "{problem}");
+        assert_eq!(desk.day(FRIDAY).unwrap().rows[&(FRIDAY, "AAA".to_owned())].close, 5.0);
     }
 
     #[test]
