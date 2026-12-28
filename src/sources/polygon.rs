@@ -6,6 +6,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use super::{ours, price};
 use crate::{
     bar::{Bar, Bars, Source},
+    delisted::Delisting,
     dividends::Dividend,
     http::{Ask, Fault, Key},
     news::Article,
@@ -83,6 +84,14 @@ struct DividendRow {
 }
 
 #[derive(Deserialize)]
+struct DelistedRow {
+    ticker: String,
+    delisted_utc: Timestamp,
+    name: Option<String>,
+    composite_figi: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct NewsRow {
     title: String,
     publisher: Publisher,
@@ -98,8 +107,8 @@ struct Publisher {
     name: String,
 }
 
-/// Somewhere on the market there is a dividend on each trading day, and a split in each month. So an empty list isn't
-/// an answer. If it were one, we would never ask again.
+/// Somewhere on the market there is a dividend on each trading day, a split in each month and a stock that leaves in
+/// each month. So an empty list isn't an answer. If it were one, we would never ask again.
 fn some<T>(what: &str, rows: Vec<T>) -> Result<Vec<T>, Fault> {
     if rows.is_empty() {
         return Err(Fault::Failed("polygon", format!("named no {what} at all")));
@@ -115,6 +124,7 @@ pub fn splits(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<(Str
         ask,
         key,
         format!("{HOST}v3/reference/splits?{by}.gte={from}&{by}.lte={to}&sort={by}&order=asc&limit=1000"),
+        |_: &SplitRow| Ok(true),
     )?;
     rows.retain(|row| row.split_from > 0.0 && row.split_to > 0.0);
     let rows = some("split", rows)?;
@@ -139,6 +149,7 @@ pub fn dividends(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<D
         ask,
         key,
         format!("{HOST}stocks/v1/dividends?{by}.gte={from}&{by}.lte={to}&sort={by}.asc&limit=5000"),
+        |_: &DividendRow| Ok(true),
     )?;
     let dividend = |row: DividendRow| Dividend {
         id: row.id,
@@ -157,12 +168,45 @@ pub fn dividends(ask: &dyn Ask, key: &str, from: Date, to: Date) -> Result<Vec<D
     Ok(found)
 }
 
+/// Every stock that left the exchange on or after `from`, newest first.
+pub fn delisted(ask: &dyn Ask, key: &str, from: Date) -> Result<Vec<(String, Delisting)>, Fault> {
+    let mut newest: Option<Timestamp> = None;
+    let rows: Vec<DelistedRow> = all(
+        ask,
+        key,
+        format!("{HOST}v3/reference/tickers?market=stocks&active=false&sort=delisted_utc&order=desc&limit=1000"),
+        |row: &DelistedRow| {
+            if newest.is_some_and(|before| row.delisted_utc > before) {
+                return Err(Fault::Failed(
+                    NAME,
+                    "sent them out of order, with a newer row after an older one".into(),
+                ));
+            }
+            newest = Some(row.delisted_utc);
+            Ok(new_york_day(row.delisted_utc)? >= from)
+        },
+    )?;
+    let rows = some("delisting", rows)?;
+    let delisting = |row: DelistedRow| -> Result<(String, Delisting), Fault> {
+        Ok((
+            ours(row.ticker),
+            Delisting {
+                day: new_york_day(row.delisted_utc)?,
+                name: row.name,
+                figi: row.composite_figi,
+            },
+        ))
+    };
+    rows.into_iter().map(delisting).collect()
+}
+
 /// Everything that was published since then, about any stock.
 pub fn news(ask: &dyn Ask, key: &str, since: Timestamp) -> Result<Vec<Article>, Fault> {
     let rows: Vec<NewsRow> = all(
         ask,
         key,
         format!("{HOST}v2/reference/news?published_utc.gte={since:.0}&sort=published_utc&order=desc&limit=1000"),
+        |_: &NewsRow| Ok(true),
     )?;
     let article = |row: NewsRow| Article {
         title: row.title,
@@ -175,8 +219,13 @@ pub fn news(ask: &dyn Ask, key: &str, since: Timestamp) -> Result<Vec<Article>, 
     Ok(rows.into_iter().map(article).collect())
 }
 
-/// The rows of a page and of all that follow it.
-fn all<T: DeserializeOwned>(ask: &dyn Ask, key: &str, first: String) -> Result<Vec<T>, Fault> {
+/// The rows of a page and of all that follow it, until `take` says that a row and the rest aren't needed.
+fn all<T: DeserializeOwned>(
+    ask: &dyn Ask,
+    key: &str,
+    first: String,
+    mut take: impl FnMut(&T) -> Result<bool, Fault>,
+) -> Result<Vec<T>, Fault> {
     let mut found = Vec::new();
     let mut next = Some(first);
     // The key goes only to Polygon, wherever its answer points.
@@ -190,10 +239,21 @@ fn all<T: DeserializeOwned>(ask: &dyn Ask, key: &str, first: String) -> Result<V
         }
         // Only a whole answer without rows can lack the field.
         let first = found.is_empty() && page.next_url.is_none();
-        found.extend(page.results.or(first.then(Vec::new)).ok_or_else(unreadable)?);
+        for row in page.results.or(first.then(Vec::new)).ok_or_else(unreadable)? {
+            if !take(&row)? {
+                return Ok(found);
+            }
+            found.push(row);
+        }
         next = page.next_url;
     }
     Ok(found)
+}
+
+fn new_york_day(at: Timestamp) -> Result<Date, Fault> {
+    at.in_tz("America/New_York")
+        .map(|time| time.date())
+        .map_err(|_| unreadable())
 }
 
 fn unreadable() -> Fault {
