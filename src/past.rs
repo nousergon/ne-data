@@ -13,6 +13,7 @@ use crate::{
     http::{Ask, at_once},
     members::Symbols,
     prices,
+    securities::Securities,
     sources::yahoo,
     splits::{Split, Splits},
     store::Store,
@@ -103,6 +104,7 @@ impl Pasts<'_> {
         let histories = Histories {
             ask: self.ask,
             store: self.store,
+            securities: register,
             sessions: &sessions,
             start: self.history_start,
             now: self.now,
@@ -154,7 +156,14 @@ impl Pasts<'_> {
     /// which there is no new answer. They keep what we had.
     fn events(&self, collected: &Collected, splits: &Splits) -> Result<(Events, Vec<String>), String> {
         let register = &self.symbols.securities;
-        let mut events = Events::read(self.store)?;
+        let mut events = Events::read(self.store, register)?;
+        // `members` can have joined two securities since this run began. Another run can have joined their events then,
+        // and the old register would make them wrong again.
+        if let Some(id) = register.retired_in(&Securities::read(self.store)?) {
+            return Err(format!(
+                "{id} was joined with another security during this run, so run it again"
+            ));
+        }
         let asked = collected.iter().filter_map(|(id, days)| {
             let ticker = register.ticker(id, self.today);
             let current = self.symbols.listed.contains(&ticker) || self.symbols.departed.contains(&ticker);

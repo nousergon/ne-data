@@ -9,6 +9,7 @@ use tracing::info;
 use crate::{
     bar::{About, Bar, PriceFile, Rows},
     http::Ask,
+    securities::Securities,
     sources::yahoo,
     splits::{Split, leave_only_cash},
     store::Store,
@@ -20,6 +21,7 @@ const SAME: f64 = 0.005;
 pub struct Histories<'a> {
     pub ask: &'a dyn Ask,
     pub store: &'a Store,
+    pub securities: &'a Securities,
     /// Every day that we have a file for.
     pub sessions: &'a [Date],
     pub start: Date,
@@ -66,6 +68,16 @@ impl Histories<'_> {
 
     /// All that Yahoo said about its past, the newest last.
     fn held(&self, id: &str) -> Result<Vec<PriceFile>, String> {
+        let mut answers = Vec::new();
+        for former in self.securities.former_ids(id) {
+            answers.extend(self.folder(former)?);
+        }
+        answers.extend(self.folder(id)?);
+        answers.sort_by_key(|file| file.about.joined);
+        Ok(answers)
+    }
+
+    fn folder(&self, id: &str) -> Result<Vec<PriceFile>, String> {
         let folder = format!("history/{id}");
         let read = |file: String| {
             let name = format!("{folder}/{file}");

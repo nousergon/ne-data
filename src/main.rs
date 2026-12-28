@@ -111,8 +111,15 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     let mut others = portfolio::symbols(&store, &config.symbols)?;
     others.extend(portfolio.home.iter().cloned());
     let now = Timestamp::now().in_tz("America/New_York")?;
-    let symbols = members::Symbols::read(&store, others, now.date())?;
-    info!(symbols = symbols.listed.len(), "start");
+    let symbols = if matches!(command.job, Job::Members) {
+        // Members joins the register and events before reading even the previous list.
+        info!("start");
+        members::Symbols::default()
+    } else {
+        let symbols = members::Symbols::read(&store, others, now.date())?;
+        info!(symbols = symbols.listed.len(), "start");
+        symbols
+    };
     let ask = raw::Recorder::new(http::Http::new())?;
     let contact = || -> Result<String, String> {
         config::key(config.sec_contact_env.as_ref())?.ok_or("the settings name no contact for the SEC".into())
@@ -128,7 +135,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         run: id,
     };
     let done = match &command.job {
-        Job::Members => members::collect(&ask, &store, &config.indexes, now.timestamp(), id),
+        Job::Members => members::collect(&ask, &store, &config.indexes, &config.same, now.timestamp(), id),
         Job::MembersOn { day } => members_on::run(&store, *day),
         Job::Prices { days } => {
             let prices = prices::Prices {
