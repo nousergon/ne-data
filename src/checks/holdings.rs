@@ -12,7 +12,8 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     let days = holdings::progress(stored.store)?.days;
     let since = weekdays_before(stored.today, DAYS);
     let mut problems = Vec::new();
-    match days.last_key_value() {
+    // A day that isn't loaded yet has no reports.
+    match days.iter().rfind(|(_, state)| !state.failed) {
         None => problems.push("no reports of big holders were ever collected".into()),
         Some((day, _)) if *day < since => {
             problems.push(format!("the newest reports of big holders are from {day}"));
@@ -48,8 +49,9 @@ mod tests {
             ["no reports of big holders were ever collected"]
         );
         let day = json!({"reports": 5, "missing": ["a"]});
+        let failed = json!({"reports": 0, "missing": [], "failed": true});
         let progress = json!({"run": "", "written_at": "2026-02-27T12:00:00Z", "days": {"2025-10-01": day,
-            "2025-10-02": {"reports": 0, "missing": [], "failed": true}, "2026-02-27": {"reports": 5, "missing": []}}});
+            "2025-10-02": failed, "2026-02-27": {"reports": 5, "missing": []}, "2026-03-06": failed}});
         desk.store.write("holdings.json", progress.to_string().into()).unwrap();
         assert_eq!(
             desk.check(check, MONDAY),
