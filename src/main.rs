@@ -38,6 +38,8 @@ mod securities;
 mod sources;
 mod splits;
 mod store;
+#[cfg(test)]
+mod whole_day;
 
 /// Collect daily market data into plain files.
 #[derive(Parser)]
