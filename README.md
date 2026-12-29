@@ -52,6 +52,7 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `holdings`: the reports of big holders don't come any more, or some of a day are missing.
 - `freshness`: the newest table is older than the last weekday, or its last day is older than the last two.
 - `splits`: the list of splits is older than five days, or a split that the prices don't show is named after five days, and forgotten after sixty.
+- `delisted`: the list of delisted stocks is older than five days.
 - `corrected`: in the last five days a settled price was replaced by one more than 5% away.
 - `levels`: a configured index level or rate has no rows in `levels.parquet`, or its newest day is more than five weekdays old.
 - `members`: the list of an index is empty, more than five weekdays old, or its weights don't add up.
