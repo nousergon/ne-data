@@ -5,7 +5,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use super::{ours, price};
 use crate::{
-    bar::{Bar, Bars, Source},
+    bar::{Bar, Bars, Source, paid},
     delisted::Delisting,
     dividends::Dividend,
     http::{Ask, Fault, Key},
@@ -41,12 +41,12 @@ pub fn day(ask: &dyn Ask, key: &str, day: Date) -> Result<Bars, Fault> {
     let answer = Answer::deserialize(ask.json(NAME, &url, Key::Bearer(key))?).map_err(|_| unreadable())?;
     let bar = |row: Row| {
         let bar = Bar {
-            open: Some(price(row.o)),
-            high: Some(price(row.h)),
-            low: Some(price(row.l)),
+            open: paid(Some(price(row.o))),
+            high: paid(Some(price(row.h))),
+            low: paid(Some(price(row.l))),
             close: price(row.c),
             volume: Some(row.v),
-            vwap: row.vw.map(price),
+            vwap: paid(row.vw.map(price)),
             dividend: None,
             source: Source::Polygon,
         };
