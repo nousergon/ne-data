@@ -103,6 +103,8 @@ pub struct Splits {
     by_symbol: BTreeMap<String, BTreeMap<Date, Split>>,
     /// The vendor named them once and no longer does.
     withdrawn: BTreeMap<String, BTreeMap<Date, Split>>,
+    /// The first day of the current row of short answers.
+    short_since: Option<Date>,
 }
 
 impl Splits {
@@ -134,12 +136,16 @@ impl Splits {
             .flat_map(|(symbol, days)| days.range(from..).map(move |(day, _)| (symbol, *day)));
         let held: Vec<_> = held.collect();
         let lost = held.iter().filter(|one| !named.contains(one)).count();
-        // No fault lasts that long, so in the end the vendor means it. This is before the last list is too old for our
-        // tables.
+        // A short answer is believed once the vendor has insisted on it for days.
         let insists = self
-            .through
+            .short_since
             .is_some_and(|day| day.saturating_add(BELIEVED.days()) < today);
         if lost_many(lost, held.len()) && !insists {
+            if self.short_since.is_none() {
+                self.short_since = Some(today);
+                let file = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+                store.write(FILE, file.into())?;
+            }
             return Err(format!(
                 "polygon has {lost} of {} no more, so the last list stays",
                 held.len()
@@ -161,6 +167,7 @@ impl Splits {
         }
         self.by_symbol.retain(|_, days| !days.is_empty());
         self.withdrawn.retain(|_, days| !days.is_empty());
+        self.short_since = None;
         self.through = Some(today);
         let file = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         store.write(FILE, file.into())
@@ -277,10 +284,50 @@ mod tests {
         // A few are taken back now and then, and one can return.
         assert_eq!(ask(37), (true, 37, 3));
         assert_eq!(ask(38), (true, 38, 2));
-        // A list that stays short is true in the end, but an empty one never is.
-        let through = MONDAY.saturating_sub(11.days());
-        splits.borrow_mut().through = Some(through);
+        // A list that stays short is refused at first.
         assert_eq!(ask(0), (false, 38, 2));
-        assert_eq!(ask(20), (true, 20, 20));
+        assert_eq!(ask(20), (false, 38, 2));
+    }
+
+    #[test]
+    fn a_short_answer_is_not_believed_because_of_silence() {
+        use std::cell::RefCell;
+
+        use serde_json::json;
+
+        use crate::fake::*;
+
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().display())).unwrap();
+        let splits = RefCell::new(Splits::default());
+        let ask = |count: usize, today: Date| {
+            let row = |n| json!({"ticker": format!("S{n}"), "execution_date": FRIDAY, "split_from": 1, "split_to": 2});
+            let answer = json!({"results": (0..count).map(row).collect::<Vec<_>>()});
+            let answers = |_: &str| Ok(answer.clone());
+            let mut splits = splits.borrow_mut();
+            let result = splits.update(&Fake(&answers), "", &store, WEDNESDAY, today);
+            (result.is_ok(), splits.by_symbol.len(), splits.short_since)
+        };
+        assert_eq!(ask(40, MONDAY), (true, 40, None));
+        // Eleven days with no answer do not make a short one believable.
+        let short_day = MONDAY.saturating_add(11.days());
+        let before = store.read(FILE).unwrap().unwrap();
+        let down = |_: &str| Err(Fault::Failed("polygon", "answered 500".into()));
+        splits
+            .borrow_mut()
+            .update(&Fake(&down), "", &store, WEDNESDAY, short_day)
+            .unwrap_err();
+        assert_eq!(store.read(FILE).unwrap().unwrap(), before);
+        assert_eq!(ask(20, short_day), (false, 40, Some(short_day)));
+        let saved = Splits::read(&store).unwrap();
+        assert_eq!(saved.short_since, Some(short_day));
+        assert_eq!(saved.by_symbol.len(), 40);
+        // The same short answer every day is taken after more than BELIEVED days.
+        for days in 1..=BELIEVED {
+            let day = short_day.saturating_add(days.days());
+            assert_eq!(ask(20, day), (false, 40, Some(short_day)), "{days}");
+        }
+        let taken = short_day.saturating_add((BELIEVED + 1).days());
+        assert_eq!(ask(20, taken), (true, 20, None));
     }
 }
