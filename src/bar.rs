@@ -84,6 +84,12 @@ impl Bar {
     }
 }
 
+/// A vendor writes 0 where it has no price, as for a money market fund, which has only a value at the end of the day. Below
+/// 0 is a rate.
+pub fn paid(price: Option<f64>) -> Option<f64> {
+    price.filter(|price| *price != 0.0)
+}
+
 pub type Bars = BTreeMap<String, Bar>;
 
 /// What a reader needs to decide whether the day is good enough. It is inside the file, so the two can't disagree.
@@ -235,12 +241,12 @@ impl PriceFile {
             for row in 0..batch.num_rows() {
                 let number = |column: usize| numbers[column].is_valid(row).then(|| numbers[column].value(row));
                 let bar = Bar {
-                    open: number(0),
-                    high: number(1),
-                    low: number(2),
+                    open: paid(number(0)),
+                    high: paid(number(1)),
+                    low: paid(number(2)),
                     close: number(3).ok_or(FileError::Column("close"))?,
                     volume: number(4),
-                    vwap: number(5),
+                    vwap: paid(number(5)),
                     dividend: number(6),
                     source: Source::named(sources.value(row)).ok_or(FileError::Column("source"))?,
                 };
@@ -255,6 +261,51 @@ impl PriceFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_price_that_a_vendor_lacks_is_0_or_a_rate_below_0_is_lost() {
+        let bar = |none| Bar {
+            open: none,
+            high: none,
+            low: none,
+            close: 1.0,
+            volume: Some(0.0),
+            vwap: none,
+            dividend: None,
+            source: Source::Yahoo,
+        };
+        let day = jiff::civil::date(2026, 3, 6);
+        let file = |none| PriceFile {
+            rows: [((day, "FUND".to_owned()), bar(none))].into(),
+            about: About::default(),
+        };
+        // Older files have it.
+        let rate = file(Some(-0.1));
+        assert_eq!(PriceFile::from_parquet(rate.to_parquet().unwrap()).unwrap(), rate);
+        let read = PriceFile::from_parquet(file(Some(0.0)).to_parquet().unwrap()).unwrap();
+        assert_eq!(read, file(None));
+
+        let mut answer = crate::fake::yahoo_answer(&[(day, 1.0)], serde_json::json!({}));
+        for name in ["open", "high", "low"] {
+            answer["chart"]["result"][0]["indicators"]["quote"][0][name] = serde_json::json!([0.0]);
+        }
+        let answers = move |_: &str| Ok(answer.clone());
+        let found = crate::sources::yahoo::bars(&crate::fake::Fake(&answers), "FUND", day, day).unwrap();
+        let found = &found.bars[&day];
+        assert_eq!(
+            (found.open, found.high, found.low, found.close),
+            (None, None, None, 1.0)
+        );
+
+        let row = serde_json::json!({"T": "FUND", "o": 0.0, "h": 0.0, "l": 0.0, "c": 1.0, "v": 0.0, "vw": 0.0});
+        let answers = move |_: &str| Ok(serde_json::json!({"results": [row.clone()]}));
+        let found = crate::sources::polygon::day(&crate::fake::Fake(&answers), "", day).unwrap();
+        let polygons = Bar {
+            source: Source::Polygon,
+            ..bar(None)
+        };
+        assert_eq!(found["FUND"], polygons);
+    }
 
     #[test]
     fn a_split_changes_only_the_close() {

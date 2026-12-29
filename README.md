@@ -70,7 +70,7 @@ Daily files, histories and levels:
 | Column | |
 | --- | --- |
 | `day`, `symbol` | |
-| `open`, `high`, `low`, `close`, `vwap` | As traded, in the currency of the exchange |
+| `open`, `high`, `low`, `close`, `vwap` | As traded, in the currency of the exchange. A money market fund has only a `close` |
 | `volume` | Shares |
 | `dividend` | Only in histories. For each share. Who buys on this day or later doesn't get it |
 | `source` | `yahoo` is an evening price, `polygon` and `fred` are settled |

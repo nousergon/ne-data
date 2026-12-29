@@ -8,7 +8,7 @@ use url::Url;
 
 use super::{meant, price};
 use crate::{
-    bar::{Bar, Source},
+    bar::{Bar, Source, paid},
     http::{Ask, Fault, Key},
     splits,
 };
@@ -197,9 +197,9 @@ pub fn bars(ask: &dyn Ask, symbol: &str, from: Date, today: Date) -> Result<Foun
         let day = local(*second).filter(|day| *day >= from)?;
         let number = |column: &[Option<f64>]| column.get(at).copied().flatten().filter(|n| n.is_finite());
         let bar = Bar {
-            open: number(&quote.open).map(price),
-            high: number(&quote.high).map(price),
-            low: number(&quote.low).map(price),
+            open: paid(number(&quote.open).map(price)),
+            high: paid(number(&quote.high).map(price)),
+            low: paid(number(&quote.low).map(price)),
             close: number(&quote.close).map(price).filter(|close| *close > 0.0)?,
             volume: number(&quote.volume),
             vwap: None,

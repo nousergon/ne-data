@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::{
-    bar::{Bar, FileError, Source, day_number, numbered_day, open, parquet},
+    bar::{Bar, FileError, Source, day_number, numbered_day, open, paid, parquet},
     http::at_once,
     members,
     past::{Adjustment, Past, Pasts, State},
@@ -436,8 +436,8 @@ fn parse(file: Bytes) -> Result<(About, Rows), FileError> {
         for at in 0..batch.num_rows() {
             let bar = Bar {
                 open: None,
-                high: value(highs, at),
-                low: value(lows, at),
+                high: paid(value(highs, at)),
+                low: paid(value(lows, at)),
                 close: closes.value(at),
                 volume: value(volumes, at),
                 vwap: None,
