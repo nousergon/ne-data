@@ -85,7 +85,7 @@ enum Job {
     Holdings {
         /// How far back it looks for days that we lack, in calendar days.
         #[arg(long, default_value_t = 30)]
-        days: i64,
+        days: u16,
     },
     /// Print the table record that was in use at a moment, or the newest. It only reads.
     Published {

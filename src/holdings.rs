@@ -45,11 +45,15 @@ pub struct Holdings<'a> {
     pub run: &'a str,
 }
 
-/// Which days we have. Every run fetches those that are missing since the first.
+/// Which days we have. Every run fetches those that are missing since the first. A weekday from `since` until the newest
+/// day that isn't in `days` has no list at the SEC: it was closed.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
     run: String,
     pub written_at: Timestamp,
+    /// The first day from which the SEC's index was ever read. A run that can't read it knows of no days, so it changes nothing.
+    #[serde(default)]
+    pub since: Option<Date>,
     pub days: BTreeMap<Date, Day>,
 }
 
@@ -58,7 +62,7 @@ pub struct Day {
     pub reports: usize,
     /// Reports that are on the SEC's list, and that we couldn't get or read. Every run tries them again.
     pub missing: BTreeSet<String>,
-    /// The day's list couldn't be had, or its file couldn't be written. Every run tries it again.
+    /// The day's list couldn't be had yet, or its file couldn't be written. Every run tries it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
     /// Reports that the SEC took back.
@@ -85,14 +89,29 @@ pub fn progress(store: &Store) -> Result<Progress, String> {
 }
 
 impl Holdings<'_> {
-    pub fn collect(&self, days: i64) -> Result<(), String> {
+    pub fn collect(&self, days: u16) -> Result<(), String> {
         let sec = Sec::new(self.ask, &self.contact);
         let mut progress = progress(self.store)?;
-        let asked = self.today.saturating_sub(days.days());
-        let since = progress.days.keys().next().map_or(asked, |first| asked.min(*first));
+        let asked = self.today.saturating_sub(i64::from(days).days());
+        let since = progress
+            .days
+            .keys()
+            .copied()
+            .chain(progress.since)
+            .fold(asked, Date::min);
         let lists = sec
             .lists(since, self.today)
             .map_err(|fault| format!("the lists of filings: {fault}"))?;
+        // All of them at once, so that no reader takes one that we didn't get to for a day without a list.
+        progress.since = Some(since);
+        for day in lists.keys() {
+            let not_yet = || Day {
+                failed: true,
+                ..Day::default()
+            };
+            progress.days.entry(*day).or_insert_with(not_yet);
+        }
+        self.save(&mut progress)?;
         let mut problems = Vec::new();
         for (day, list) in lists {
             let whole = |day: &Day| day.missing.is_empty() && !day.failed;
@@ -103,10 +122,7 @@ impl Holdings<'_> {
             // A report may be in the day's file and not in here. The next run sees that.
             let result = self.day(&sec, day, &list, state);
             state.failed = result.is_err();
-            progress.run = self.run.into();
-            progress.written_at = self.now;
-            let file = serde_json::to_vec(&progress).map_err(|e| e.to_string())?;
-            self.store.write(FILE, file.into())?;
+            self.save(&mut progress)?;
             if let Err(problem) = result {
                 problems.push(format!("{day}: {problem}"));
                 continue;
@@ -123,6 +139,13 @@ impl Holdings<'_> {
         } else {
             Err(problems.join("; "))
         }
+    }
+
+    fn save(&self, progress: &mut Progress) -> Result<(), String> {
+        progress.run = self.run.into();
+        progress.written_at = self.now;
+        let file = serde_json::to_vec(&progress).map_err(|e| e.to_string())?;
+        self.store.write(FILE, file.into())
     }
 
     /// Adds the reports of a day that its file lacks.
@@ -267,6 +290,8 @@ fn to_parquet(reports: &[Received], held: Option<RecordBatch>, about: &About) ->
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use arrow::datatypes::UInt64Type;
     use serde_json::json;
 
@@ -404,6 +429,47 @@ mod tests {
         assert!(progress(&desk.store).unwrap().days[&THURSDAY].failed);
         let (fine, day) = desk.run(FRIDAY.saturating_add(20.weeks()), Ok(()));
         assert_eq!((fine, day.reports, day.failed), (true, 2, false));
+    }
+
+    #[test]
+    fn a_day_that_we_lack_passes_for_one_on_which_the_sec_was_closed() {
+        let desk = Desk::new();
+        let known = || {
+            let known = progress(&desk.store).unwrap();
+            let days = known.days.iter().map(|(day, state)| (day.day(), state.failed));
+            (known.since, days.collect::<Vec<_>>())
+        };
+        // Returns what a reader sees when the run asks for each day's list, and in the end.
+        let run = |ago: u16, listed: &[&str]| {
+            let seen = Mutex::new(Vec::new());
+            let answers = |url: &str| {
+                if url.ends_with("index.json") {
+                    let name = |day: &&str| json!({"name": format!("master.202603{day}.idx")});
+                    return Ok(json!({"directory": {"item": listed.iter().map(name).collect::<Vec<_>>()}}));
+                }
+                seen.lock().unwrap().push(known());
+                Err(Fault::Failed("test", "is down".into()))
+            };
+            let job = Holdings {
+                ask: &Fake(&answers),
+                store: &desk.store,
+                contact: String::new(),
+                now: Timestamp::UNIX_EPOCH,
+                today: FRIDAY,
+                run: "test",
+            };
+            assert_eq!(job.collect(ago).is_ok(), listed.is_empty());
+            let mut seen = seen.into_inner().unwrap();
+            seen.push(known());
+            seen
+        };
+        let first = Some(FRIDAY.saturating_sub(4.days()));
+        assert_eq!(run(4, &[]), [(first, vec![])]);
+        // A run that asks for less looks back as far, and nobody sees one of its days without the other.
+        let both = (first, vec![(2, true), (5, true)]);
+        assert_eq!(run(1, &["02", "05"]), [both.clone(), both.clone(), both.clone()]);
+        // The index has lost one.
+        assert_eq!(run(1, &["05"]).last(), Some(&both));
     }
 
     #[test]
