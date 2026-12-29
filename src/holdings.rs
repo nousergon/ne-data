@@ -51,6 +51,10 @@ pub struct Progress {
     run: String,
     pub written_at: Timestamp,
     pub days: BTreeMap<Date, Day>,
+    /// Weekdays without a list although a later day has one, so the SEC was closed. Any other weekday that isn't in
+    /// `days` is one that we lack.
+    #[serde(default)]
+    pub closed: BTreeSet<Date>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -89,10 +93,22 @@ impl Holdings<'_> {
         let sec = Sec::new(self.ask, &self.contact);
         let mut progress = progress(self.store)?;
         let asked = self.today.saturating_sub(days.days());
-        let since = progress.days.keys().next().map_or(asked, |first| asked.min(*first));
+        let known = || progress.days.keys().chain(&progress.closed).copied();
+        let since = known().fold(asked, Date::min);
         let lists = sec
             .lists(since, self.today)
             .map_err(|fault| format!("the lists of filings: {fault}"))?;
+        // A list can come late, and the SEC's index can lack a day that it had.
+        let listed = |day: &Date| lists.contains_key(day) || progress.days.contains_key(day);
+        let weekdays = since
+            .series(1.day())
+            .filter(|day| day.weekday().to_monday_one_offset() < 6);
+        let newest = lists.keys().copied().chain(known()).fold(since, Date::max);
+        progress.closed = weekdays
+            .take_while(|day| *day < newest)
+            .filter(|day| !listed(day))
+            .collect();
+        self.save(&mut progress)?;
         let mut problems = Vec::new();
         for (day, list) in lists {
             let whole = |day: &Day| day.missing.is_empty() && !day.failed;
@@ -103,10 +119,7 @@ impl Holdings<'_> {
             // A report may be in the day's file and not in here. The next run sees that.
             let result = self.day(&sec, day, &list, state);
             state.failed = result.is_err();
-            progress.run = self.run.into();
-            progress.written_at = self.now;
-            let file = serde_json::to_vec(&progress).map_err(|e| e.to_string())?;
-            self.store.write(FILE, file.into())?;
+            self.save(&mut progress)?;
             if let Err(problem) = result {
                 problems.push(format!("{day}: {problem}"));
                 continue;
@@ -123,6 +136,13 @@ impl Holdings<'_> {
         } else {
             Err(problems.join("; "))
         }
+    }
+
+    fn save(&self, progress: &mut Progress) -> Result<(), String> {
+        progress.run = self.run.into();
+        progress.written_at = self.now;
+        let file = serde_json::to_vec(&progress).map_err(|e| e.to_string())?;
+        self.store.write(FILE, file.into())
     }
 
     /// Adds the reports of a day that its file lacks.
@@ -404,6 +424,50 @@ mod tests {
         assert!(progress(&desk.store).unwrap().days[&THURSDAY].failed);
         let (fine, day) = desk.run(FRIDAY.saturating_add(20.weeks()), Ok(()));
         assert_eq!((fine, day.reports, day.failed), (true, 2, false));
+    }
+
+    #[test]
+    fn a_day_that_we_lack_passes_for_one_on_which_the_sec_was_closed() {
+        let desk = Desk::new();
+        let closed_since = |ago: i64, listed: &[&str]| {
+            let answers = |url: &str| match url {
+                _ if url.ends_with("index.json") => {
+                    let items: Vec<_> = listed
+                        .iter()
+                        .map(|day| json!({"name": format!("master.202603{day}.idx")}))
+                        .collect();
+                    Ok(json!({"directory": {"item": items}}))
+                }
+                _ => Err(Fault::Failed("test", "is down".into())),
+            };
+            let job = Holdings {
+                ask: &Fake(&answers),
+                store: &desk.store,
+                contact: String::new(),
+                now: Timestamp::UNIX_EPOCH,
+                today: FRIDAY,
+                run: "test",
+            };
+            let result = job.collect(ago);
+            let closed = progress(&desk.store).unwrap().closed;
+            (result.is_ok(), closed.iter().map(Date::to_string).collect::<Vec<_>>())
+        };
+        let closed = |listed: &[&str]| closed_since(6, listed);
+        // Nobody knows yet about Friday, and the first of March is a Sunday.
+        let (fine, days) = closed(&["02", "05"]);
+        assert_eq!(
+            (fine, days),
+            (false, vec!["2026-03-03".to_owned(), "2026-03-04".to_owned()])
+        );
+        // One came late, and the index has lost another.
+        assert_eq!(closed(&["04", "05"]).1, ["2026-03-03"]);
+        // So did the first of all, which is before the days that are asked for now.
+        let mut before = progress(&desk.store).unwrap();
+        before.days.clear();
+        desk.store
+            .write(FILE, serde_json::to_vec(&before).unwrap().into())
+            .unwrap();
+        assert_eq!(closed_since(1, &["03", "05"]).1, ["2026-03-04"]);
     }
 
     #[test]
