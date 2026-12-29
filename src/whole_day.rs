@@ -127,7 +127,7 @@ mod tests {
         [prices, levels, panel, held, quotes]
     }
 
-    fn table_closes(store: &Store) -> Vec<(Date, String, f64)> {
+    fn table_prices(store: &Store) -> Vec<(Date, String, [f64; 4])> {
         let (_, record) = panel::newest(store).unwrap().unwrap();
         let file = store.read(&record.prices).unwrap().unwrap();
         let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
@@ -139,12 +139,21 @@ mod tests {
                 .unwrap()
                 .as_primitive::<Date32Type>();
             let tickers = batch.column_by_name("ticker").unwrap().as_string::<i32>();
-            let closes = batch.column_by_name("close_raw").unwrap().as_primitive::<Float64Type>();
+            let prices: Vec<_> = ["open_raw", "high_raw", "low_raw", "close_raw"]
+                .into_iter()
+                .map(|name| batch.column_by_name(name).unwrap().as_primitive::<Float64Type>())
+                .collect();
             for at in 0..batch.num_rows() {
+                let values = [
+                    prices[0].value(at),
+                    prices[1].value(at),
+                    prices[2].value(at),
+                    prices[3].value(at),
+                ];
                 rows.push((
                     numbered_day(days.value(at)).unwrap(),
                     tickers.value(at).to_owned(),
-                    closes.value(at),
+                    values,
                 ));
             }
         }
@@ -282,11 +291,11 @@ mod tests {
             assert_eq!(problems, Ok(Vec::<String>::new()), "{name}");
         }
 
-        let first_table = table_closes(&store);
+        let first_table = table_prices(&store);
         let split: Vec<_> = first_table
             .iter()
             .filter(|(_, ticker, _)| ticker == SPLIT)
-            .map(|(day, _, close)| (*day, *close))
+            .map(|(day, _, prices)| (*day, prices[3]))
             .collect();
         assert_eq!(
             split,
@@ -295,6 +304,6 @@ mod tests {
 
         let second = run_jobs(&store, &config, &symbols, &portfolio, &answers, "second");
         assert_eq!(second, [Ok(()), Ok(()), Ok(()), Ok(()), Ok(())]);
-        assert_eq!(table_closes(&store), first_table);
+        assert_eq!(table_prices(&store), first_table);
     }
 }
