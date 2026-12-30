@@ -92,12 +92,14 @@ fn run_checks(checks: &[(&str, Check)], stored: &Stored) -> Result<(), String> {
     let mut failed = Vec::new();
     for (name, check) in checks {
         let problems = check(stored).unwrap_or_else(|problem| vec![problem.into()]);
-        let mut unreadable = None;
+        let mut unreadable = BTreeSet::new();
         for problem in &problems {
             let evidence = problem.symbol.as_deref().and_then(|symbol| {
                 stored
-                    .evidence(symbol, problem.day.unwrap_or(stored.today))
-                    .inspect_err(|error| unreadable = Some(*error))
+                    .evidence(name, symbol, problem.day.unwrap_or(stored.today), &mut unreadable)
+                    .inspect_err(|error| {
+                        unreadable.insert((*error).to_owned());
+                    })
                     .ok()
             });
             warn!(
@@ -108,15 +110,11 @@ fn run_checks(checks: &[(&str, Check)], stored: &Stored) -> Result<(), String> {
                 evidence
             );
         }
-        let unreadable = unreadable.filter(|error| !problems.iter().any(|problem| problem.text == *error));
-        if let Some(problem) = &unreadable {
+        unreadable.retain(|error| !problems.iter().any(|problem| problem.text == *error));
+        for problem in &unreadable {
             warn!(check = name, problem);
         }
-        info!(
-            check = name,
-            problems = problems.len() + usize::from(unreadable.is_some()),
-            "checked"
-        );
+        info!(check = name, problems = problems.len() + unreadable.len(), "checked");
         if !problems.is_empty() {
             failed.push(*name);
         }

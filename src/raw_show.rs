@@ -55,25 +55,45 @@ fn listing(answer: &Answer) -> Result<String, String> {
 }
 
 fn matching(store: &Store, day: Date, url: &str) -> Result<Vec<Answer>, String> {
-    let folder = format!("raw/{day}");
     let mut matches = Vec::new();
-    for name in store.list(&folder)? {
+    visit(store, day, url, |_, at, source, url, body| {
+        matches.push(Answer {
+            at,
+            source: source.to_owned(),
+            url: url.to_owned(),
+            body: Bytes::copy_from_slice(body),
+        });
+    })?;
+    matches.sort_by_key(|answer| answer.at);
+    Ok(matches)
+}
+
+/// Borrow each match while its batch is in memory. Errors name only the folder or file.
+pub(crate) fn visit(
+    store: &Store,
+    day: Date,
+    url: &str,
+    mut visit: impl FnMut(&str, Timestamp, &str, &str, &[u8]),
+) -> Result<(), String> {
+    #[cfg(test)]
+    tests::VISITS.set(tests::VISITS.get() + 1);
+    let folder = format!("raw/{day}");
+    for name in store.list(&folder).map_err(|_| format!("can't list {folder}"))? {
         if !name.ends_with(".parquet") {
             continue;
         }
         let path = format!("{folder}/{name}");
-        let file = store.read(&path)?.ok_or_else(|| format!("{path} is gone"))?;
-        matches.extend(answers(file, url).map_err(|e| format!("can't read {path}: {e}"))?);
+        let error = || format!("can't read {path}");
+        let file = store.read(&path).map_err(|_| error())?.ok_or_else(error)?;
+        answers(file, url, |at, source, url, body| visit(&path, at, source, url, body)).map_err(|_| error())?;
     }
-    matches.sort_by_key(|answer| answer.at);
-    Ok(matches)
+    Ok(())
 }
 
 /// Reads few rows at a time so that the bodies of a batch stay within 32-bit offsets.
 const BATCH: usize = 16;
 
-fn answers(file: Bytes, url: &str) -> Result<Vec<Answer>, FileError> {
-    let mut answers = Vec::new();
+fn answers(file: Bytes, url: &str, mut visit: impl FnMut(Timestamp, &str, &str, &[u8])) -> Result<(), FileError> {
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.with_batch_size(BATCH);
     for batch in reader.build()? {
         let batch = batch?;
@@ -91,23 +111,24 @@ fn answers(file: Bytes, url: &str) -> Result<Vec<Answer>, FileError> {
             .as_binary_opt::<i32>()
             .ok_or(FileError::Column("body"))?;
         for row in 0..batch.num_rows() {
+            if urls.is_null(row) {
+                return Err(FileError::Column("url"));
+            }
             if !urls.value(row).contains(url) {
                 continue;
             }
+            if times.is_null(row) || sources.is_null(row) || bodies.is_null(row) {
+                return Err(FileError::Column("answer"));
+            }
             let at = Timestamp::from_millisecond(times.value(row)).map_err(|_| FileError::Column("at"))?;
-            answers.push(Answer {
-                at,
-                source: sources.value(row).to_owned(),
-                url: urls.value(row).to_owned(),
-                body: Bytes::copy_from_slice(bodies.value(row)),
-            });
+            visit(at, sources.value(row), urls.value(row), bodies.value(row));
         }
     }
-    Ok(answers)
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use arrow::{
@@ -119,7 +140,11 @@ mod tests {
     use super::*;
     use crate::bar::compressed;
 
-    fn keep(store: &Store, name: &str, rows: &[(&str, &str, &str, &[u8])]) {
+    thread_local! {
+        pub(crate) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn keep(store: &Store, name: &str, rows: &[(&str, &str, &str, &[u8])]) {
         let schema = Arc::new(Schema::new(vec![
             Field::new(
                 "at",

@@ -13,7 +13,7 @@ use crate::{
     splits::Split,
 };
 
-const NAME: &str = "polygon";
+pub(crate) const NAME: &str = "polygon";
 /// Polygon renamed itself Massive in 2025. Its old address still works, for now.
 const HOST: &str = "https://api.massive.com/";
 
@@ -35,10 +35,43 @@ struct Row {
     vw: Option<f64>,
 }
 
+pub(crate) fn day_path(day: Date) -> String {
+    format!("/v2/aggs/grouped/locale/us/market/stocks/{day}")
+}
+
 /// Empty when the exchange was closed that day.
 pub fn day(ask: &dyn Ask, key: &str, day: Date) -> Result<Bars, Fault> {
-    let url = format!("{HOST}v2/aggs/grouped/locale/us/market/stocks/{day}?adjusted=false&include_otc=false");
-    let answer = Answer::deserialize(ask.json(NAME, &url, Key::Bearer(key))?).map_err(|_| unreadable())?;
+    let url = format!(
+        "{}{}?adjusted=false&include_otc=false",
+        HOST.trim_end_matches('/'),
+        day_path(day)
+    );
+    read_day(ask.json(NAME, &url, Key::Bearer(key))?)
+}
+
+fn successful(status: &str) -> bool {
+    matches!(status, "OK" | "DELAYED")
+}
+
+/// A missing results list is evidence of an empty day only with an explicit zero count.
+pub(crate) fn kept_day(body: &[u8]) -> Result<Bars, Fault> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| unreadable())?;
+    if let Some(status) = value.get("status")
+        && !successful(status.as_str().ok_or_else(unreadable)?)
+    {
+        return Err(unreadable());
+    }
+    let rows = value["results"].as_array();
+    match value.get("resultsCount") {
+        Some(count) if count.as_u64() == Some(rows.map_or(0, Vec::len) as u64) => (),
+        None if rows.is_some() => (),
+        _ => return Err(unreadable()),
+    }
+    read_day(value)
+}
+
+fn read_day(value: serde_json::Value) -> Result<Bars, Fault> {
+    let answer = Answer::deserialize(value).map_err(|_| unreadable())?;
     let bar = |row: Row| {
         let bar = Bar {
             open: paid(Some(price(row.o))),
@@ -234,7 +267,7 @@ fn all<T: DeserializeOwned>(
             return Err(unreadable());
         }
         let page: Page<T> = Page::deserialize(ask.json(NAME, &url, Key::Bearer(key))?).map_err(|_| unreadable())?;
-        if page.status.is_some_and(|status| status != "OK" && status != "DELAYED") {
+        if page.status.as_deref().is_some_and(|status| !successful(status)) {
             return Err(unreadable());
         }
         // Only a whole answer without rows can lack the field.

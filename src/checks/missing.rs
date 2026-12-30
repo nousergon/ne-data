@@ -102,6 +102,7 @@ mod tests {
         assert_eq!(
             evidence,
             json!({
+                "vendor": null,
                 "delisted": [{"day": WEDNESDAY, "name": "Gone Co"}],
                 "names": [{"ticker": "GONE", "from": null, "until": WEDNESDAY},
                           {"ticker": "QNEWX", "from": WEDNESDAY, "until": null}],
