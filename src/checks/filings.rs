@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use jiff::ToSpan;
 
-use super::{Stored, weekdays_before};
+use super::{Problem, Stored, weekdays_before};
 use crate::{filings, members};
 
 const DAYS: usize = 3;
@@ -14,7 +14,7 @@ const DAYS: usize = 3;
 const QUARTER: i64 = 130;
 const YEAR: i64 = 400;
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     if stored.config.sec_contact_env.is_none() {
         return Ok(Vec::new());
     }
@@ -44,8 +44,16 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     let members: BTreeSet<String> = members::newest(stored.store)?.into_iter().map(|m| m.symbol).collect();
     let unknown = progress.without_company.intersection(&members);
     problems.extend(unknown.map(|symbol| format!("the SEC names no company for {symbol}")));
-    for symbol in &stored.symbols.listed {
-        let member = stored.symbols.securities.company(symbol, stored.today);
+    let mut problems: Vec<_> = problems.into_iter().map(Problem::from).collect();
+    let register = match stored.register() {
+        Ok(register) => register,
+        Err(error) => {
+            problems.push(error.into());
+            return Ok(problems);
+        }
+    };
+    for symbol in stored.listed {
+        let member = register.company(symbol, stored.today);
         let company = member
             .map(|(_, company)| company)
             .or(progress.others.get(symbol).copied());
@@ -53,13 +61,17 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
         // A stock on one's own list can be a fund, which has no reports.
         let new = member.is_none_or(|(since, _)| since >= stored.today.saturating_sub(QUARTER.days()));
         if newest.is_none() && !new {
-            problems.push(format!("there is no report of {symbol}"));
+            problems.push(Problem::at(symbol, None, format!("there is no report of {symbol}")));
         }
         if let Some(newest) = newest {
             let abroad = ["20-F", "40-F", "6-K"].contains(&newest.form.trim_end_matches("/A"));
             let patience = if abroad { YEAR } else { QUARTER };
             if newest.filed < stored.today.saturating_sub(patience.days()) {
-                problems.push(format!("the newest report of {symbol} is from {}", newest.filed));
+                problems.push(Problem::at(
+                    symbol,
+                    Some(newest.filed),
+                    format!("the newest report of {symbol} is from {}", newest.filed),
+                ));
             }
         }
     }
@@ -74,6 +86,27 @@ mod tests {
     use crate::{fake::*, securities::Securities};
 
     #[test]
+    fn a_missing_report_gets_a_made_up_day() {
+        let mut desk = Desk::new(&["QNOFX"]);
+        desk.config.sec_contact_env = Some(String::new());
+        let since = MONDAY.saturating_sub(200.days());
+        let mut register = Securities::default();
+        register.see("QNOFX", &[], false, since).unwrap();
+        register.belongs("QNOFX", 1, since);
+        register.write(&desk.store).unwrap();
+        let list = json!({"by_symbol": {"QNOFX": [{"day": FRIDAY}, {"day": since}]}});
+        desk.store.write("delisted.json", list.to_string().into()).unwrap();
+
+        let lines = desk.warnings("filings", check, MONDAY);
+        let report = lines.last().unwrap();
+        assert_eq!(report["problem"], "there is no report of QNOFX");
+        assert_eq!(report["symbol"], "QNOFX");
+        assert!(report.get("day").is_none());
+        let evidence: serde_json::Value = serde_json::from_str(report["evidence"].as_str().unwrap()).unwrap();
+        assert_eq!(evidence["delisted"], json!([{"day": FRIDAY, "name": null}]));
+    }
+
+    #[test]
     fn a_company_without_new_reports_looks_healthy() {
         let mut desk = Desk::new(&["AAA", "BBB"]);
         assert!(desk.check(check, MONDAY).is_empty());
@@ -84,7 +117,7 @@ mod tests {
             register.see(symbol, &[], false, WEDNESDAY).unwrap();
             register.belongs(symbol, company, WEDNESDAY);
         }
-        desk.symbols.securities = register;
+        register.write(&desk.store).unwrap();
         let old = json!({"filed": "2025-10-01", "form": "10-Q"});
         let abroad = json!({"filed": "2025-10-01", "form": "20-F"});
         let companies = json!({

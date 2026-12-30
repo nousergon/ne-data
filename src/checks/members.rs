@@ -1,12 +1,12 @@
 //! Is the list of each index whole and new? If it can't be had, the last one stays in use. That is right for a few
 //! days, and then new members are missed.
 
-use super::{Stored, weekdays_before};
+use super::{Problem, Stored, weekdays_before};
 use crate::members;
 
 const DAYS: usize = 5;
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     let members = members::newest(stored.store)?;
     let since = weekdays_before(stored.today, DAYS);
     let mut problems = Vec::new();
@@ -22,7 +22,7 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
             problems.push(format!("the weights in {index} add up to {weight:.1}%"));
         }
     }
-    Ok(problems)
+    Ok(problems.into_iter().map(Problem::from).collect())
 }
 
 #[cfg(test)]

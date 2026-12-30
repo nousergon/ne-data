@@ -1,11 +1,11 @@
 //! Do the reports of the big holders still come? There are some on every day that has filings.
 
-use super::{Stored, weekdays_before};
+use super::{Problem, Stored, weekdays_before};
 use crate::holdings;
 
 const DAYS: usize = 3;
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     if stored.config.sec_contact_env.is_none() {
         return Ok(Vec::new());
     }
@@ -30,7 +30,7 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
         let missing = state.missing.len();
         problems.push(format!("{missing} reports of big holders from {day} never came"));
     }
-    Ok(problems)
+    Ok(problems.into_iter().map(Problem::from).collect())
 }
 
 #[cfg(test)]

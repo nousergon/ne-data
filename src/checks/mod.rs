@@ -1,12 +1,15 @@
 //! Small checks over the store, for what no single run can see. Each is one file here. They only read.
 
+use std::collections::BTreeSet;
+
 use jiff::{ToSpan, civil::Date};
 use tracing::{info, warn};
 
-use crate::{config::Config, members::Symbols, store::Store};
+use crate::{config::Config, store::Store};
 
 mod corrected;
 mod delisted;
+mod evidence;
 mod filings;
 pub(crate) mod freshness;
 mod holdings;
@@ -23,12 +26,45 @@ pub(crate) mod strangers;
 pub struct Stored<'a> {
     pub store: &'a Store,
     pub config: &'a Config,
-    pub symbols: &'a Symbols,
+    pub listed: &'a BTreeSet<String>,
     pub today: Date,
+    pub files: evidence::Files,
 }
 
-/// Returns its problems, each as one short sentence.
-type Check = fn(&Stored) -> Result<Vec<String>, String>;
+#[derive(Debug, PartialEq)]
+pub struct Problem {
+    text: String,
+    symbol: Option<String>,
+    day: Option<Date>,
+}
+
+impl Problem {
+    fn at(symbol: &str, day: Option<Date>, text: String) -> Self {
+        Self {
+            text,
+            symbol: Some(symbol.to_owned()),
+            day,
+        }
+    }
+}
+
+impl From<String> for Problem {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            symbol: None,
+            day: None,
+        }
+    }
+}
+
+impl From<&str> for Problem {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+type Check = fn(&Stored) -> Result<Vec<Problem>, String>;
 
 const CHECKS: &[(&str, Check)] = &[
     ("corrected", corrected::check),
@@ -55,11 +91,32 @@ pub fn run(stored: &Stored) -> Result<(), String> {
 fn run_checks(checks: &[(&str, Check)], stored: &Stored) -> Result<(), String> {
     let mut failed = Vec::new();
     for (name, check) in checks {
-        let problems = check(stored).unwrap_or_else(|problem| vec![problem]);
+        let problems = check(stored).unwrap_or_else(|problem| vec![problem.into()]);
+        let mut unreadable = None;
         for problem in &problems {
+            let evidence = problem.symbol.as_deref().and_then(|symbol| {
+                stored
+                    .evidence(symbol, problem.day.unwrap_or(stored.today))
+                    .inspect_err(|error| unreadable = Some(*error))
+                    .ok()
+            });
+            warn!(
+                check = name,
+                problem = problem.text,
+                symbol = problem.symbol,
+                day = problem.day.map(tracing::field::display),
+                evidence
+            );
+        }
+        let unreadable = unreadable.filter(|error| !problems.iter().any(|problem| problem.text == *error));
+        if let Some(problem) = &unreadable {
             warn!(check = name, problem);
         }
-        info!(check = name, problems = problems.len(), "checked");
+        info!(
+            check = name,
+            problems = problems.len() + usize::from(unreadable.is_some()),
+            "checked"
+        );
         if !problems.is_empty() {
             failed.push(*name);
         }
@@ -88,7 +145,7 @@ mod tests {
     pub struct Desk {
         pub store: Store,
         pub config: Config,
-        pub symbols: Symbols,
+        pub listed: BTreeSet<String>,
         _folder: tempfile::TempDir,
     }
 
@@ -110,47 +167,58 @@ mod tests {
                     fred_key_env: None,
                     sec_contact_env: None,
                 },
-                symbols: Symbols {
-                    listed: listed.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>(),
-                    ..Symbols::default()
-                },
+                listed: listed.iter().map(|s| (*s).to_owned()).collect(),
                 _folder: folder,
             }
         }
 
-        pub fn check(&self, check: Check, today: Date) -> Vec<String> {
-            let (store, config, symbols) = (&self.store, &self.config, &self.symbols);
-            check(&Stored {
-                store,
-                config,
-                symbols,
+        fn stored(&self, today: Date) -> Stored<'_> {
+            Stored {
+                store: &self.store,
+                config: &self.config,
+                listed: &self.listed,
                 today,
-            })
-            .unwrap()
+                files: Default::default(),
+            }
+        }
+
+        pub fn check(&self, check: Check, today: Date) -> Vec<String> {
+            check(&self.stored(today))
+                .unwrap()
+                .into_iter()
+                .map(|problem| problem.text)
+                .collect()
         }
 
         fn run(&self, checks: &[(&str, Check)]) -> Result<(), String> {
-            run_checks(
-                checks,
-                &Stored {
-                    store: &self.store,
-                    config: &self.config,
-                    symbols: &self.symbols,
-                    today: crate::fake::WEDNESDAY,
-                },
-            )
+            run_checks(checks, &self.stored(crate::fake::WEDNESDAY))
+        }
+
+        pub fn warnings(&self, name: &str, check: Check, today: Date) -> Vec<serde_json::Value> {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let log = crate::json_log(file.reopen().unwrap());
+            tracing::subscriber::with_default(log, || {
+                let result = run_checks(&[(name, check)], &self.stored(today));
+                assert_eq!(result, Err(format!("found a problem: {name}")));
+            });
+            std::fs::read_to_string(file.path())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|line| line["level"] == "WARN")
+                .collect()
         }
     }
 
-    fn healthy(_: &Stored) -> Result<Vec<String>, String> {
+    fn healthy(_: &Stored) -> Result<Vec<Problem>, String> {
         Ok(Vec::new())
     }
 
-    fn found(_: &Stored) -> Result<Vec<String>, String> {
-        Ok(vec!["something is wrong".to_owned()])
+    fn found(_: &Stored) -> Result<Vec<Problem>, String> {
+        Ok(vec!["something is wrong".into()])
     }
 
-    fn cannot(_: &Stored) -> Result<Vec<String>, String> {
+    fn cannot(_: &Stored) -> Result<Vec<Problem>, String> {
         Err("could not check".to_owned())
     }
 
@@ -168,7 +236,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static RAN: AtomicUsize = AtomicUsize::new(0);
-        fn after(_: &Stored) -> Result<Vec<String>, String> {
+        fn after(_: &Stored) -> Result<Vec<Problem>, String> {
             RAN.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
         }

@@ -134,7 +134,11 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         info!("start");
         members::Symbols::default()
     } else {
-        let symbols = members::Symbols::read(&store, others, now.date())?;
+        let symbols = if matches!(command.job, Job::Check) {
+            members::Symbols::lists(&store, others, now.date())?
+        } else {
+            members::Symbols::read(&store, others, now.date())?
+        };
         info!(symbols = symbols.listed.len(), "start");
         symbols
     };
@@ -236,9 +240,10 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         Job::Raw { day, url, list } => raw_show::run(&store, *day, url, *list),
         Job::Compare { table } => compare::run(&store, table),
         Job::Check => checks::run(&checks::Stored {
+            files: Default::default(),
             store: &store,
             config: &config,
-            symbols: &symbols,
+            listed: &symbols.listed,
             today: now.date(),
         }),
     };

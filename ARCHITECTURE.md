@@ -28,7 +28,7 @@ One row per module. A new module adds its row.
 | `src/holdings.rs` | The job and the files with the reports of big holders |
 | `src/compare.rs` | What differs between the newest table and another one |
 | `src/published.rs` | Which table readers had at a past moment |
-| `src/checks/` | What no single run can see, such as a job that stopped. One file per check |
+| `src/checks/` | What no single run can see, such as a job that stopped. One file per check. Evidence for a finding comes from the store |
 | `src/bar.rs` | One symbol's day, and the file that holds many of them |
 | `src/sources/` | One file per vendor: its address, and its answer as what we keep. `sec.rs` asks, and `xbrl.rs` and `thirteen_f.rs` read its two kinds of files |
 | `src/raw.rs` | Keeping every vendor's answer as it came, unless the vendor itself keeps it for ever |
