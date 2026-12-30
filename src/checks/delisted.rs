@@ -2,17 +2,16 @@
 
 use jiff::ToSpan;
 
-use super::Stored;
-use crate::delisted::Delisted;
+use super::{Problem, Stored};
 
 /// A failed answer is normal for a few days.
 const RECENT: i64 = 5;
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     let mut problems = Vec::new();
     let newest = stored.today.saturating_sub(RECENT.days());
-    if let Some(day) = Delisted::read(stored.store)?.through().filter(|day| *day < newest) {
-        problems.push(format!("the list of delisted stocks is from {day}"));
+    if let Some(day) = stored.delisted()?.through().filter(|day| *day < newest) {
+        problems.push(format!("the list of delisted stocks is from {day}").into());
     }
     Ok(problems)
 }

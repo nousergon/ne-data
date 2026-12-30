@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::civil::Date;
 
-use super::Stored;
+use super::{Problem, Stored};
 use crate::{bar::PriceFile, prices};
 
 const FILE: &str = "levels.parquet";
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     let levels = &stored.config.levels;
     if levels.is_empty() {
         return Ok(Vec::new());
@@ -33,7 +33,7 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     for (day, found) in on_day {
         // Some rates are published on holidays of the exchange.
         if found * 2 > levels.len() && day.weekday().to_monday_one_offset() < 6 && !held.contains(&day) {
-            problems.push(format!("no prices for {day}"));
+            problems.push(format!("no prices for {day}").into());
         }
     }
     Ok(problems)

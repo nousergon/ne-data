@@ -13,7 +13,7 @@ use crate::{
     store::Store,
 };
 
-const FILE: &str = "splits.json";
+pub(crate) const FILE: &str = "splits.json";
 /// Vendors correct and complete the last days.
 const AGAIN: i64 = 30;
 /// Splits are announced ahead, so a day on which the vendor is down does no harm.

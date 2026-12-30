@@ -60,11 +60,22 @@ pub struct Symbols {
 impl Symbols {
     /// The newest members and `others`, which is the person's own list.
     pub fn read(store: &Store, others: BTreeSet<String>, today: Date) -> Result<Self, String> {
+        let securities = Securities::read(store)?;
+        let mut symbols = Self::lists(store, others, today)?;
+        symbols.securities = securities;
+        // A stock that has a new name isn't gone.
+        let newest = &symbols.securities;
+        symbols.departed.retain(|symbol| {
+            !symbols.listed.contains(symbol) && newest.ticker(&newest.id(symbol, today), today) == *symbol
+        });
+        Ok(symbols)
+    }
+
+    /// Checks can still use the member lists when the register can't be read.
+    pub fn lists(store: &Store, others: BTreeSet<String>, today: Date) -> Result<Self, String> {
         let mut symbols = Self {
             listed: others,
-            departed: BTreeSet::new(),
-            securities: Securities::read(store)?,
-            file: None,
+            ..Self::default()
         };
         let files = store.list(FOLDER)?;
         let Some((newest, older)) = files.split_last() else {
@@ -79,11 +90,6 @@ impl Symbols {
                 .departed
                 .extend(list(store, name)?.members.into_iter().map(|member| member.symbol));
         }
-        // A stock that has a new name isn't gone.
-        let newest = &symbols.securities;
-        symbols.departed.retain(|symbol| {
-            !symbols.listed.contains(symbol) && newest.ticker(&newest.id(symbol, today), today) == *symbol
-        });
         symbols.file = Some(format!("{FOLDER}/{}", files[files.len() - 1]));
         Ok(symbols)
     }

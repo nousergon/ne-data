@@ -1,9 +1,9 @@
 //! Did all jobs run? Then the newest table was published on the last weekday or later, and its last day is new too.
 
-use super::{Stored, weekdays_before};
+use super::{Problem, Stored, weekdays_before};
 use crate::panel;
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     let Some((_, newest)) = panel::newest(stored.store)? else {
         return Ok(vec!["no table was ever published".into()]);
     };
@@ -16,7 +16,7 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     // The last weekday may have been a holiday.
     let old = newest.day < weekdays_before(stored.today, 2);
     let old = old.then(|| format!("the newest table ends on {}", newest.day));
-    Ok(late.into_iter().chain(old).collect())
+    Ok(late.into_iter().chain(old).map(Problem::from).collect())
 }
 
 #[cfg(test)]
@@ -37,10 +37,14 @@ mod tests {
             .write("panel/published/00000001.json", record.to_string().into())
             .unwrap();
         assert!(desk.check(check, FRIDAY).is_empty());
-        assert_eq!(
-            desk.check(check, MONDAY),
-            [format!("the newest table is from {THURSDAY}")]
-        );
+        desk.store.write("dividends.parquet", "broken".into()).unwrap();
+        let lines = desk.warnings("freshness", check, MONDAY);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["check"], "freshness");
+        assert_eq!(lines[0]["problem"], format!("the newest table is from {THURSDAY}"));
+        for key in ["symbol", "day", "evidence"] {
+            assert!(lines[0].get(key).is_none());
+        }
         // The table is made anew each day, but the prices stopped.
         let record = json!({"version": 1, "day": WEDNESDAY, "run": "", "published_at": "2026-03-09T12:00:00Z",
             "prices": "", "adjustments": "", "contributions": "", "members": null, "rows": 1});

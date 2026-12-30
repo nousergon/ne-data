@@ -3,43 +3,34 @@
 
 use std::collections::BTreeMap;
 
-use jiff::civil::Date;
-use serde::Deserialize;
+use super::{Problem, Stored};
 
-use super::Stored;
-
-const FILE: &str = "securities.json";
-
-#[derive(Deserialize)]
-struct Security {
-    id: String,
-    #[serde(default)]
-    tickers: BTreeMap<Date, String>,
-    #[serde(default)]
-    identifiers: BTreeMap<String, Date>,
-}
-
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
-    let securities: Vec<Security> = stored.store.read_json(FILE)?.unwrap_or_default();
-    let mut tickers: BTreeMap<(String, Date), Vec<String>> = BTreeMap::new();
-    let mut identifiers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for security in securities {
-        if let Some((since, ticker)) = security.tickers.into_iter().next_back() {
-            tickers.entry((ticker, since)).or_default().push(security.id.clone());
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
+    let mut tickers = BTreeMap::new();
+    let mut identifiers = BTreeMap::new();
+    for security in stored.register()?.entries() {
+        if let Some((since, ticker)) = security.tickers.last_key_value() {
+            tickers
+                .entry((ticker, since))
+                .or_insert_with(Vec::new)
+                .push(security.id.as_str());
         }
-        for identifier in security.identifiers.into_keys() {
-            identifiers.entry(identifier).or_default().push(security.id.clone());
+        for identifier in security.identifiers.keys() {
+            identifiers
+                .entry(identifier)
+                .or_insert_with(Vec::new)
+                .push(security.id.as_str());
         }
     }
     let mut problems = Vec::new();
     for ((ticker, _), ids) in tickers {
         if ids.len() > 1 {
-            problems.push(format!("{ticker} is the newest ticker of {}", ids.join(" and ")));
+            problems.push(format!("{ticker} is the newest ticker of {}", ids.join(" and ")).into());
         }
     }
     for (identifier, ids) in identifiers {
         if ids.len() > 1 {
-            problems.push(format!("{identifier} is held by {}", ids.join(" and ")));
+            problems.push(format!("{identifier} is held by {}", ids.join(" and ")).into());
         }
     }
     Ok(problems)

@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 
 use jiff::civil::Date;
 
-use super::{Stored, weekdays_before};
+use super::{Problem, Stored, weekdays_before};
 use crate::bar::PriceFile;
 
 const FILE: &str = "levels.parquet";
 const DAYS: usize = 5;
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     let levels = &stored.config.levels;
     if levels.is_empty() {
         return Ok(Vec::new());
@@ -29,8 +29,8 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     for name in levels.keys() {
         match newest.get(name.as_str()) {
-            None => problems.push(format!("{name} has no rows")),
-            Some(day) if *day < since => problems.push(format!("{name} ends on {day}")),
+            None => problems.push(format!("{name} has no rows").into()),
+            Some(day) if *day < since => problems.push(format!("{name} ends on {day}").into()),
             Some(_) => {}
         }
     }

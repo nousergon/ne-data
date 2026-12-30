@@ -272,9 +272,10 @@ mod tests {
         assert_eq!(first, [Ok(()), Ok(()), Ok(()), Ok(()), Ok(())]);
 
         let stored = Stored {
+            files: Default::default(),
             store: &store,
             config: &config,
-            symbols: &symbols,
+            listed: &symbols.listed,
             today: MONDAY,
         };
         let checks = [
@@ -288,7 +289,7 @@ mod tests {
             ("strangers", checks::strangers::check(&stored)),
         ];
         for (name, problems) in checks {
-            assert_eq!(problems, Ok(Vec::<String>::new()), "{name}");
+            assert_eq!(problems, Ok(Vec::new()), "{name}");
         }
 
         let first_table = table_prices(&store);

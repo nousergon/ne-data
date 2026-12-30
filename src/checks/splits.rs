@@ -6,8 +6,8 @@ use jiff::ToSpan;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
 
-use super::Stored;
-use crate::{bar::numbered_day, splits::Splits};
+use super::{Problem, Stored};
+use crate::bar::numbered_day;
 
 /// A split that the prices don't show is normal for a few days.
 const RECENT: i64 = 5;
@@ -20,17 +20,21 @@ struct Record {
     adjustments: String,
 }
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
-    let mut problems = Vec::new();
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
+    let mut problems = unseen(stored)?;
     let newest = stored.today.saturating_sub(RECENT.days());
-    if let Some(asked) = Splits::read(stored.store)?.asked().filter(|asked| *asked < newest) {
-        problems.push(format!("the list of splits is from {asked}"));
+    match stored.splits() {
+        Ok(list) => {
+            if let Some(asked) = list.asked().filter(|asked| *asked < newest) {
+                problems.insert(0, format!("the list of splits is from {asked}").into());
+            }
+        }
+        Err(error) => problems.push(error.into()),
     }
-    problems.extend(unseen(stored)?);
     Ok(problems)
 }
 
-fn unseen(stored: &Stored) -> Result<Vec<String>, String> {
+fn unseen(stored: &Stored) -> Result<Vec<Problem>, String> {
     let Some(name) = stored.store.list(PUBLISHED)?.pop() else {
         return Ok(Vec::new());
     };
@@ -75,14 +79,18 @@ fn unseen(stored: &Stored) -> Result<Vec<String>, String> {
                 continue;
             }
             let ticker = tickers.value(row);
-            if !stored.symbols.listed.contains(ticker) {
+            if !stored.listed.contains(ticker) {
                 continue;
             }
             let day = numbered_day(days.value(row)).ok_or("the adjustments file has a day that isn't one")?;
             if day < oldest || day > newest {
                 continue;
             }
-            problems.push(format!("{ticker} has an unseen split on {day}"));
+            problems.push(Problem::at(
+                ticker,
+                Some(day),
+                format!("{ticker} has an unseen split on {day}"),
+            ));
         }
     }
     Ok(problems)
@@ -168,9 +176,13 @@ mod tests {
         // The newest record names the file to read.
         publish(&desk, 1, "panel/empty.parquet");
         publish(&desk, 2, "panel/adjustments.parquet");
-        assert_eq!(
-            desk.check(check, MONDAY),
-            [format!("AAA has an unseen split on {late}")]
-        );
+        let problem = format!("AAA has an unseen split on {late}");
+        assert_eq!(desk.check(check, MONDAY), [problem.as_str()]);
+        desk.store.write("splits.json", "broken".into()).unwrap();
+        let lines = desk.warnings("splits", check, MONDAY);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["problem"], problem);
+        assert_eq!(lines[0]["day"], json!(late));
+        assert_eq!(lines[1]["problem"], "can't read splits.json");
     }
 }

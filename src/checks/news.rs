@@ -2,13 +2,13 @@
 
 use jiff::ToSpan;
 
-use super::Stored;
+use super::{Problem, Stored};
 use crate::news;
 
 /// How long a source may be down, in days.
 const PATIENCE: i64 = 2;
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     if stored.config.news.is_empty() && stored.config.portfolio.is_none() {
         return Ok(Vec::new());
     }
@@ -22,7 +22,7 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
     let since = stored.today.saturating_sub(PATIENCE.days());
     let failing = news.failing.iter().filter(|(_, first)| **first < since);
     problems.extend(failing.map(|(source, first)| format!("no news from {source} since {first}")));
-    Ok(problems)
+    Ok(problems.into_iter().map(Problem::from).collect())
 }
 
 #[cfg(test)]

@@ -9,20 +9,20 @@ use tracing::warn;
 
 use crate::{config::Same, store::Store};
 
-const FILE: &str = "securities.json";
+pub(crate) const FILE: &str = "securities.json";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Security {
+pub(crate) struct Security {
     /// Its first ticker, with a number if that was taken before.
-    id: String,
+    pub id: String,
     /// The ids that were joined with it, the closest first. They still own their history folders and must never be given
     /// out again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     former_ids: Vec<String>,
     /// By the day since when we know it. What it was called before the first one, we don't know.
-    tickers: BTreeMap<Date, String>,
+    pub tickers: BTreeMap<Date, String>,
     /// Such as `CUSIP 037833100`, by the day since when we know it.
-    identifiers: BTreeMap<String, Date>,
+    pub identifiers: BTreeMap<String, Date>,
     /// The SEC's number of the company, by the day since when we know it. Two share classes have the same one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     companies: BTreeMap<Date, u64>,
@@ -38,6 +38,7 @@ impl Security {
 }
 
 /// A ticker, and the days on which a security had it.
+#[derive(Serialize)]
 pub struct Name {
     pub ticker: String,
     from: Option<Date>,
@@ -56,6 +57,10 @@ pub struct Securities(Vec<Security>);
 impl Securities {
     pub fn read(store: &Store) -> Result<Self, String> {
         Ok(store.read_json(FILE)?.map(Self).unwrap_or_default())
+    }
+
+    pub fn entries(&self) -> &[Security] {
+        &self.0
     }
 
     pub fn write(&self, store: &Store) -> Result<(), String> {

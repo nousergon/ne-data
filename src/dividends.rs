@@ -24,7 +24,7 @@ use crate::{
     store::Store,
 };
 
-const FILE: &str = "dividends.parquet";
+pub(crate) const FILE: &str = "dividends.parquet";
 /// Every request goes back so far from the last whole list. Then a correction always arrives, and what some lists lack by
 /// mistake comes back with a later one, however long the pause. Of a thousand dividends, one is paid later than this.
 const BACK: i64 = 100;
@@ -121,6 +121,13 @@ impl Dividends {
 
     pub fn through(&self) -> Option<Date> {
         self.about.through
+    }
+
+    pub fn between(&self, first: Date, last: Date) -> impl Iterator<Item = &Dividend> {
+        self.rows
+            .range((first, String::new(), String::new())..)
+            .map(|(_, row)| row)
+            .take_while(move |row| row.ex <= last)
     }
 
     /// The dollars that each share pays to those who had it before that day.

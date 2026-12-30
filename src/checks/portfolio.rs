@@ -2,7 +2,7 @@
 
 use jiff::civil::Date;
 
-use super::{Stored, weekdays_before};
+use super::{Problem, Stored, weekdays_before};
 use crate::{portfolio, quotes};
 
 /// Exchanges abroad have other holidays than ours, and some are closed for a week.
@@ -10,7 +10,7 @@ const DAYS: usize = 7;
 /// How many weekdays a symbol may have trouble before somebody has to look.
 const PATIENCE: usize = 3;
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     if stored.config.portfolio.is_none() {
         return Ok(Vec::new());
     }
@@ -68,7 +68,7 @@ pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
         let last = last.map_or("never".into(), |last: Date| last.to_string());
         problems.push(format!("the last price of {name}: {last}"));
     }
-    Ok(problems)
+    Ok(problems.into_iter().map(Problem::from).collect())
 }
 
 #[cfg(test)]

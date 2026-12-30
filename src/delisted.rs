@@ -8,7 +8,7 @@ use tracing::info;
 
 use crate::{http::Ask, sources::polygon, store::Store};
 
-const FILE: &str = "delisted.json";
+pub(crate) const FILE: &str = "delisted.json";
 /// The first time we ask for this many days.
 const BACK: i64 = 100;
 /// Later we ask from this many days before the last whole answer.
@@ -33,6 +33,10 @@ pub struct Delisted {
 impl Delisted {
     pub fn read(store: &Store) -> Result<Self, String> {
         Ok(store.read_json(FILE)?.unwrap_or_default())
+    }
+
+    pub fn of(&self, symbol: &str) -> &[Delisting] {
+        self.by_symbol.get(symbol).map_or(&[], Vec::as_slice)
     }
 
     /// The day of the last whole answer.

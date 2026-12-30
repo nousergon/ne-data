@@ -2,19 +2,21 @@
 
 use jiff::ToSpan;
 
-use super::Stored;
+use super::{Problem, Stored};
 use crate::prices;
 
 /// For so many days after the correction somebody can look.
 const RECENT: i64 = 5;
 
-pub fn check(stored: &Stored) -> Result<Vec<String>, String> {
+pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     let since = stored.today.saturating_sub(RECENT.days());
     let mut problems = Vec::new();
     for (day, file) in prices::files(stored.store)? {
         for (symbol, _) in file.about.corrected.iter().filter(|(_, seen)| **seen >= since) {
-            problems.push(format!(
-                "the settled price of {symbol} on {day} was replaced by one more than 5% away"
+            problems.push(Problem::at(
+                symbol,
+                Some(day),
+                format!("the settled price of {symbol} on {day} was replaced by one more than 5% away"),
             ));
         }
     }
