@@ -154,6 +154,11 @@ fn compare<'a>(ours: &'a Table, theirs: &'a Table, adjustments: &[Adjustment]) -
     (same, found.into_values().collect())
 }
 
+/// Allow for representation error at exactly half a cent.
+pub fn within_rounding(ours: f64, theirs: f64) -> bool {
+    (ours - theirs).abs() <= ROUNDING + f64::EPSILON * ours.abs().max(theirs.abs())
+}
+
 /// Why a symbol's closing prices differ, when its adjustments and the prices prove it. `other size` is only a hint,
 /// not proof, so a symbol with it still counts as unexplained.
 fn explain(symbol: &str, ours: &Table, theirs: &Table, adjustments: &[Adjustment]) -> Option<String> {
@@ -169,8 +174,7 @@ fn explain(symbol: &str, ours: &Table, theirs: &Table, adjustments: &[Adjustment
             (None, None) => continue,
             _ => return None,
         };
-        // Allow for the representation error in the two prices at exactly half a cent.
-        rounding &= (ours - theirs).abs() <= ROUNDING + f64::EPSILON * ours.abs().max(theirs.abs());
+        rounding &= within_rounding(ours, theirs);
         common.push((key.1, ours / theirs));
     }
     let &(_, ratio) = common.last()?;
