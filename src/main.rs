@@ -9,6 +9,7 @@ use uuid::Uuid;
 mod bar;
 mod checks;
 mod compare;
+mod compare_members;
 mod config;
 mod contributions;
 mod delisted;
@@ -98,6 +99,11 @@ enum Job {
         /// A Parquet file on this machine.
         table: PathBuf,
     },
+    /// Compare index members, sectors and industries on the day in another collector's JSON file. It only reads.
+    CompareMembers {
+        /// A local JSON file with the date, both ticker lists and both classification maps.
+        file: PathBuf,
+    },
     /// Look for what no single run can see, such as a job that stopped. It only reads.
     Check,
     /// Show what a vendor sent on a day, or list each matching answer. It only reads.
@@ -121,6 +127,9 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     }
     if let Job::MembersOn { day } = &command.job {
         return members_on::run(&store, *day).map_err(Into::into);
+    }
+    if let Job::CompareMembers { file } = &command.job {
+        return compare_members::run(&store, file).map_err(Into::into);
     }
     if let Job::Raw { day, url, list } = &command.job {
         return raw_show::run(&store, *day, url, *list).map_err(Into::into);
@@ -239,6 +248,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         Job::Published { at } => published::run(&store, *at),
         Job::Raw { day, url, list } => raw_show::run(&store, *day, url, *list),
         Job::Compare { table } => compare::run(&store, table),
+        Job::CompareMembers { file } => compare_members::run(&store, file),
         Job::Check => checks::run(&checks::Stored {
             files: Default::default(),
             store: &store,

@@ -63,6 +63,10 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 - `register`: two securities have the same newest ticker since the same day, or share an identifier.
 - `strangers`: Polygon's prices of a stock are another company's than Yahoo's.
 
+Run `ne-data compare-members FILE` to compare another collector's JSON file with the list that `members-on` reads for its `date` (YYYY-MM-DD). Supply `sp500_tickers` and `sp400_tickers` as arrays of symbols, and `sector_map` and `sub_industry_map` as maps from symbol to text. The command only reads and asks no vendor.
+
+It treats dots and hyphens alike in symbols. For each index it logs `member differs` for each membership, sector or industry difference. Both maps are required. A missing or blank classification for a shared member counts as a difference and appears as `unknown`. The `members compared` line counts fully matching memberships in `same` and difference lines in `differs`.
+
 If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol whose prices or volumes differ. If closing prices stay within half a cent on every shared day, it reports `rounding`. Otherwise, when the newest prices agree and our applied adjustments explain every step in the price ratio, it names the dividends or splits `they lack` or have at an `other size`. It reports `other size` only when the adjustment falls on the later of the two shared days and our table has no price between them. `other size` is only a hint, not proof, so a symbol with it still counts in `unexplained`; only `rounding` and `they lack` without any `other size` take a symbol out. The `unexplained` count on the `compared` line includes symbols with unexplained closing prices and symbols found in only one table. An extra day alone does not count.
 
 Daily files, histories and levels:
