@@ -14,11 +14,8 @@ fn symbol(text: &str) -> String {
     text.replace('.', "-")
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
-    value
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| format!("invalid text in {key}"))
+fn nonblank(text: &str) -> bool {
+    !text.trim().is_empty()
 }
 
 fn labels<'a>(file: &'a Value, key: &str) -> Result<BTreeMap<String, &'a str>, String> {
@@ -27,8 +24,8 @@ fn labels<'a>(file: &'a Value, key: &str) -> Result<BTreeMap<String, &'a str>, S
         .as_object()
         .ok_or_else(|| format!("missing or invalid {key}"))?
     {
-        let label = text(value, key)?;
-        if name.trim().is_empty() || labels.insert(symbol(name), label).is_some() {
+        let label = value.as_str().ok_or_else(|| format!("invalid text in {key}"))?;
+        if !nonblank(name) || labels.insert(symbol(name), label).is_some() {
             return Err(format!("invalid symbol in {key}"));
         }
     }
@@ -51,7 +48,10 @@ pub fn run(store: &Store, file: &Path) -> Result<(), String> {
             .as_array()
             .ok_or_else(|| format!("missing or invalid {key}"))?
         {
-            let name = text(value, key)?;
+            let name = value
+                .as_str()
+                .filter(|s| nonblank(s))
+                .ok_or_else(|| format!("invalid text in {key}"))?;
             if theirs.insert((index, symbol(name)), name).is_some() {
                 return Err(format!("duplicate symbol in {key}"));
             }
@@ -90,24 +90,18 @@ pub fn run(store: &Store, file: &Path) -> Result<(), String> {
         }
         let before = differences.len();
         for (what, our, their) in [
-            (
-                "sector",
-                member.sector.as_deref(),
-                sectors.get(name).ok_or("missing sector_map entry")?,
-            ),
-            (
-                "industry",
-                member.industry.as_deref(),
-                industries.get(name).ok_or("missing sub_industry_map entry")?,
-            ),
+            ("sector", member.sector.as_deref(), sectors.get(name)),
+            ("industry", member.industry.as_deref(), industries.get(name)),
         ] {
-            if our != Some(*their) {
+            let our = our.filter(|s| nonblank(s));
+            let their = their.copied().filter(|s| nonblank(s));
+            if our.is_none() || our != their {
                 differences.push((
                     ticker,
                     index,
                     what,
-                    our.filter(|s| !s.trim().is_empty()).unwrap_or("unknown"),
-                    *their,
+                    our.unwrap_or("unknown"),
+                    their.unwrap_or("unknown"),
                 ));
             }
         }
@@ -239,13 +233,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_or_blank_labels_report_differences_instead_of_stopping() {
+        for (labels, industry) in [
+            (json!({}), json!("Cirrus")),
+            (json!({"ZQB-A": "  ", "ZQC": ""}), Value::Null),
+        ] {
+            let mut file = other();
+            file["sector_map"] = labels.clone();
+            file["sub_industry_map"] = labels;
+            let (result, lines) = with_industry(file, industry);
+            result.unwrap();
+            for (line, what) in lines.iter().zip(["sector", "industry"]) {
+                assert_eq!(line["symbol"], "ZQB.A");
+                assert_eq!(line["what"], what);
+                assert_eq!(line["theirs"], "unknown");
+            }
+            assert_eq!(lines[2]["same"], 0);
+            assert_eq!(lines[2]["differs"], 2);
+        }
+    }
+
+    #[test]
     fn bad_input_names_the_key_without_logging_a_comparison() {
         for (key, bad) in [
             ("date", json!("2028-03-03T12:00:00")),
             ("sp500_tickers", json!([1])),
             ("sp400_tickers", json!({})),
             ("sector_map", json!({"ZQB-A": false})),
-            ("sub_industry_map", json!({})),
+            ("sub_industry_map", Value::Null),
         ] {
             let mut file = other();
             file[key] = bad;

@@ -100,7 +100,10 @@ enum Job {
         table: PathBuf,
     },
     /// Compare index members, sectors and industries on the day in another collector's JSON file. It only reads.
-    CompareMembers { file: PathBuf },
+    CompareMembers {
+        /// A local JSON file with the date, both ticker lists and both classification maps.
+        file: PathBuf,
+    },
     /// Look for what no single run can see, such as a job that stopped. It only reads.
     Check,
     /// Show what a vendor sent on a day, or list each matching answer. It only reads.
