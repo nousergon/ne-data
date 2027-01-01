@@ -834,7 +834,6 @@ mod tests {
         let levels = BTreeMap::from([(
             "RATE".to_owned(),
             Level {
-                old: None,
                 yahoo: None,
                 fred: Some("RATE".into()),
             },
@@ -874,7 +873,6 @@ mod tests {
         let levels = BTreeMap::from([(
             "RATE".to_owned(),
             Level {
-                old: None,
                 yahoo: None,
                 fred: Some("RATE".into()),
             },
