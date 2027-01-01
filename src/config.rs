@@ -49,6 +49,7 @@ pub struct Index {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Level {
+    pub old: Option<String>,
     pub yahoo: Option<String>,
     pub fred: Option<String>,
 }

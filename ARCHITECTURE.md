@@ -27,6 +27,7 @@ One row per module. A new module adds its row.
 | `src/facts.rs` | The file with every number that a company filed, and when it was known |
 | `src/holdings.rs` | The job and the files with the reports of big holders |
 | `src/compare.rs` | What differs between the newest table and another one |
+| `src/compare_levels.rs` | What differs between our levels and another collector's weekly figures |
 | `src/compare_members.rs` | Matching symbols per index against the list chosen by `members_on` and reporting membership, sector and industry differences |
 | `src/published.rs` | Which table readers had at a past moment |
 | `src/checks/` | What no single run can see, such as a job that stopped. One file per check. Evidence for a finding comes from the store |

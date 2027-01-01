@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::civil::Date;
 
 use super::{Problem, Stored};
-use crate::{bar::PriceFile, prices};
-
-const FILE: &str = "levels.parquet";
+use crate::{bar::PriceFile, levels::FILE, prices};
 
 pub fn check(stored: &Stored) -> Result<Vec<Problem>, String> {
     let levels = &stored.config.levels;
@@ -80,6 +78,7 @@ mod tests {
             desk.config.levels.insert(
                 name.into(),
                 Level {
+                    old: None,
                     yahoo: None,
                     fred: None,
                 },

@@ -175,6 +175,7 @@ mod tests {
             levels: BTreeMap::from([(
                 RATE.to_owned(),
                 Level {
+                    old: None,
                     yahoo: None,
                     fred: Some(RATE.to_owned()),
                 },

@@ -15,7 +15,7 @@ use crate::{
     store::Store,
 };
 
-const FILE: &str = "levels.parquet";
+pub const FILE: &str = "levels.parquet";
 /// An answer with fewer days than this share of ours is broken.
 const ENOUGH: f64 = 0.95;
 
@@ -112,6 +112,7 @@ mod tests {
         let levels = BTreeMap::from([(
             "VIX".to_owned(),
             Level {
+                old: None,
                 yahoo: None,
                 fred: Some("VIXCLS".into()),
             },
@@ -153,6 +154,7 @@ mod tests {
             (
                 "AAA".to_owned(),
                 Level {
+                    old: None,
                     yahoo: None,
                     fred: Some("AAA".into()),
                 },
@@ -160,6 +162,7 @@ mod tests {
             (
                 "BBB".to_owned(),
                 Level {
+                    old: None,
                     yahoo: None,
                     fred: Some("BBB".into()),
                 },
@@ -246,6 +249,7 @@ mod tests {
         let levels = BTreeMap::from([(
             "AAA".to_owned(),
             Level {
+                old: None,
                 yahoo: None,
                 fred: Some("AAA".into()),
             },

@@ -9,6 +9,7 @@ use uuid::Uuid;
 mod bar;
 mod checks;
 mod compare;
+mod compare_levels;
 mod compare_members;
 mod config;
 mod contributions;
@@ -99,6 +100,11 @@ enum Job {
         /// A Parquet file on this machine.
         table: PathBuf,
     },
+    /// Compare index levels and rates with another collector's figures. It only reads.
+    CompareLevels {
+        /// A JSON file on this machine.
+        file: PathBuf,
+    },
     /// Compare index members, sectors and industries on the day in another collector's JSON file. It only reads.
     CompareMembers {
         /// A local JSON file with the date, both ticker lists and both classification maps.
@@ -120,13 +126,23 @@ enum Job {
 }
 
 fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
-    let config = config::Config::read(&command.config)?;
-    let store = store::Store::open(&config.store)?;
+    let setup_error = |error: String| {
+        if matches!(command.job, Job::CompareLevels { .. }) {
+            "can't load comparison settings or open the store".to_owned()
+        } else {
+            error
+        }
+    };
+    let config = config::Config::read(&command.config).map_err(setup_error)?;
+    let store = store::Store::open(&config.store).map_err(setup_error)?;
     if let Job::Published { at } = &command.job {
         return published::run(&store, *at).map_err(Into::into);
     }
     if let Job::MembersOn { day } = &command.job {
         return members_on::run(&store, *day).map_err(Into::into);
+    }
+    if let Job::CompareLevels { file } = &command.job {
+        return compare_levels::run(&store, &config.levels, file, id, io::stdout().lock()).map_err(Into::into);
     }
     if let Job::CompareMembers { file } = &command.job {
         return compare_members::run(&store, file).map_err(Into::into);
@@ -248,6 +264,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         Job::Published { at } => published::run(&store, *at),
         Job::Raw { day, url, list } => raw_show::run(&store, *day, url, *list),
         Job::Compare { table } => compare::run(&store, table),
+        Job::CompareLevels { file } => compare_levels::run(&store, &config.levels, file, id, io::stdout().lock()),
         Job::CompareMembers { file } => compare_members::run(&store, file),
         Job::Check => checks::run(&checks::Stored {
             files: Default::default(),
@@ -295,7 +312,7 @@ fn main() -> ExitCode {
     let command = Command::parse();
     if matches!(
         &command.job,
-        Job::Published { .. } | Job::MembersOn { .. } | Job::Raw { .. }
+        Job::Published { .. } | Job::MembersOn { .. } | Job::Raw { .. } | Job::CompareLevels { .. }
     ) {
         tracing::subscriber::with_default(json_log(io::stderr), || start(&command))
     } else {
