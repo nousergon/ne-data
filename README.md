@@ -65,6 +65,8 @@ One folder is for one exchange calendar: a day without any price counts as a hol
 
 If you have such a table from elsewhere, `cargo run --release -- compare FILE` names each symbol whose prices or volumes differ. If closing prices stay within half a cent on every shared day, it reports `rounding`. Otherwise, when the newest prices agree and our applied adjustments explain every step in the price ratio, it names the dividends or splits `they lack` or have at an `other size`. It reports `other size` only when the adjustment falls on the later of the two shared days and our table has no price between them. `other size` is only a hint, not proof, so a symbol with it still counts in `unexplained`; only `rounding` and `they lack` without any `other size` take a symbol out. The `unexplained` count on the `compared` line includes symbols with unexplained closing prices and symbols found in only one table. An extra day alone does not count.
 
+To compare index levels and rates, give `cargo run --release -- compare-levels FILE` a JSON object such as `{"fetched_at":"2028-03-04T12:00:00Z","zqvol":15.70}`. For each entry in `[levels]` with an `old` name, such as `ZQVOL = { yahoo = "^ZQVOL", old = "zqvol" }`, it takes that level's last close in `levels.parquet` on or before the New York date of the RFC 3339 timestamp. It prints a `level differs` JSON line for each gap over 0.005 or missing value (`null`), then a `levels compared` line counting `same`, `differs` and `not_compared` (entries without `old`).
+
 Daily files, histories and levels:
 
 | Column | |

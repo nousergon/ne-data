@@ -9,6 +9,7 @@ use uuid::Uuid;
 mod bar;
 mod checks;
 mod compare;
+mod compare_levels;
 mod config;
 mod contributions;
 mod delisted;
@@ -98,6 +99,11 @@ enum Job {
         /// A Parquet file on this machine.
         table: PathBuf,
     },
+    /// Compare index levels and rates with another collector's figures. It only reads.
+    CompareLevels {
+        /// A JSON file on this machine.
+        file: PathBuf,
+    },
     /// Look for what no single run can see, such as a job that stopped. It only reads.
     Check,
     /// Show what a vendor sent on a day, or list each matching answer. It only reads.
@@ -124,6 +130,9 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     }
     if let Job::Raw { day, url, list } = &command.job {
         return raw_show::run(&store, *day, url, *list).map_err(Into::into);
+    }
+    if let Job::CompareLevels { file } = &command.job {
+        return compare_levels::run(&store, &config.levels, file, id, io::stdout().lock()).map_err(Into::into);
     }
     let portfolio = portfolio::Portfolio::read(&store, config.portfolio.as_ref())?;
     let mut others = portfolio::symbols(&store, &config.symbols)?;
@@ -239,6 +248,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         Job::Published { at } => published::run(&store, *at),
         Job::Raw { day, url, list } => raw_show::run(&store, *day, url, *list),
         Job::Compare { table } => compare::run(&store, table),
+        Job::CompareLevels { file } => compare_levels::run(&store, &config.levels, file, id, io::stdout().lock()),
         Job::Check => checks::run(&checks::Stored {
             files: Default::default(),
             store: &store,
@@ -285,7 +295,7 @@ fn main() -> ExitCode {
     let command = Command::parse();
     if matches!(
         &command.job,
-        Job::Published { .. } | Job::MembersOn { .. } | Job::Raw { .. }
+        Job::Published { .. } | Job::MembersOn { .. } | Job::Raw { .. } | Job::CompareLevels { .. }
     ) {
         tracing::subscriber::with_default(json_log(io::stderr), || start(&command))
     } else {
