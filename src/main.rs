@@ -77,14 +77,11 @@ enum Job {
     },
     /// Write the whole past of everything that somebody holds or watches, one file each. It needs the daily prices.
     Portfolio,
-    /// Read the newest price of the same symbols, or of others for a reader on this machine.
+    /// Read the newest price of the same symbols.
     Quotes {
-        /// A JSON list of symbols on this machine, instead of the portfolio's. Their quotes go to `out` and not to the store.
-        #[arg(long, requires = "out")]
+        /// A JSON list of other symbols on this machine. Their quotes are printed, and the store stays as it is.
+        #[arg(long)]
         names: Option<PathBuf>,
-        /// The file for them. It is replaced whole.
-        #[arg(long, requires = "names")]
-        out: Option<PathBuf>,
     },
     /// Read the news of the last 24 hours, about the same symbols and by topic.
     News,
@@ -158,13 +155,9 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         return raw_show::run(&store, *day, url, *list).map_err(Into::into);
     }
     let now = Timestamp::now().in_tz("America/New_York")?;
-    if let Job::Quotes {
-        names: Some(names),
-        out: Some(out),
-    } = &command.job
-    {
-        let ask = http::Http::new();
-        return quotes::now(&ask, &store, (names, out), now.timestamp(), now.date(), id).map_err(Into::into);
+    if let Job::Quotes { names: Some(names) } = &command.job {
+        let (ask, out) = (http::Http::new(), io::stdout().lock());
+        return quotes::now(&ask, &store, names, now.timestamp(), now.date(), id, out).map_err(Into::into);
     }
     let portfolio = portfolio::Portfolio::read(&store, config.portfolio.as_ref())?;
     let mut others = portfolio::symbols(&store, &config.symbols)?;
@@ -327,7 +320,11 @@ fn main() -> ExitCode {
     let command = Command::parse();
     if matches!(
         &command.job,
-        Job::Published { .. } | Job::MembersOn { .. } | Job::Raw { .. } | Job::CompareLevels { .. }
+        Job::Published { .. }
+            | Job::MembersOn { .. }
+            | Job::Raw { .. }
+            | Job::CompareLevels { .. }
+            | Job::Quotes { names: Some(_) }
     ) {
         tracing::subscriber::with_default(json_log(io::stderr), || start(&command))
     } else {

@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write,
     ops::Bound::{Excluded, Included},
     path::Path,
 };
@@ -70,27 +71,35 @@ pub fn collect(
     quotes.enough()
 }
 
-/// The same for the symbols in the JSON list `names`, into the file `out` on this machine. For a reader that needs prices of
-/// now and can't wait for the job. The store stays as it is.
+/// The same for the symbols in the JSON list `names`, written to `out` once all of them are there. For a reader that needs
+/// prices of now and can't wait for the job. The store stays as it is.
 pub fn now(
     ask: &dyn Ask,
     store: &Store,
-    (names, out): (&Path, &Path),
+    names: &Path,
     now: Timestamp,
     today: Date,
     run: &str,
+    mut out: impl Write,
 ) -> Result<(), String> {
     let list = fs::read(names).map_err(|e| format!("the list of names can't be read: {}", e.kind()))?;
     let list: BTreeSet<String> =
         serde_json::from_slice(&list).map_err(|_| "the list of names is no JSON list of texts")?;
+    // The log names symbols, and whatever else is in the list doesn't belong there.
+    if !list.iter().all(|name| is_symbol(name)) {
+        return Err("a name in the list is no symbol".into());
+    }
     let quotes = ask_all(ask, store, &list.iter().collect::<Vec<_>>(), now, today, run)?;
-    // A reader sees the last file or the new one, never a part.
-    let mut draft = out.as_os_str().to_owned();
-    draft.push(".draft");
-    fs::write(&draft, quotes.file()?)
-        .and_then(|()| fs::rename(&draft, out))
-        .map_err(|e| format!("the file with the quotes can't be written: {}", e.kind()))?;
+    out.write_all(&quotes.file()?)
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("the quotes can't be written: {}", e.kind()))?;
     quotes.enough()
+}
+
+/// Such as `BRK-B`, `NESN.SW`, `^VIX` or `EURUSD=X`.
+fn is_symbol(name: &str) -> bool {
+    let known = |of: u8| of.is_ascii_uppercase() || of.is_ascii_digit() || b".-^=".contains(&of);
+    (1..=12).contains(&name.len()) && name.bytes().all(known)
 }
 
 fn ask_all(
@@ -454,18 +463,27 @@ mod tests {
         let at = Timestamp::UNIX_EPOCH;
         collect(&Fake(&answer), &store, &of("AAA"), at, MONDAY, "test").unwrap();
 
-        let (names, out) = (folder.path().join("names.json"), folder.path().join("out.json"));
-        fs::write(&names, r#"["BBB"]"#).unwrap();
-        now(&Fake(&answer), &store, (&names, &out), at, MONDAY, "test").unwrap();
-        let named: Quotes = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+        let names = folder.path().join("names.json");
+        let ask = |list: &str, answer: &Answers| {
+            fs::write(&names, list).unwrap();
+            let mut out = Vec::new();
+            let done = now(&Fake(answer), &store, &names, at, MONDAY, "test", &mut out);
+            (done, out)
+        };
+        let (done, out) = ask(r#"["BBB"]"#, &answer);
+        done.unwrap();
+        let named: Quotes = serde_json::from_slice(&out).unwrap();
         assert_eq!(named.quotes.keys().collect::<Vec<_>>(), ["BBB"]);
         assert_eq!(named.quotes["BBB"].last, 13.0);
         let kept = newest(&store).unwrap().unwrap();
         assert_eq!(kept.quotes.keys().collect::<Vec<_>>(), ["AAA"]);
 
-        // Without any answer the last file stays.
-        let down = |_: &str| -> Result<Value, Fault> { Ok(json!({})) };
-        assert!(now(&Fake(&down), &store, (&names, &out), at, MONDAY, "test").is_err());
-        assert!(out.exists());
+        // Nothing is written without any answer, and a name that is no symbol isn't repeated.
+        let (done, out) = ask(r#"["BBB"]"#, &|_| Ok(json!({})));
+        assert!(done.is_err() && out.is_empty());
+        for no_symbol in ["", "sk_live_x", "AAAAAAAAAAAAA"] {
+            let (done, _) = ask(&json!(["BBB", no_symbol]).to_string(), &answer);
+            assert_eq!(done.unwrap_err(), "a name in the list is no symbol");
+        }
     }
 }
