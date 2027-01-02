@@ -91,6 +91,8 @@ pub struct Found {
     pub symbol: Option<String>,
     pub day: Option<Date>,
     pub evidence: Option<String>,
+    /// The check couldn't be done, and `problem` is its error.
+    pub failed: bool,
 }
 
 /// Fails if any check found a problem. One that can't be done counts as a problem, and the others go on.
@@ -115,7 +117,9 @@ fn failed(names: &[&str]) -> Result<(), String> {
 fn run_checks(checks: &[(&'static str, Check)], stored: &Stored) -> (Vec<Found>, Vec<&'static str>) {
     let (mut found, mut failed) = (Vec::new(), Vec::new());
     for (name, check) in checks {
-        let problems = check(stored).unwrap_or_else(|problem| vec![problem.into()]);
+        let done = check(stored);
+        let could_not = done.is_err();
+        let problems = done.unwrap_or_else(|problem| vec![problem.into()]);
         let mut unreadable = BTreeSet::new();
         for problem in &problems {
             let evidence = problem.symbol.as_deref().and_then(|symbol| {
@@ -139,6 +143,7 @@ fn run_checks(checks: &[(&'static str, Check)], stored: &Stored) -> (Vec<Found>,
                 symbol: problem.symbol.clone(),
                 day: problem.day,
                 evidence,
+                failed: could_not,
             });
         }
         unreadable.retain(|error| !problems.iter().any(|problem| problem.text == *error));
@@ -151,6 +156,7 @@ fn run_checks(checks: &[(&'static str, Check)], stored: &Stored) -> (Vec<Found>,
             symbol: None,
             day: None,
             evidence: None,
+            failed: true,
         }));
         info!(check = name, problems = problems.len() + unreadable.len(), "checked");
         if !problems.is_empty() {

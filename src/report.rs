@@ -41,13 +41,16 @@ impl Report<'_> {
     pub fn run(&self) -> Result<(), String> {
         let found = checks::findings(&self.stored);
         let compared = self.old.map(|old| compare::compared(self.stored.store, old));
-        let journal = fs::read_to_string(self.journal).map_err(|e| format!("can't read the journal: {e}"))?;
+        // A journal that can't be read leaves the runs unknown, which the record says.
+        let journal = fs::read_to_string(self.journal)
+            .inspect_err(|_| warn!("journal not read"))
+            .ok();
         let day = self.now.date().to_string();
         let published = self
             .write("findings.json", &for_follow_up(&day, &found))
-            .inspect_err(|error| warn!(error, "findings not published"))
+            .inspect_err(|_| warn!("findings not published"))
             .is_ok();
-        let compared = compared.and_then(|done| done.inspect_err(|error| warn!(error, "not compared")).ok());
+        let compared = compared.and_then(|done| done.inspect_err(|_| warn!("not compared")).ok());
         let window = (
             at_eight(&self.now, -1)?.as_second() as f64,
             at_eight(&self.now, 0)?.as_second() as f64,
@@ -55,7 +58,7 @@ impl Report<'_> {
         let record = record(&Inputs {
             found: &found,
             compared: compared.as_ref(),
-            journal: &journal,
+            journal: journal.as_deref(),
             published,
             release: release(env!("CARGO_PKG_VERSION")),
             window,
@@ -63,7 +66,9 @@ impl Report<'_> {
         });
         self.write("latest.json", &record)?;
         let time = self.now.strftime("%H%M%S");
-        self.write(&format!("days/{day}/{time}.json"), &record)?;
+        // Never over another report's copy: each run keeps its own.
+        let file = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+        self.to.write(&format!("days/{day}/{time}.json"), Bytes::from(file))?;
         let status = record["status"].as_str().unwrap_or_default();
         info!(
             status,
@@ -115,16 +120,26 @@ fn for_follow_up(day: &str, found: &[Found]) -> Value {
                 .flatten()
                 .filter(|part| !part.is_empty())
                 .collect();
-            json!({"kind": one.check, "item": item.join(" "), "problem": one.problem, "evidence": one.evidence})
+            json!({"kind": one.check, "item": item.join(" "), "problem": shown(one), "evidence": one.evidence})
         })
         .collect();
     json!({"day": day, "rows": rows})
 }
 
+/// A check that couldn't be done says why only in the log: its error may hold a library's own words.
+fn shown(found: &Found) -> &str {
+    if found.failed {
+        "the check could not be done"
+    } else {
+        &found.problem
+    }
+}
+
 struct Inputs<'a> {
     found: &'a [Found],
     compared: Option<&'a Compared>,
-    journal: &'a str,
+    /// None when it couldn't be read.
+    journal: Option<&'a str>,
     published: bool,
     release: Option<String>,
     /// From and to, in seconds.
@@ -137,7 +152,8 @@ struct Inputs<'a> {
 struct Run {
     id: String,
     job: String,
-    minutes: f64,
+    /// None when the journal begins after the run did, so only its end is there.
+    minutes: Option<f64>,
     ended: f64,
     result: String,
 }
@@ -146,16 +162,19 @@ fn text<'a>(line: &'a Value, field: &str) -> Option<&'a str> {
     line.get(field).and_then(Value::as_str)
 }
 
-/// The journal's lines, each with its time in seconds. A line without one is left out.
-fn lines(journal: &str) -> Vec<(f64, Value)> {
-    journal
+/// The journal's lines, each with its time in seconds, and how many lines aren't one with a time.
+fn lines(journal: &str) -> (Vec<(f64, Value)>, usize) {
+    let read: Vec<_> = journal
         .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|line| {
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let line = serde_json::from_str::<Value>(line).ok()?;
             let at = text(&line, "__REALTIME_TIMESTAMP")?.parse::<f64>().ok()? / 1e6;
             Some((at, line))
         })
-        .collect()
+        .collect();
+    let unreadable = read.iter().filter(|line| line.is_none()).count();
+    (read.into_iter().flatten().collect(), unreadable)
 }
 
 /// The runs that ended inside the window, oldest first.
@@ -170,12 +189,14 @@ fn runs(lines: &[(f64, Value)], (from, to): (f64, f64)) -> Vec<Run> {
         .into_iter()
         .filter_map(|(id, said)| {
             let ((first, start), (last, end)) = (said.first()?, said.last()?);
+            // systemd's first line of a run has no result. If it has one, the run began before the journal does.
+            let began = said.len() > 1 && start.get("JOB_RESULT").is_none();
             let job = text(start, "UNIT").unwrap_or_default();
             let job = job.strip_prefix("ne-data@").unwrap_or(job);
             Some(Run {
                 id: id.to_owned(),
                 job: job.strip_suffix(".service").unwrap_or(job).to_owned(),
-                minutes: (last - first) / 60.0,
+                minutes: began.then(|| (last - first) / 60.0),
                 ended: *last,
                 result: text(end, "JOB_RESULT")?.to_owned(),
             })
@@ -230,7 +251,7 @@ fn stories(counts: Option<&Value>) -> Value {
 
 /// In the form of every check record of the fleet: `schema_version` 1, a status, findings, a summary and rows.
 fn record(inputs: &Inputs) -> Value {
-    let lines = lines(inputs.journal);
+    let (lines, unreadable) = inputs.journal.map_or((Vec::new(), 0), lines);
     let runs = runs(&lines, inputs.window);
     let said = said(&lines, &runs);
     let now_of = |message: &'static str| {
@@ -242,12 +263,21 @@ fn record(inputs: &Inputs) -> Value {
     let mut findings: Vec<_> = inputs
         .found
         .iter()
-        .map(|one| json!({"key": one.check, "detail": one.problem}))
+        .map(|one| json!({"key": one.check, "detail": shown(one)}))
         .collect();
+    if inputs.journal.is_none() {
+        findings.push(json!({"key": "journal", "detail": "the runs could not be read, so their figures are unknown"}));
+    } else if unreadable > 0 {
+        findings.push(json!({"key": "journal", "detail": format!("{unreadable} lines could not be read, so the figures may lack runs")}));
+    }
     if !inputs.published {
         findings.push(json!({"key": "findings", "detail": "could not publish the findings"}));
     }
-    if inputs.compared.is_none() {
+    // A table without a day compares nothing.
+    if inputs
+        .compared
+        .is_none_or(|found| found.theirs.is_none() || found.ours.is_none())
+    {
         findings.push(json!({"key": "compare", "detail": "not compared with the old collector's table"}));
     }
 
@@ -256,7 +286,11 @@ fn record(inputs: &Inputs) -> Value {
         jobs.entry(&run.job).or_default().push(run);
     }
     let failed = |runs: &[&Run]| runs.iter().filter(|run| run.result != "done").count();
-    let minutes = |runs: &[&Run]| tenths(runs.iter().map(|run| run.minutes).sum());
+    // Unknown when there is no run, or when one began before the journal.
+    let minutes = |runs: &[&Run]| {
+        let all: Option<Vec<f64>> = runs.iter().map(|run| run.minutes).collect();
+        all.filter(|all| !all.is_empty()).map(|all| tenths(all.iter().sum()))
+    };
     let mut rows: Vec<_> = jobs
         .iter()
         .filter_map(|(job, runs)| {
@@ -275,6 +309,8 @@ fn record(inputs: &Inputs) -> Value {
         })
     }));
 
+    // Prices and the digest are what readers have now, so they are the newest run's, in the window or not: a rerun after
+    // the report changes them for the next one. The other figures add up over the window's runs.
     let prices =
         now_of("day")
             .map(|(said, _)| said)
@@ -288,9 +324,9 @@ fn record(inputs: &Inputs) -> Value {
     let companies: BTreeSet<String> = day_of("company")
         .map(|said| said.get("company").map_or_else(String::new, Value::to_string))
         .collect();
-    let reports: u64 = day_of("holdings")
+    let reports: Vec<u64> = day_of("holdings")
         .filter_map(|said| said.get("reports").and_then(Value::as_u64))
-        .sum();
+        .collect();
     let all: Vec<&Run> = runs.iter().collect();
     let today = inputs.now.date().to_string();
     rows.push(json!({
@@ -300,7 +336,7 @@ fn record(inputs: &Inputs) -> Value {
         "hand_runs": runs.iter().filter(|run| !TIMED.contains(&run.job.as_str())).count(),
         "prices": price("rows"), "prices_missing": price("missing"), "prices_disputed": price("disputed"),
         "companies_updated": companies.len(),
-        "holder_reports": reports,
+        "holder_reports": (!reports.is_empty()).then(|| reports.iter().sum::<u64>()),
         "stories_in_digest": stories(now_of("news").next_back().and_then(|(said, _)| said.get("counts"))),
         "same_as_old": compared.map(|found| found.same),
         "symbols_unlike_old": compared.map(|found| found.symbols),
@@ -376,7 +412,7 @@ mod tests {
         Inputs {
             found,
             compared: None,
-            journal,
+            journal: Some(journal),
             published: true,
             release: Some("0.0.1.post2".into()),
             window: (seconds(8, -1) as f64, seconds(8, 0) as f64),
@@ -440,12 +476,46 @@ mod tests {
         let now = now();
         let record = record(&inputs("", &[], &now));
         let day = day_row(&record);
-        for figure in ["prices", "stories_in_digest", "same_as_old", "unexplained", "ours_last"] {
+        for figure in [
+            "prices",
+            "stories_in_digest",
+            "same_as_old",
+            "unexplained",
+            "ours_last",
+            "holder_reports",
+            "minutes",
+        ] {
             assert_eq!(day[figure], Value::Null, "{figure}");
         }
         // Without a comparison the record can't say the switch is safe, so it asks.
         assert_eq!(record["status"], "attention");
         assert_eq!(record["findings"][0]["key"], "compare");
+    }
+
+    #[test]
+    fn a_run_that_began_before_the_journal_has_unknown_minutes() {
+        let now = now();
+        let text = journal(&[systemd("cut", "ne-data@daily.service", seconds(20, -1), Some("done"))]);
+        let record = record(&inputs(&text, &[], &now));
+        assert_eq!(day_row(&record)["minutes"], Value::Null);
+        assert_eq!(day_row(&record)["failed_runs"], 0);
+    }
+
+    #[test]
+    fn a_journal_cut_short_is_a_finding() {
+        let now = now();
+        let text = format!(
+            "{}\n{{\"MESSAGE\": \"half",
+            systemd("one", "ne-data@daily.service", seconds(20, -1), None)
+        );
+        let record = record(&inputs(&text, &[], &now));
+        let keys: Vec<_> = record["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| one["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["journal", "compare"]);
     }
 
     #[test]
@@ -468,6 +538,7 @@ mod tests {
             symbol: Some("AAA".into()),
             day: Some(date(2026, 3, 3)),
             evidence: None,
+            failed: false,
         }];
         let list = for_follow_up("2026-03-04", &found);
         assert_eq!(
