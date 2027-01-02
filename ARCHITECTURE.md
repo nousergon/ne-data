@@ -21,7 +21,7 @@ One row per module. A new module adds its row.
 | `src/past.rs` | Every symbol's whole past, in the shares of its last day |
 | `src/contributions.rs` | How much each member moved its index |
 | `src/portfolio.rs` | The job and the files for those who hold a security: its past as it was traded, and exchange rates |
-| `src/quotes.rs` | The job for the newest price of the same securities |
+| `src/quotes.rs` | The newest price of the same securities for the store, or of a list of names for a reader on this machine |
 | `src/news.rs` | The job for the news: which stories are the same, and which ones to take |
 | `src/filings.rs` | The job that keeps companies' filings complete: who filed something new, and what the SEC's collection lacks |
 | `src/facts.rs` | The file with every number that a company filed, and when it was known |

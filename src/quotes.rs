@@ -2,7 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     ops::Bound::{Excluded, Included},
+    path::Path,
 };
 
 use jiff::{Timestamp, ToSpan, civil::Date};
@@ -63,6 +65,42 @@ pub fn collect(
 ) -> Result<(), String> {
     newest(store)?;
     let symbols: Vec<&String> = portfolio.home.iter().chain(&portfolio.abroad).collect();
+    let quotes = ask_all(ask, store, &symbols, now, today, run)?;
+    store.write(FILE, quotes.file()?.into())?;
+    quotes.enough()
+}
+
+/// The same for the symbols in the JSON list `names`, into the file `out` on this machine. For a reader that needs prices of
+/// now and can't wait for the job. The store stays as it is.
+pub fn now(
+    ask: &dyn Ask,
+    store: &Store,
+    (names, out): (&Path, &Path),
+    now: Timestamp,
+    today: Date,
+    run: &str,
+) -> Result<(), String> {
+    let list = fs::read(names).map_err(|e| format!("the list of names can't be read: {}", e.kind()))?;
+    let list: BTreeSet<String> =
+        serde_json::from_slice(&list).map_err(|_| "the list of names is no JSON list of texts")?;
+    let quotes = ask_all(ask, store, &list.iter().collect::<Vec<_>>(), now, today, run)?;
+    // A reader sees the last file or the new one, never a part.
+    let mut draft = out.as_os_str().to_owned();
+    draft.push(".draft");
+    fs::write(&draft, quotes.file()?)
+        .and_then(|()| fs::rename(&draft, out))
+        .map_err(|e| format!("the file with the quotes can't be written: {}", e.kind()))?;
+    quotes.enough()
+}
+
+fn ask_all(
+    ask: &dyn Ask,
+    store: &Store,
+    symbols: &[&String],
+    now: Timestamp,
+    today: Date,
+    run: &str,
+) -> Result<Quotes, String> {
     let since = today.saturating_sub(EARLIER.days());
     let mut quotes = Quotes {
         run: run.into(),
@@ -70,7 +108,7 @@ pub fn collect(
         quotes: BTreeMap::new(),
         missing: BTreeSet::new(),
     };
-    for (symbol, answer) in at_once(&symbols, |symbol| {
+    for (symbol, answer) in at_once(symbols, |symbol| {
         ((*symbol).clone(), yahoo::bars(ask, symbol, since, today))
     }) {
         match answer.map(|found| quote(found, store, &symbol)) {
@@ -81,18 +119,27 @@ pub fn collect(
             }
         }
     }
-    let (found, missing) = (quotes.quotes.len(), quotes.missing.len());
-    let suspect = quotes.quotes.values().filter(|quote| quote.suspect).count();
-    if found == 0 {
+    if quotes.quotes.is_empty() {
         return Err("there are no quotes at all, so the last ones stay".into());
     }
-    let file = serde_json::to_vec(&quotes).map_err(|e| e.to_string())?;
-    store.write(FILE, file.into())?;
-    info!(found, missing, suspect, "quotes");
-    if missing as f64 > symbols.len() as f64 * TOLERATED {
-        return Err(format!("{missing} of {} symbols have no quote", symbols.len()));
+    Ok(quotes)
+}
+
+impl Quotes {
+    fn file(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| e.to_string())
     }
-    Ok(())
+
+    fn enough(&self) -> Result<(), String> {
+        let (found, missing) = (self.quotes.len(), self.missing.len());
+        let suspect = self.quotes.values().filter(|quote| quote.suspect).count();
+        info!(found, missing, suspect, "quotes");
+        let all = found + missing;
+        if missing as f64 > all as f64 * TOLERATED {
+            return Err(format!("{missing} of {all} symbols have no quote"));
+        }
+        Ok(())
+    }
 }
 
 fn quote(found: Found, store: &Store, symbol: &str) -> Option<Quote> {
@@ -387,5 +434,38 @@ mod tests {
         };
         assert_eq!(seen("AAA"), (211.0, 200.0, FRIDAY, Some("USD")));
         assert_eq!(seen("BBB.L"), (2.11, 2.0, FRIDAY, Some("GBP")));
+    }
+
+    #[test]
+    fn quotes_of_named_symbols_replace_those_of_the_portfolio() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().join("store").display())).unwrap();
+        let answer = |url: &str| -> Result<Value, Fault> {
+            let mut answer = yahoo_answer(&[(FRIDAY, 10.0), (MONDAY, 11.0)], json!({}));
+            let meta = &mut answer["chart"]["result"][0]["meta"];
+            meta["regularMarketPrice"] = json!(if url.contains("/AAA") { 12.0 } else { 13.0 });
+            meta["regularMarketTime"] = json!(opening(MONDAY));
+            Ok(answer)
+        };
+        let of = |symbol: &str| Portfolio {
+            home: [symbol.to_owned()].into(),
+            abroad: BTreeSet::new(),
+        };
+        let at = Timestamp::UNIX_EPOCH;
+        collect(&Fake(&answer), &store, &of("AAA"), at, MONDAY, "test").unwrap();
+
+        let (names, out) = (folder.path().join("names.json"), folder.path().join("out.json"));
+        fs::write(&names, r#"["BBB"]"#).unwrap();
+        now(&Fake(&answer), &store, (&names, &out), at, MONDAY, "test").unwrap();
+        let named: Quotes = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+        assert_eq!(named.quotes.keys().collect::<Vec<_>>(), ["BBB"]);
+        assert_eq!(named.quotes["BBB"].last, 13.0);
+        let kept = newest(&store).unwrap().unwrap();
+        assert_eq!(kept.quotes.keys().collect::<Vec<_>>(), ["AAA"]);
+
+        // Without any answer the last file stays.
+        let down = |_: &str| -> Result<Value, Fault> { Ok(json!({})) };
+        assert!(now(&Fake(&down), &store, (&names, &out), at, MONDAY, "test").is_err());
+        assert!(out.exists());
     }
 }

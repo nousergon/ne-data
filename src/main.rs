@@ -77,8 +77,15 @@ enum Job {
     },
     /// Write the whole past of everything that somebody holds or watches, one file each. It needs the daily prices.
     Portfolio,
-    /// Read the newest price of the same symbols.
-    Quotes,
+    /// Read the newest price of the same symbols, or of others for a reader on this machine.
+    Quotes {
+        /// A JSON list of symbols on this machine, instead of the portfolio's. Their quotes go to `out` and not to the store.
+        #[arg(long, requires = "out")]
+        names: Option<PathBuf>,
+        /// The file for them. It is replaced whole.
+        #[arg(long, requires = "names")]
+        out: Option<PathBuf>,
+    },
     /// Read the news of the last 24 hours, about the same symbols and by topic.
     News,
     /// Collect the numbers in the companies' filings, for those that filed something new.
@@ -150,10 +157,18 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     if let Job::Raw { day, url, list } = &command.job {
         return raw_show::run(&store, *day, url, *list).map_err(Into::into);
     }
+    let now = Timestamp::now().in_tz("America/New_York")?;
+    if let Job::Quotes {
+        names: Some(names),
+        out: Some(out),
+    } = &command.job
+    {
+        let ask = http::Http::new();
+        return quotes::now(&ask, &store, (names, out), now.timestamp(), now.date(), id).map_err(Into::into);
+    }
     let portfolio = portfolio::Portfolio::read(&store, config.portfolio.as_ref())?;
     let mut others = portfolio::symbols(&store, &config.symbols)?;
     others.extend(portfolio.home.iter().cloned());
-    let now = Timestamp::now().in_tz("America/New_York")?;
     let symbols = if matches!(command.job, Job::Members) {
         // Members joins the register and events before reading even the previous list.
         info!("start");
@@ -225,7 +240,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             };
             job.collect()
         }
-        Job::Quotes => quotes::collect(&ask, &store, &portfolio, now.timestamp(), now.date(), id),
+        Job::Quotes { .. } => quotes::collect(&ask, &store, &portfolio, now.timestamp(), now.date(), id),
         Job::News => {
             let key = config::key(config.polygon_key_env.as_ref())?;
             news::collect(
@@ -276,7 +291,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
     };
     // A quote is replaced within minutes, and the evening has the day's prices.
     let kept = match command.job {
-        Job::Quotes => Ok(()),
+        Job::Quotes { .. } => Ok(()),
         _ => ask.save(&store, now.date(), id),
     };
     done?;
