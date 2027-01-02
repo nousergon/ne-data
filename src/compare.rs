@@ -40,19 +40,35 @@ type Table = BTreeMap<(String, Date), [Option<f64>; 5]>;
 
 /// Where a symbol differs.
 #[derive(Debug, PartialEq)]
-struct Difference {
-    symbol: String,
-    what: &'static str,
-    days: usize,
-    first: Date,
-    last: Date,
+pub struct Difference {
+    pub symbol: String,
+    pub what: &'static str,
+    pub days: usize,
+    pub first: Date,
+    pub last: Date,
     /// Ours divided by theirs on the day on which they are furthest apart.
-    times: Option<f64>,
+    pub times: Option<f64>,
     /// Why a closing price differs, when the numbers prove it.
-    why: Option<String>,
+    pub why: Option<String>,
+}
+
+/// What the comparison found, as it is logged.
+pub struct Compared {
+    pub same: usize,
+    /// How many symbols differ.
+    pub symbols: usize,
+    pub unexplained: usize,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+    pub differences: Vec<Difference>,
 }
 
 pub fn run(store: &Store, other: &Path) -> Result<(), String> {
+    compared(store, other).map(drop)
+}
+
+/// Compares and logs each difference and the result.
+pub fn compared(store: &Store, other: &Path) -> Result<Compared, String> {
     let (_, newest) = panel::newest(store)?.ok_or("no table was ever published")?;
     let ours = store.read(&newest.prices)?.ok_or("the newest table is gone")?;
     let ours = table(ours).map_err(|e| format!("can't read {}: {e}", newest.prices))?;
@@ -77,15 +93,23 @@ pub fn run(store: &Store, other: &Path) -> Result<(), String> {
     }
     let last = |table: &Table| table.keys().map(|(_, day)| *day).max().map(|day| day.to_string());
     let symbols: BTreeSet<_> = differences.iter().map(|one| &one.symbol).collect();
+    let found = Compared {
+        same,
+        symbols: symbols.len(),
+        unexplained: unexplained(&ours, &theirs, &differences),
+        ours: last(&ours),
+        theirs: last(&theirs),
+        differences,
+    };
     info!(
         same,
-        symbols = symbols.len(),
-        unexplained = unexplained(&ours, &theirs, &differences),
-        ours = last(&ours),
-        theirs = last(&theirs),
+        symbols = found.symbols,
+        unexplained = found.unexplained,
+        ours = found.ours.as_deref(),
+        theirs = found.theirs.as_deref(),
         "compared"
     );
-    Ok(())
+    Ok(found)
 }
 
 fn unexplained(ours: &Table, theirs: &Table, differences: &[Difference]) -> usize {
