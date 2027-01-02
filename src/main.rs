@@ -36,6 +36,7 @@ mod published;
 mod quotes;
 mod raw;
 mod raw_show;
+mod report;
 mod securities;
 mod sources;
 mod splits;
@@ -116,6 +117,19 @@ enum Job {
     },
     /// Look for what no single run can see, such as a job that stopped. It only reads.
     Check,
+    /// Run the checks and the comparison, and write the morning's record, its copy for the day and the findings. Fails
+    /// after writing when the record asks for attention.
+    Report {
+        /// A folder, or s3://bucket/folder, for `latest.json`, `findings.json` and `days/<day>/<HHMMSS>.json`.
+        #[arg(long)]
+        to: String,
+        /// `journalctl --output=json` of the runs since the morning before.
+        #[arg(long)]
+        journal: PathBuf,
+        /// Another collector's newest table, on this machine. Without it nothing is compared, which is a finding.
+        #[arg(long)]
+        old: Option<PathBuf>,
+    },
     /// Show what a vendor sent on a day, or list each matching answer. It only reads.
     Raw {
         /// The day, such as `2026-03-06`.
@@ -167,7 +181,7 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
         info!("start");
         members::Symbols::default()
     } else {
-        let symbols = if matches!(command.job, Job::Check) {
+        let symbols = if matches!(command.job, Job::Check | Job::Report { .. }) {
             members::Symbols::lists(&store, others, now.date())?
         } else {
             members::Symbols::read(&store, others, now.date())?
@@ -281,6 +295,20 @@ fn run(command: &Command, id: &str) -> Result<(), Box<dyn Error>> {
             listed: &symbols.listed,
             today: now.date(),
         }),
+        Job::Report { to, journal, old } => report::Report {
+            stored: checks::Stored {
+                files: Default::default(),
+                store: &store,
+                config: &config,
+                listed: &symbols.listed,
+                today: now.date(),
+            },
+            old: old.as_deref(),
+            journal,
+            to: &store::Store::open(to)?,
+            now: now.clone(),
+        }
+        .run(),
     };
     // A quote is replaced within minutes, and the evening has the day's prices.
     let kept = match command.job {

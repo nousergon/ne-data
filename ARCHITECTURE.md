@@ -29,6 +29,7 @@ One row per module. A new module adds its row.
 | `src/compare.rs` | What differs between the newest table and another one |
 | `src/compare_levels.rs` | What differs between our levels and another collector's weekly figures |
 | `src/compare_members.rs` | Matching symbols per index against the list chosen by `members_on` and reporting membership, sector and industry differences |
+| `src/report.rs` | The morning's record for a console and the findings to follow up: the checks, the comparison and the day's runs from the journal |
 | `src/published.rs` | Which table readers had at a past moment |
 | `src/checks/` | What no single run can see, such as a job that stopped. One file per check. Evidence for a finding comes from the store |
 | `src/bar.rs` | One symbol's day, and the file that holds many of them |

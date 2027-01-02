@@ -83,15 +83,43 @@ const CHECKS: &[(&str, Check)] = &[
     ("strangers", strangers::check),
 ];
 
-/// Fails if any check found a problem. One that can't be done counts as a problem, and the others go on.
-pub fn run(stored: &Stored) -> Result<(), String> {
-    run_checks(CHECKS, stored)
+/// One thing that a check found, as it is logged.
+#[derive(Debug, PartialEq)]
+pub struct Found {
+    pub check: &'static str,
+    pub problem: String,
+    pub symbol: Option<String>,
+    pub day: Option<Date>,
+    pub evidence: Option<String>,
+    /// The check couldn't be done, and `problem` is its error.
+    pub failed: bool,
 }
 
-fn run_checks(checks: &[(&str, Check)], stored: &Stored) -> Result<(), String> {
-    let mut failed = Vec::new();
+/// Fails if any check found a problem. One that can't be done counts as a problem, and the others go on.
+pub fn run(stored: &Stored) -> Result<(), String> {
+    failed(&run_checks(CHECKS, stored).1)
+}
+
+/// What every check found, each also logged. It doesn't fail: a check that can't be done is a finding.
+pub fn findings(stored: &Stored) -> Vec<Found> {
+    run_checks(CHECKS, stored).0
+}
+
+fn failed(names: &[&str]) -> Result<(), String> {
+    if names.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("found a problem: {}", names.join(" ")))
+    }
+}
+
+/// Everything found, and the checks that found a problem of their own rather than only unreadable evidence.
+fn run_checks(checks: &[(&'static str, Check)], stored: &Stored) -> (Vec<Found>, Vec<&'static str>) {
+    let (mut found, mut failed) = (Vec::new(), Vec::new());
     for (name, check) in checks {
-        let problems = check(stored).unwrap_or_else(|problem| vec![problem.into()]);
+        let done = check(stored);
+        let could_not = done.is_err();
+        let problems = done.unwrap_or_else(|problem| vec![problem.into()]);
         let mut unreadable = BTreeSet::new();
         for problem in &problems {
             let evidence = problem.symbol.as_deref().and_then(|symbol| {
@@ -109,21 +137,33 @@ fn run_checks(checks: &[(&str, Check)], stored: &Stored) -> Result<(), String> {
                 day = problem.day.map(tracing::field::display),
                 evidence
             );
+            found.push(Found {
+                check: name,
+                problem: problem.text.clone(),
+                symbol: problem.symbol.clone(),
+                day: problem.day,
+                evidence,
+                failed: could_not,
+            });
         }
         unreadable.retain(|error| !problems.iter().any(|problem| problem.text == *error));
-        for problem in &unreadable {
+        for problem in unreadable.iter() {
             warn!(check = name, problem);
         }
+        found.extend(unreadable.iter().map(|problem| Found {
+            check: name,
+            problem: problem.clone(),
+            symbol: None,
+            day: None,
+            evidence: None,
+            failed: true,
+        }));
         info!(check = name, problems = problems.len() + unreadable.len(), "checked");
         if !problems.is_empty() {
             failed.push(*name);
         }
     }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("found a problem: {}", failed.join(" ")))
-    }
+    (found, failed)
 }
 
 /// Count weekdays back from the day before `day`. A row on the cutoff is still recent enough.
@@ -134,7 +174,7 @@ fn weekdays_before(day: Date, count: usize) -> Date {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
@@ -170,7 +210,7 @@ mod tests {
             }
         }
 
-        fn stored(&self, today: Date) -> Stored<'_> {
+        pub fn stored(&self, today: Date) -> Stored<'_> {
             Stored {
                 store: &self.store,
                 config: &self.config,
@@ -188,16 +228,16 @@ mod tests {
                 .collect()
         }
 
-        fn run(&self, checks: &[(&str, Check)]) -> Result<(), String> {
-            run_checks(checks, &self.stored(crate::fake::WEDNESDAY))
+        fn run(&self, checks: &[(&'static str, Check)]) -> Result<(), String> {
+            failed(&run_checks(checks, &self.stored(crate::fake::WEDNESDAY)).1)
         }
 
-        pub fn warnings(&self, name: &str, check: Check, today: Date) -> Vec<serde_json::Value> {
+        pub fn warnings(&self, name: &'static str, check: Check, today: Date) -> Vec<serde_json::Value> {
             let file = tempfile::NamedTempFile::new().unwrap();
             let log = crate::json_log(file.reopen().unwrap());
             tracing::subscriber::with_default(log, || {
-                let result = run_checks(&[(name, check)], &self.stored(today));
-                assert_eq!(result, Err(format!("found a problem: {name}")));
+                let (_, failed) = run_checks(&[(name, check)], &self.stored(today));
+                assert_eq!(failed, [name]);
             });
             std::fs::read_to_string(file.path())
                 .unwrap()
