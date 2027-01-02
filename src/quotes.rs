@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
     ops::Bound::{Excluded, Included},
+    path::Path,
 };
 
 use jiff::{Timestamp, ToSpan, civil::Date};
@@ -63,6 +66,50 @@ pub fn collect(
 ) -> Result<(), String> {
     newest(store)?;
     let symbols: Vec<&String> = portfolio.home.iter().chain(&portfolio.abroad).collect();
+    let quotes = ask_all(ask, store, &symbols, now, today, run)?;
+    store.write(FILE, quotes.file()?.into())?;
+    quotes.enough()
+}
+
+/// The same for the symbols in the JSON list `names`, written to `out` once all of them are there. For a reader that needs
+/// prices of now and can't wait for the job. The store stays as it is.
+pub fn now(
+    ask: &dyn Ask,
+    store: &Store,
+    names: &Path,
+    now: Timestamp,
+    today: Date,
+    run: &str,
+    mut out: impl Write,
+) -> Result<(), String> {
+    let list = fs::read(names).map_err(|e| format!("the list of names can't be read: {}", e.kind()))?;
+    let list: BTreeSet<String> =
+        serde_json::from_slice(&list).map_err(|_| "the list of names is no JSON list of texts")?;
+    // The log names symbols, and whatever else is in the list doesn't belong there.
+    if !list.iter().all(|name| is_symbol(name)) {
+        return Err("a name in the list is no symbol".into());
+    }
+    let quotes = ask_all(ask, store, &list.iter().collect::<Vec<_>>(), now, today, run)?;
+    out.write_all(&quotes.file()?)
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("the quotes can't be written: {}", e.kind()))?;
+    quotes.enough()
+}
+
+/// Such as `BRK-B`, `NESN.SW`, `^VIX` or `EURUSD=X`.
+fn is_symbol(name: &str) -> bool {
+    let known = |of: u8| of.is_ascii_uppercase() || of.is_ascii_digit() || b".-^=".contains(&of);
+    (1..=12).contains(&name.len()) && name.bytes().all(known)
+}
+
+fn ask_all(
+    ask: &dyn Ask,
+    store: &Store,
+    symbols: &[&String],
+    now: Timestamp,
+    today: Date,
+    run: &str,
+) -> Result<Quotes, String> {
     let since = today.saturating_sub(EARLIER.days());
     let mut quotes = Quotes {
         run: run.into(),
@@ -70,7 +117,7 @@ pub fn collect(
         quotes: BTreeMap::new(),
         missing: BTreeSet::new(),
     };
-    for (symbol, answer) in at_once(&symbols, |symbol| {
+    for (symbol, answer) in at_once(symbols, |symbol| {
         ((*symbol).clone(), yahoo::bars(ask, symbol, since, today))
     }) {
         match answer.map(|found| quote(found, store, &symbol)) {
@@ -81,18 +128,27 @@ pub fn collect(
             }
         }
     }
-    let (found, missing) = (quotes.quotes.len(), quotes.missing.len());
-    let suspect = quotes.quotes.values().filter(|quote| quote.suspect).count();
-    if found == 0 {
+    if quotes.quotes.is_empty() {
         return Err("there are no quotes at all, so the last ones stay".into());
     }
-    let file = serde_json::to_vec(&quotes).map_err(|e| e.to_string())?;
-    store.write(FILE, file.into())?;
-    info!(found, missing, suspect, "quotes");
-    if missing as f64 > symbols.len() as f64 * TOLERATED {
-        return Err(format!("{missing} of {} symbols have no quote", symbols.len()));
+    Ok(quotes)
+}
+
+impl Quotes {
+    fn file(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| e.to_string())
     }
-    Ok(())
+
+    fn enough(&self) -> Result<(), String> {
+        let (found, missing) = (self.quotes.len(), self.missing.len());
+        let suspect = self.quotes.values().filter(|quote| quote.suspect).count();
+        info!(found, missing, suspect, "quotes");
+        let all = found + missing;
+        if missing as f64 > all as f64 * TOLERATED {
+            return Err(format!("{missing} of {all} symbols have no quote"));
+        }
+        Ok(())
+    }
 }
 
 fn quote(found: Found, store: &Store, symbol: &str) -> Option<Quote> {
@@ -387,5 +443,47 @@ mod tests {
         };
         assert_eq!(seen("AAA"), (211.0, 200.0, FRIDAY, Some("USD")));
         assert_eq!(seen("BBB.L"), (2.11, 2.0, FRIDAY, Some("GBP")));
+    }
+
+    #[test]
+    fn quotes_of_named_symbols_replace_those_of_the_portfolio() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", folder.path().join("store").display())).unwrap();
+        let answer = |url: &str| -> Result<Value, Fault> {
+            let mut answer = yahoo_answer(&[(FRIDAY, 10.0), (MONDAY, 11.0)], json!({}));
+            let meta = &mut answer["chart"]["result"][0]["meta"];
+            meta["regularMarketPrice"] = json!(if url.contains("/AAA") { 12.0 } else { 13.0 });
+            meta["regularMarketTime"] = json!(opening(MONDAY));
+            Ok(answer)
+        };
+        let of = |symbol: &str| Portfolio {
+            home: [symbol.to_owned()].into(),
+            abroad: BTreeSet::new(),
+        };
+        let at = Timestamp::UNIX_EPOCH;
+        collect(&Fake(&answer), &store, &of("AAA"), at, MONDAY, "test").unwrap();
+
+        let names = folder.path().join("names.json");
+        let ask = |list: &str, answer: &Answers| {
+            fs::write(&names, list).unwrap();
+            let mut out = Vec::new();
+            let done = now(&Fake(answer), &store, &names, at, MONDAY, "test", &mut out);
+            (done, out)
+        };
+        let (done, out) = ask(r#"["BBB"]"#, &answer);
+        done.unwrap();
+        let named: Quotes = serde_json::from_slice(&out).unwrap();
+        assert_eq!(named.quotes.keys().collect::<Vec<_>>(), ["BBB"]);
+        assert_eq!(named.quotes["BBB"].last, 13.0);
+        let kept = newest(&store).unwrap().unwrap();
+        assert_eq!(kept.quotes.keys().collect::<Vec<_>>(), ["AAA"]);
+
+        // Nothing is written without any answer, and a name that is no symbol isn't repeated.
+        let (done, out) = ask(r#"["BBB"]"#, &|_| Ok(json!({})));
+        assert!(done.is_err() && out.is_empty());
+        for no_symbol in ["", "sk_live_x", "AAAAAAAAAAAAA"] {
+            let (done, _) = ask(&json!(["BBB", no_symbol]).to_string(), &answer);
+            assert_eq!(done.unwrap_err(), "a name in the list is no symbol");
+        }
     }
 }
